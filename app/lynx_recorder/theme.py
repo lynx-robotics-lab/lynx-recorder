@@ -4,6 +4,8 @@
 imported `T` always see the current mode. Point colours (`hes`, `liv`) are per mode and can be
 overridden by the user; overrides live in Settings.
 """
+from PySide6.QtGui import QColor
+
 from .fonts import MONO, SANS
 
 MODES = {
@@ -43,9 +45,9 @@ def use(mode, settings=None):
     T.update(MODES[mode], mode=mode)
     if settings is not None:
         for key in POINT_KEYS:
-            c = settings.point_color(mode, key)
-            if c:
-                T[key] = to_rgb(c)
+            c = QColor(settings.point_color(mode, key) or '')
+            if c.isValid():  # a corrupt ini value falls back to the theme default instead of crashing
+                T[key] = (c.red(), c.green(), c.blue())
     return T
 
 

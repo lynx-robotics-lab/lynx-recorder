@@ -1,5 +1,8 @@
 """App shell: window builds in both modes, tabs switch, theme and settings persist via QSettings."""
-from PySide6.QtWidgets import QPushButton
+import configparser
+
+from PySide6.QtCore import QEvent, QTimer
+from PySide6.QtWidgets import QApplication, QButtonGroup, QMenu, QPushButton
 
 from lynx_recorder import theme
 from lynx_recorder.main_window import MainWindow
@@ -38,9 +41,11 @@ def test_theme_toggle_persists_and_keeps_tab(qapp, xdg):
     win.go(2)
     win.mode_btns['White'].click()
     assert win.mode == 'White' and win.stack.currentIndex() == 2 and win.group.checkedId() == 2
-    assert (xdg / 'lynx-recorder' / 'settings.ini').exists()
     win.close()
-    again = MainWindow(Settings())  # fresh QSettings reads the file
+    ini = configparser.ConfigParser()
+    ini.read(xdg / 'lynx-recorder' / 'settings.ini')  # on disk, not just QSettings' in-process cache
+    assert ini['General']['theme'] == 'White'
+    again = MainWindow(Settings())
     assert again.mode == 'White' and theme.T['void'] == '#ffffff'
     again.close()
 
@@ -55,8 +60,81 @@ def test_settings_defaults(xdg, monkeypatch):
     assert s.rigd_path == '/opt/rigd'
     s.rigd_path = '/x/rigd'
     s.hesai_ip = '10.0.0.5'
+    assert s.rigd_path == '/opt/rigd'  # env override beats the saved path
+    monkeypatch.delenv('LYNX_RIGD')
     s2 = Settings()
     assert s2.rigd_path == '/x/rigd' and s2.hesai_ip == '10.0.0.5'
+
+
+def test_missing_recordings_root_warns(qapp, xdg, tmp_path):
+    s = Settings()
+    s.recordings_root = str(tmp_path / 'usb_not_mounted' / 'LidarRecordings')
+    win = MainWindow(s)
+    assert win.disk.text() == 'RECORDINGS FOLDER MISSING'
+    assert theme.T['warn'] in win.disk.styleSheet()
+    s.recordings_root = str(tmp_path)
+    win.refresh_disk()
+    assert win.disk.text().endswith('GB FREE') and win.disk.styleSheet() == ''
+    win.close()
+
+
+def test_corrupt_point_colour_falls_back(qapp, xdg):
+    s = Settings()
+    s.set_point_color('Black', 'hes', 'not-a-colour')
+    win = MainWindow(s)  # must not raise
+    assert theme.T['hes'] == theme.MODES['Black']['hes']
+    win.close()
+
+
+def test_rebuilds_and_menus_do_not_leak(qapp, xdg):
+    win = MainWindow(Settings())
+    for _ in range(5):
+        win.set_theme('White')
+        win.set_theme('Black')
+    for _ in range(3):
+        QTimer.singleShot(0, lambda: QApplication.activePopupWidget().close())
+        win.settings_menu(win.mode_btns['Black'])
+    qapp.sendPostedEvents(None, QEvent.DeferredDelete)  # flush deleteLater
+    assert len(win.findChildren(QButtonGroup)) == 1
+    assert len(win.findChildren(QMenu)) == 0
+    win.close()
+
+
+def test_footer_buttons_switch_tabs(qapp, xdg):
+    win = MainWindow(Settings())
+    ft = {b.toolTip(): b for b in win.findChildren(QPushButton) if b.toolTip()}
+    for tip, i in (('Open recording', 1), ('Sensors', 4), ('Record', 0)):
+        ft[tip].click()
+        assert win.stack.currentIndex() == i
+    win.close()
+
+
+def test_window_fits_screen(qapp, xdg):
+    win = MainWindow(Settings())
+    avail = win.screen().availableGeometry()
+    assert win.width() <= avail.width() and win.height() <= avail.height()
+    win.close()
+
+
+def test_shots_never_save_theme(qapp, xdg, tmp_path, monkeypatch):
+    import lynx_recorder.__main__ as m
+    seen = []
+    monkeypatch.setattr(m, 'grab', lambda win: (seen.append(Settings().theme), win.grab())[1])
+    win = MainWindow(Settings())
+    m.shots(qapp, win, tmp_path / 'shots')
+    assert set(seen) == {'Black'} and len(seen) == 10  # saved theme untouched even mid-run
+    win.close()
+
+
+def test_unwritable_settings_warn(xdg, caplog):
+    s = Settings()
+    s.theme = 'Black'
+    (xdg / 'lynx-recorder').chmod(0o500)
+    try:
+        s.theme = 'White'
+    finally:
+        (xdg / 'lynx-recorder').chmod(0o700)
+    assert 'could not save settings' in caplog.text
 
 
 def test_point_colours_are_per_mode(qapp, xdg):

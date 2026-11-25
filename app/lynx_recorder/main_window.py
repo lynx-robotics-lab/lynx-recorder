@@ -1,6 +1,9 @@
 """Main window: header, text tabs, screen stack, footer. Rebuilt from scratch on theme change."""
+import os
 import shutil
 from pathlib import Path
+
+from PySide6.QtCore import QTimer
 
 from PySide6.QtGui import QColor, QPixmap
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QFileDialog, QHBoxLayout, QLabel, QMainWindow, QMenu,
@@ -22,10 +25,13 @@ TABS = [(n, placeholder(n)) for n in ('Live', 'Replay', 'Calibrate', 'Sync', 'De
 
 
 def free_disk(path):
-    """'412 GB FREE' for the filesystem holding `path` (or its nearest existing parent)."""
+    """'412 GB FREE' for the recordings folder itself, or None if it is missing or not writable.
+
+    Never falls back to a parent: an unmounted SSD would otherwise report the system disk.
+    """
     p = Path(path)
-    while not p.exists() and p != p.parent:
-        p = p.parent
+    if not (p.is_dir() and os.access(p, os.W_OK)):
+        return None
     return f'{shutil.disk_usage(p).free / 1e9:,.0f} GB FREE'
 
 
@@ -34,13 +40,17 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.settings = settings
         self.setWindowTitle('Lynx Recorder')
-        self.resize(1600, 960)
+        avail = self.screen().availableGeometry()
+        self.resize(min(1600, avail.width()), min(960, avail.height()))
         self.cur = 0
         self.build(settings.theme)
+        # ponytail: disk_usage runs on the GUI thread; a hung network mount would stall it. Move to a
+        # worker if recordings ever live on NFS/SMB. U4 may also feed this from rigd status.
+        self.disk_timer = QTimer(self, interval=5000, timeout=self.refresh_disk)
+        self.disk_timer.start()
 
     def build(self, mode):
-        """(Re)build every widget in `mode`, keeping the current tab."""
-        self.settings.theme = mode
+        """(Re)build every widget in `mode`, keeping the current tab. Does not save the theme."""
         theme.use(mode, self.settings)
         self.mode = mode
         QApplication.instance().setStyleSheet(theme.qss())
@@ -65,13 +75,14 @@ class MainWindow(QMainWindow):
         self.mode_btns = {}
         for m, ic in (('Black', 'moon'), ('White', 'sun')):
             b = ibtn(ic, f'{m} mode', 18, T['acc_ink'] if m == mode else T['fg4'])
-            b.clicked.connect(lambda _=False, m=m: self.build(m))
+            b.clicked.connect(lambda _=False, m=m: self.set_theme(m))
             mh.addWidget(b)
             self.mode_btns[m] = b
         gear = ibtn('settings', 'Settings', 18)
         gear.clicked.connect(lambda: self.settings_menu(gear))
         self.status = L('NO SENSORS RUNNING', 'status')
-        self.disk = L(free_disk(self.settings.recordings_root), 'meta')
+        self.disk = L('', 'meta')
+        self.refresh_disk()
         hd.setLayout(H(mark, L('Lynx Recorder', 'word'), QWidget(), self.status, None, self.disk, QWidget(), modes, gear,
                        spacing=12, margins=(20, 0, 18, 0)))
         outer.addWidget(hd)
@@ -82,7 +93,7 @@ class MainWindow(QMainWindow):
         th.setContentsMargins(20, 0, 20, 0)
         th.setSpacing(0)
         self.stack = QStackedWidget()
-        self.group = QButtonGroup(self)
+        self.group = QButtonGroup(tabs)
         for i, (n, make) in enumerate(TABS):
             b = QPushButton(n)
             b.setObjectName('tab')
@@ -98,8 +109,10 @@ class MainWindow(QMainWindow):
         ft.setObjectName('footer')
         ft.setFixedHeight(40)
         self.rates = L('HESAI — HZ   |   LIVOX — HZ   |   IMU — HZ   |   — PACKETS LOST', 'meta')
-        ft.setLayout(H(ibtn('folder', 'Open recording', 16), ibtn('radio', 'Sensors', 16), ibtn('circle-dot', 'Record', 16),
-                       QWidget(), self.rates, None, L(f'LYNX RECORDER   ·   V{__version__}', 'meta'),
+        fbtns = [ibtn('folder', 'Open recording', 16), ibtn('radio', 'Sensors', 16), ibtn('circle-dot', 'Record', 16)]
+        for b, i in zip(fbtns, (1, 4, 0)):  # Replay, Devices, Live
+            b.clicked.connect(lambda _=False, i=i: self.go(i))
+        ft.setLayout(H(*fbtns, QWidget(), self.rates, None, L(f'LYNX RECORDER   ·   V{__version__}', 'meta'),
                        spacing=12, margins=(18, 0, 20, 0)))
         outer.addWidget(ft)
         self.group.idClicked.connect(self.go)
@@ -109,6 +122,16 @@ class MainWindow(QMainWindow):
         self.cur = i
         self.group.button(i).setChecked(True)
         self.stack.setCurrentIndex(i)
+
+    def set_theme(self, mode):
+        """Save `mode` as the user's theme and rebuild in it."""
+        self.settings.theme = mode
+        self.build(mode)
+
+    def refresh_disk(self):
+        free = free_disk(self.settings.recordings_root)
+        self.disk.setText(free or 'RECORDINGS FOLDER MISSING')
+        self.disk.setStyleSheet('' if free else f"color: {T['warn']};")
 
     def set_sensor_color(self, key, hexc):
         """Save sensor `key`'s point colour for the current mode (None = default) and restyle."""
@@ -120,9 +143,10 @@ class MainWindow(QMainWindow):
         m.addAction(f'RECORDINGS   {self.settings.recordings_root}').setEnabled(False)
         m.addAction('Change recordings folder…').triggered.connect(self.pick_root)
         m.exec(anchor.mapToGlobal(anchor.rect().bottomLeft()))
+        m.deleteLater()
 
     def pick_root(self):
         d = QFileDialog.getExistingDirectory(self, 'Recordings folder', self.settings.recordings_root)
         if d:
             self.settings.recordings_root = d
-            self.disk.setText(free_disk(d))
+            self.refresh_disk()

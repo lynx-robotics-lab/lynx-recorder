@@ -1,4 +1,5 @@
 """User settings: `$XDG_CONFIG_HOME/lynx-recorder/settings.ini` (QSettings, INI format)."""
+import logging
 import os
 from pathlib import Path
 
@@ -29,7 +30,12 @@ class Settings:
 
     def _set(self, key, value):
         self.q.setValue(key, value)
+        self._sync()
+
+    def _sync(self):
         self.q.sync()
+        if self.q.status() != QSettings.NoError:
+            logging.warning('could not save settings to %s (%s)', self.q.fileName(), self.q.status())
 
     theme = property(lambda s: 'White' if s._get('theme') == 'White' else 'Black', lambda s, v: s._set('theme', v))
     recordings_root = property(lambda s: s._get('recordings_root'), lambda s, v: s._set('recordings_root', str(v)))
@@ -39,8 +45,8 @@ class Settings:
 
     @property
     def rigd_path(self):
-        """Saved path, else `$LYNX_RIGD`, else the repo's release build."""
-        return self.q.value('rigd_path') or os.environ.get('LYNX_RIGD') or str(REPO / 'core/target/release/rigd')
+        """`$LYNX_RIGD`, else the saved path, else the repo's release build."""
+        return os.environ.get('LYNX_RIGD') or self.q.value('rigd_path') or str(REPO / 'core/target/release/rigd')
 
     @rigd_path.setter
     def rigd_path(self, v):
@@ -54,6 +60,6 @@ class Settings:
         """Save a point colour; None resets to the theme default."""
         if hexc is None:
             self.q.remove(f'points/{mode}/{key}')
-            self.q.sync()
+            self._sync()
         else:
             self._set(f'points/{mode}/{key}', hexc)

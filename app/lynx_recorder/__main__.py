@@ -33,7 +33,8 @@ def shots(app, win, out):
     out.mkdir(parents=True, exist_ok=True)
     first = win.mode
     for mode in ('Black', 'White'):
-        win.build(mode)
+        win.build(mode)  # build() does not save the theme, so the user's choice is untouched
+        win.resize(1600, 960)
         for i, (name, _) in enumerate(TABS):
             win.go(i)
             for _ in range(3):
@@ -41,7 +42,7 @@ def shots(app, win, out):
             f = out / f'{mode.lower()}_{i + 1}_{name.lower()}.png'
             grab(win).save(str(f))
             print(f)
-    win.build(first)  # leave the user's saved theme as it was
+    win.build(first)
 
 
 def main(argv=None):
