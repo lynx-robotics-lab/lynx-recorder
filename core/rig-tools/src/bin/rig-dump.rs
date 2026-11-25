@@ -27,8 +27,13 @@ fn run(a: &[String]) -> Result<(), String> {
             _ => return Err(format!("unknown option {flag}")),
         }
     }
-    if stream == "hesai" && corr.is_none() {
-        return Err("hesai stream needs --correction".into());
+    let hesai = match stream {
+        "hesai" => true,
+        "livox_points" => false,
+        _ => return Err(format!("cannot dump stream {stream:?} (hesai or livox_points)")),
+    };
+    if hesai != corr.is_some() {
+        return Err(if hesai { "hesai stream needs --correction" } else { "--correction is only for the hesai stream" }.into());
     }
     let r = SessionReader::open(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let sr = r.stream(stream).ok_or_else(|| format!("no stream {stream:?}"))?;
@@ -51,6 +56,7 @@ fn run(a: &[String]) -> Result<(), String> {
         offsets.push(x.len() as i64);
         stamps.push(st);
     };
+    let mut bad = 0u64; // records that failed to parse in dumped frames
     let mut next = 0; // index of the next frame start
     let mut keep: Option<u64> = None; // stamp of the current frame if it is dumped
     for (off, _, payload) in sr.iter() {
@@ -62,13 +68,11 @@ fn run(a: &[String]) -> Result<(), String> {
         if keep.is_none() {
             continue; // before the first frame, or outside the window
         }
-        if let Some(c) = &corr {
-            if let Ok(p) = parse_hesai(payload) {
-                decode_hesai(&p, c, &mut pts);
-            }
-        } else if let Ok(p) = parse_livox(payload) {
-            decode_livox_points(&p, &mut pts);
-        }
+        let parsed = match &corr {
+            Some(c) => parse_hesai(payload).map(|p| decode_hesai(&p, c, &mut pts)).is_ok(),
+            None => parse_livox(payload).map(|p| decode_livox_points(&p, &mut pts)).is_ok(),
+        };
+        bad += !parsed as u64;
     }
     flush(&mut pts, keep);
     if next != index.len() {
@@ -81,7 +85,7 @@ fn run(a: &[String]) -> Result<(), String> {
     for (n, v) in [("x", &x), ("y", &y), ("z", &z), ("intensity", &inten)] {
         write_f32(&w(n), v).map_err(io)?;
     }
-    println!("{stream}: {} of {} frames, {} points -> {}", stamps.len(), index.len(), x.len(), out.display());
+    println!("{stream}: {bad} unparseable records; {} of {} frames, {} points -> {}", stamps.len(), index.len(), x.len(), out.display());
     Ok(())
 }
 

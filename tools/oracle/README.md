@@ -26,34 +26,45 @@ python3 tools/oracle/compare.py /tmp/rig_dump/livox     fixtures/raw/livox_ros.n
 rm -rf /tmp/rig_oracle /tmp/rig_dump
 ```
 
-`rig-dump <session_dir> <stream> <out_dir> [--correction <csv|ptc.bin>] [--from-ns N] [--to-ns N]` accepts a plain CSV or a PTC `.bin` (the `0x47 0x74` header is stripped). Frames come from the session index. Output: `stamp_ns` (u64), `offsets` (i64), `x y z intensity` (float32), same names as `dump_ros.py`. The Hesai stream is required to have `--correction`.
+`rig-dump <session_dir> <stream> <out_dir> [--correction <csv|ptc.bin>] [--from-ns N] [--to-ns N]` accepts a plain CSV or a PTC `.bin` (the `0x47 0x74` header is stripped). Frames come from the session index. Output: `stamp_ns` (u64), `offsets` (i64), `x y z intensity` (float32), same names as `dump_ros.py`. `hesai` requires `--correction`, `livox_points` rejects it; other streams are refused. Unparseable records in the dumped frames are counted and printed.
 
-`compare.py` matches each ROS frame to our frame with the nearest stamp (`--match-ms`, default 50 Hesai / 5 Livox), builds a `cKDTree` on the ROS points (all-zero rows dropped; the Hesai driver publishes an organized 144000-point cloud padded with zeros), and queries ours. Defaults: `--tol-mm` 2 (Hesai) / 1 (Livox), `--every 1` (no subsample; each run takes under 25 s).
+`compare.py` matches each ROS frame to our frame with the nearest stamp (`--match-ms`, default 50 Hesai / 5 Livox), builds a `cKDTree` on the ROS points (all-zero rows dropped, for both drivers; the Hesai driver publishes an organized 144000-point cloud padded with zeros), and queries ours. Defaults: `--tol-mm` 2 (Hesai) / 1 (Livox), `--every 1` (no subsample; each run takes under 25 s).
 
 ## Criteria
 
-| Kind | Frames matched | Points within tolerance | Point count |
-|---|---|---|---|
-| Hesai, Hesai seq (1266 B) | >= 98% | >= 99.9% within 2 mm | pooled within 0.5% |
-| Livox | >= 99% | >= 99.99% within 1 mm | informational |
+`compare.py` exits 0 only if every row holds. "Within tolerance" is pooled over all points of all tested, non-excluded frames.
 
-"Within tolerance" is pooled over all points of all tested frames; the per-frame median and minimum are printed too.
+| Gate | Hesai, Hesai seq (1266 B) | Livox |
+|---|---|---|
+| Frames matched by stamp | >= 98% | >= 99% |
+| Points within tolerance, pooled | >= 99.9% within 2 mm | >= 99.99% within 1 mm |
+| Within tolerance, worst single frame | >= 99% | >= 99.9% |
+| Point count ratio, pooled (ours / ROS non-zero) | within 0.5% | within 0.5% |
+| Same intensity on nearest-neighbour pairs within tolerance | >= 99.9% | >= 99.9% |
+| Matched, non-excluded frames with no points on either side | 0 | 0 |
+| Excluded (truncated) ROS frames | <= 1% of tested | <= 1% of tested |
+
+The last PASS/FAIL line reads `<KIND> PASS excluded=N`, or `FAIL excluded=N failed: <gates>`.
 
 ### Truncated ROS frames (`--min-fill`)
 
-A ROS frame whose raw size (zeros included) is under 95% of the median raw size is a truncated driver frame, not a decoder difference: it is excluded from the point statistics, but still counted as matched, and printed with its strict numbers. `--min-fill 0` is fully strict. In the main window this affects exactly two of 550 frames, both at the 35 s gap where UDP Sequence was toggled and the driver rejected packets (see `tools/fixture/capture.md`):
+A ROS frame whose raw size (zeros included) is under 95% of the median raw size is a truncated driver frame, not a decoder difference: it is excluded from the point statistics, but still counted as matched, and printed with its strict numbers. At most 1% of the tested frames may be excluded. `--min-fill 0` is fully strict. In the main window this affects exactly two of 550 frames, both at the 35 s gap where UDP Sequence was toggled and the SDK logged about 126k packet-size errors (see `tools/fixture/capture.md`):
 
 * ROS frame 498: 126400 of 144000 raw points (lost packets). All of its points are in ours (ROS to ours within 2 mm: 100%), ours has the extra ones.
 * ROS frame 499: 43600 raw points, the first frame after the driver restart. 99.1% of its points are in ours; 354 are 4 mm to 80 cm off, scattered over the azimuth.
 
-With `--min-fill 0` the Hesai main window reports FAIL (99.858% within 2 mm, count ratio 1.0014, per-frame minimum 35%) for these two frames only.
+With `--min-fill 0` the Hesai main window reports FAIL (99.858% within 2 mm, per-frame minimum 35%) for these two frames only.
+
+### Intensity
+
+The few intensity mismatches (38 of 22.7M Hesai pairs in the seq window, 673 of 14.07M for Livox) are ties: ours has two points at the same coordinates with different intensities and the nearest-neighbour lookup picked the other one. On a sample of 10% of the Livox frames, all 63 mismatches had a same-intensity ROS point within 1 nm.
 
 ## Results (golden capture of 2026-11-25)
 
-| Comparison | Frames matched | Within tol, pooled | Within tol, per frame (median / min) | 99.9th pct distance (max over frames) | Count ratio (pooled) | Verdict |
-|---|---|---|---|---|---|---|
-| HESAI (1262 B, 548 full frames, 2 truncated excluded) | 550/550 | 61 770 077 / 61 770 077 = 100% (2 mm) | 100% / 100% | 0.057 mm | 1.00000 | PASS |
-| HESAI_SEQ (1266 B, 201 frames) | 201/201 | 22 742 116 / 22 742 116 = 100% (2 mm) | 100% / 100% | 0.057 mm | 1.00000 | PASS |
-| LIVOX (901 frames) | 901/901 | 14 070 929 / 14 070 929 = 100% (1 mm) | 100% / 100% | 0.004 mm | 1.00000 | PASS |
+| Comparison | Matched | Within tol, pooled | Worst frame | 99.9th pct dist (max) | Count ratio | Same intensity | Empty | Excluded | Verdict |
+|---|---|---|---|---|---|---|---|---|---|
+| HESAI (1262 B) | 550/550 | 61 770 077 / 61 770 077 = 100% (2 mm) | 100% | 0.057 mm | 1.00000 | 99.9997% (61 769 865 / 61 770 077) | 0 | 2 | PASS |
+| HESAI_SEQ (1266 B) | 201/201 | 22 742 116 / 22 742 116 = 100% (2 mm) | 100% | 0.057 mm | 1.00000 | 99.9998% (22 742 078 / 22 742 116) | 0 | 0 | PASS |
+| LIVOX | 901/901 | 14 070 929 / 14 070 929 = 100% (1 mm) | 100% | 0.004 mm | 1.00000 | 99.9952% (14 070 256 / 14 070 929) | 0 | 0 | PASS |
 
-Frame stamps agree to within 120 ns (the ROS stamp is a float64 seconds value), so our frame split is the SDK's. The 0.057 mm residual is the SDK's 1/25600 degree trig table.
+Frame stamps agree to within 120 ns (the ROS stamp is a float64 seconds value), so our frame split is the SDK's. The 0.057 mm residual is the SDK's 1/25600 degree trig table. The gates were also checked to bite: emptying one of our Livox frames makes `compare.py` report `empty frames 1` and FAIL.
