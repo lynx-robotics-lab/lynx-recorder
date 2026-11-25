@@ -4,12 +4,12 @@ mod ptc;
 pub use cgi::HesaiCgi;
 pub use ptc::{get_correction, get_correction_csv, PtcClient};
 
-use crate::sensor::{send_blocking, RawPacket, Sensor, SensorStatus, SyncState};
+use crate::sensor::{send_blocking, ErrorLog, RawPacket, Sensor, SensorStatus, SyncState};
 use crate::udp::{bind_udp, recv_stamped};
 use anyhow::{bail, Result};
 use crossbeam_channel::Sender;
-use rig_proto::parse_hesai;
-use rig_rec::SensorMeta;
+use rig_proto::{parse_hesai, HesaiCorrection};
+use rig_rec::{stream_by_kind, SensorMeta, KIND_HESAI};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::io::ErrorKind;
@@ -130,6 +130,9 @@ struct Shared {
     rcvbuf_actual: AtomicU64,
     stalled_ns: AtomicU64,
     sync: Mutex<SyncState>,
+    /// Raw `(state, offset_ns)` of the last CGI poll; `None` if it failed or none ran yet.
+    last_ptp: Mutex<Option<(String, Option<i64>)>>,
+    errors: ErrorLog,
     firmware: Mutex<Option<String>>,
     settings: Mutex<Value>,
 }
@@ -157,6 +160,8 @@ impl Hesai {
             rcvbuf_actual: AtomicU64::new(0),
             stalled_ns: AtomicU64::new(0),
             sync: Mutex::new(SyncState::Unknown),
+            last_ptp: Mutex::new(None),
+            errors: ErrorLog::default(),
             firmware: Mutex::new(None),
             settings: Mutex::new(json!({})),
         };
@@ -164,7 +169,8 @@ impl Hesai {
     }
 
     /// Snapshot lidar config, device info and correction CSV for the session header. CGI failures are
-    /// recorded in `settings["meta_errors"]`; a missing correction is fatal (the recording would be undecodable).
+    /// recorded in `settings["meta_errors"]`; a missing or unparseable correction is fatal (the recording
+    /// would be undecodable).
     fn fetch_meta(&self) -> Result<()> {
         let cgi = HesaiCgi::new(self.cgi_base.clone());
         let mut settings = json!({});
@@ -180,7 +186,12 @@ impl Hesai {
             }
             Err(e) => errors.push(format!("device_info: {e:#}")),
         }
-        let csv = PtcClient::connect(self.ip, self.ptc_port, Duration::from_secs(2)).and_then(|mut c| get_correction_csv(&mut c));
+        let csv = PtcClient::connect(self.ip, self.ptc_port, Duration::from_secs(2))
+            .and_then(|mut c| get_correction_csv(&mut c))
+            .and_then(|csv| match HesaiCorrection::from_csv(&csv) {
+                Ok(_) => Ok(csv),
+                Err(e) => Err(anyhow::Error::new(e).context("correction does not parse")),
+            });
         let result = match csv {
             Ok(csv) => {
                 settings["correction_csv"] = Value::String(csv);
@@ -218,7 +229,7 @@ impl Sensor for Hesai {
         self.sh.rcvbuf_actual.store(actual as u64, Relaxed);
         if actual < RCVBUF {
             lock(&self.sh.settings)["rcvbuf_actual"] = json!(actual);
-            eprintln!("hesai: SO_RCVBUF is {actual} bytes (wanted {RCVBUF}); raise net.core.rmem_max");
+            self.sh.errors.push(format!("SO_RCVBUF is {actual} bytes (wanted {RCVBUF}); raise net.core.rmem_max"));
         }
         self.sh.stop.store(false, Relaxed);
         let sh = self.sh.clone();
@@ -232,7 +243,7 @@ impl Sensor for Hesai {
         self.sh.stop.store(true, Relaxed);
         for t in self.threads.drain(..) {
             if t.join().is_err() {
-                eprintln!("hesai: worker thread panicked");
+                self.sh.errors.push("worker thread panicked");
             }
         }
         self.sh.last_rx_mono.store(0, Relaxed);
@@ -252,6 +263,9 @@ impl Sensor for Hesai {
             last_rx_ns: sh.last_rx_ns.load(Relaxed),
             rcvbuf_actual: sh.rcvbuf_actual.load(Relaxed) as usize,
             stalled_ns: sh.stalled_ns.load(Relaxed),
+            last_ptp: lock(&sh.last_ptp).clone(),
+            errors: sh.errors.total(),
+            recent_errors: sh.errors.recent(),
         }
     }
 
@@ -262,7 +276,7 @@ impl Sensor for Hesai {
             ip: self.ip.to_string(),
             firmware: lock(&self.sh.firmware).clone(),
             settings: lock(&self.sh.settings).clone(),
-            streams: vec!["hesai_point".into()],
+            streams: vec![stream_by_kind(KIND_HESAI).unwrap().name.into()],
         }
     }
 }
@@ -287,7 +301,7 @@ fn recv_loop(sock: std::net::UdpSocket, tx: Sender<RawPacket>, sh: Arc<Shared>) 
             }
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => continue,
             Err(e) => {
-                eprintln!("hesai: recv: {e}");
+                sh.errors.push(format!("recv: {e}"));
                 std::thread::sleep(Duration::from_millis(100));
                 continue;
             }
@@ -314,7 +328,7 @@ fn recv_loop(sock: std::net::UdpSocket, tx: Sender<RawPacket>, sh: Arc<Shared>) 
         sh.packets.fetch_add(1, Relaxed);
         sh.last_rx_ns.store(host_rx_ns, Relaxed);
         touch(&sh);
-        let pkt = RawPacket { host_rx_ns, sensor_ts_ns, sync, kind: 0, payload };
+        let pkt = RawPacket { host_rx_ns, sensor_ts_ns, sync, kind: KIND_HESAI, payload };
         if !send_blocking(&tx, pkt, &sh.stop, &sh.stalled_ns) {
             return;
         }
@@ -331,6 +345,7 @@ fn poll_loop(cgi: HesaiCgi, sh: Arc<Shared>) {
         let sample = cgi.ptp_status().ok();
         let st = tracker.update(t0.elapsed().as_nanos() as u64, sample.as_ref().map(|(s, o)| (s.as_str(), *o)));
         *lock(&sh.sync) = st;
+        *lock(&sh.last_ptp) = sample;
         for _ in 0..10 {
             if sh.stop.load(Relaxed) {
                 return;

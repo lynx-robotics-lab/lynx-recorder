@@ -6,12 +6,12 @@ pub use ctrl::{crc16, ctrl_frame, ctrl_frame_ex, kv_query, kv_set, parse_ctrl_fr
 pub use ctrl::{CMD_DISCOVER, CMD_QUERY, CMD_SET};
 
 use crate::hesai::{lock, LossCounter};
-use crate::sensor::{send_blocking, RawPacket, Sensor, SensorStatus, SyncState};
+use crate::sensor::{send_blocking, ErrorLog, RawPacket, Sensor, SensorStatus, SyncState};
 use crate::udp::{bind_udp, recv_stamped};
 use anyhow::{bail, Context, Result};
 use crossbeam_channel::{Receiver, Sender};
-use rig_proto::parse_livox;
-use rig_rec::SensorMeta;
+use rig_proto::{livox_sync_code, parse_livox};
+use rig_rec::{stream_by_kind, SensorMeta, KIND_LIVOX_IMU, KIND_LIVOX_POINTS};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::io::ErrorKind;
@@ -110,15 +110,44 @@ pub fn parse_discovery_ack(buf: &[u8]) -> Result<LivoxInfo> {
     })
 }
 
-/// Broadcast a discovery request on 56000 and collect replies for `timeout`.
-pub fn discover(timeout: Duration) -> Result<Vec<(Ipv4Addr, LivoxInfo)>> {
-    discover_on(DISCOVERY_PORT, SocketAddrV4::new(Ipv4Addr::BROADCAST, DISCOVERY_PORT), timeout)
+/// Directed broadcast address of the subnet `ip`/`mask`.
+pub fn broadcast_addr(ip: Ipv4Addr, mask: Ipv4Addr) -> Ipv4Addr {
+    Ipv4Addr::from(u32::from(ip) | !u32::from(mask))
 }
 
-pub fn discover_on(bind_port: u16, dest: SocketAddrV4, timeout: Duration) -> Result<Vec<(Ipv4Addr, LivoxInfo)>> {
+/// Netmask of the local interface holding `ip`, if any.
+fn netmask_of(ip: Ipv4Addr) -> Option<Ipv4Addr> {
+    nix::ifaddrs::getifaddrs().ok()?.find_map(|ifa| {
+        let addr = ifa.address.as_ref()?.as_sockaddr_in()?.ip();
+        (addr == ip).then(|| ifa.netmask.as_ref()?.as_sockaddr_in().map(|m| m.ip())).flatten()
+    })
+}
+
+/// Where a discovery request goes: the directed broadcast of `host_ip`'s subnet (so it leaves through
+/// the rig interface, not whichever one holds the default route; /24 if the netmask can't be read),
+/// plus a unicast copy to `livox_ip` when it is known.
+pub fn discovery_destinations(host_ip: Ipv4Addr, livox_ip: Option<Ipv4Addr>) -> Vec<SocketAddrV4> {
+    let mask = netmask_of(host_ip).unwrap_or(Ipv4Addr::new(255, 255, 255, 0));
+    let mut d = vec![SocketAddrV4::new(broadcast_addr(host_ip, mask), DISCOVERY_PORT)];
+    d.extend(livox_ip.map(|ip| SocketAddrV4::new(ip, DISCOVERY_PORT)));
+    d
+}
+
+/// Send a discovery request from 0.0.0.0:56000 (the lidar answers by broadcast to port 56000) to
+/// [`discovery_destinations`] and collect replies for `timeout`.
+pub fn discover(host_ip: Ipv4Addr, livox_ip: Option<Ipv4Addr>, timeout: Duration) -> Result<Vec<(Ipv4Addr, LivoxInfo)>> {
+    discover_on(DISCOVERY_PORT, &discovery_destinations(host_ip, livox_ip), timeout)
+}
+
+/// Fails only if the request could not be sent to any of `dests`.
+pub fn discover_on(bind_port: u16, dests: &[SocketAddrV4], timeout: Duration) -> Result<Vec<(Ipv4Addr, LivoxInfo)>> {
     let sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, bind_port)).with_context(|| format!("bind udp {bind_port}"))?;
     sock.set_broadcast(true)?;
-    sock.send_to(&discover_request(2), dest)?;
+    let req = discover_request(2);
+    let errs: Vec<String> = dests.iter().filter_map(|d| sock.send_to(&req, d).err().map(|e| format!("{d}: {e}"))).collect();
+    if errs.len() == dests.len() {
+        bail!("discovery request not sent: {}", if errs.is_empty() { "no destinations".into() } else { errs.join("; ") });
+    }
     let (deadline, mut found) = (Instant::now() + timeout, Vec::<(Ipv4Addr, LivoxInfo)>::new());
     let mut buf = [0u8; 512];
     while let Some(left) = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) {
@@ -154,6 +183,7 @@ struct Shared {
     stalled_ns: AtomicU64,
     /// Last seen `time_type`, -1 before the first packet.
     time_type: AtomicI32,
+    errors: ErrorLog,
     events: Sender<Value>,
     settings: Mutex<Value>,
     info: Mutex<Option<LivoxInfo>>,
@@ -186,6 +216,7 @@ impl Livox {
             rcvbuf_actual: AtomicU64::new(0),
             stalled_ns: AtomicU64::new(0),
             time_type: AtomicI32::new(-1),
+            errors: ErrorLog::default(),
             events,
             settings: Mutex::new(json!({})),
             info: Mutex::new(None),
@@ -295,11 +326,11 @@ impl Sensor for Livox {
         }
         if pt_buf < POINT_RCVBUF || imu_buf < IMU_RCVBUF {
             settings["rcvbuf_actual"] = json!(actual);
-            eprintln!("livox: SO_RCVBUF is {pt_buf}/{imu_buf} bytes (wanted {POINT_RCVBUF}/{IMU_RCVBUF}); raise net.core.rmem_max");
+            self.sh.errors.push(format!("SO_RCVBUF is {pt_buf}/{imu_buf} bytes (wanted {POINT_RCVBUF}/{IMU_RCVBUF}); raise net.core.rmem_max"));
         }
         *lock(&self.sh.settings) = settings;
         self.sh.stop.store(false, Relaxed);
-        for (sock, kind) in [(points, 1u8), (imu, 2u8)] {
+        for (sock, kind) in [(points, KIND_LIVOX_POINTS), (imu, KIND_LIVOX_IMU)] {
             let (sh, tx) = (self.sh.clone(), tx.clone());
             self.threads.push(std::thread::spawn(move || recv_loop(sock, tx, sh, kind)));
         }
@@ -310,7 +341,7 @@ impl Sensor for Livox {
         self.sh.stop.store(true, Relaxed);
         for t in self.threads.drain(..) {
             if t.join().is_err() {
-                eprintln!("livox: worker thread panicked");
+                self.sh.errors.push("worker thread panicked");
             }
         }
         self.sh.last_rx_mono.store(0, Relaxed);
@@ -334,6 +365,9 @@ impl Sensor for Livox {
             last_rx_ns: sh.last_rx_ns.load(Relaxed),
             rcvbuf_actual: sh.rcvbuf_actual.load(Relaxed) as usize,
             stalled_ns: sh.stalled_ns.load(Relaxed),
+            last_ptp: None,
+            errors: sh.errors.total(),
+            recent_errors: sh.errors.recent(),
         }
     }
 
@@ -344,7 +378,7 @@ impl Sensor for Livox {
             ip: self.lidar.ip().to_string(),
             firmware: None,
             settings: lock(&self.sh.settings).clone(),
-            streams: vec!["livox_point".into(), "livox_imu".into()],
+            streams: [KIND_LIVOX_POINTS, KIND_LIVOX_IMU].map(|k| stream_by_kind(k).unwrap().name.to_string()).to_vec(),
         }
     }
 }
@@ -374,7 +408,7 @@ fn acks_fw_type(settings: &Value) -> Option<Value> {
     settings["acks"].as_array()?.iter().find_map(|a| a.get("fw_type").cloned())
 }
 
-/// `kind` 1 = points, 2 = IMU.
+/// `kind` is `KIND_LIVOX_POINTS` or `KIND_LIVOX_IMU`.
 fn recv_loop(sock: UdpSocket, tx: Sender<RawPacket>, sh: Arc<Shared>, kind: u8) {
     let mut buf = vec![0u8; 2048];
     let mut loss = LossCounter::default();
@@ -389,7 +423,7 @@ fn recv_loop(sock: UdpSocket, tx: Sender<RawPacket>, sh: Arc<Shared>, kind: u8) 
             }
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => continue,
             Err(e) => {
-                eprintln!("livox: recv: {e}");
+                sh.errors.push(format!("recv: {e}"));
                 std::thread::sleep(Duration::from_millis(100));
                 continue;
             }
@@ -398,12 +432,14 @@ fn recv_loop(sock: UdpSocket, tx: Sender<RawPacket>, sh: Arc<Shared>, kind: u8) 
         let (sensor_ts_ns, sync) = match parse_livox(&payload) {
             Ok(p) => {
                 loss.observe_u16(p.udp_cnt);
-                sh.lost[kind as usize - 1].store(loss.lost, Relaxed);
+                sh.lost[(kind == KIND_LIVOX_IMU) as usize].store(loss.lost, Relaxed);
+                let sync = livox_sync_code(p.time_type);
                 if sh.time_type.swap(p.time_type as i32, Relaxed) != p.time_type as i32 {
-                    // Receiver gone only means nobody is listening.
-                    let _ = sh.events.send(json!({"event": "sync_change", "sensor": "livox", "time_type": p.time_type, "host_rx_ns": host_rx_ns}));
+                    let state = if sync == 2 { "ptp" } else { "unsynced" };
+                    let e = json!({"event": "sync_change", "sensor": "livox", "state": state, "time_type": p.time_type, "host_rx_ns": host_rx_ns});
+                    let _ = sh.events.send(e); // receiver gone only means nobody is listening
                 }
-                (p.sensor_ts_ns, if p.time_type == 1 { 2 } else { 1 })
+                (p.sensor_ts_ns, sync)
             }
             // The recorder keeps raw data, so malformed datagrams are still forwarded.
             Err(_) => {

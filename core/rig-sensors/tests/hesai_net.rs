@@ -279,12 +279,29 @@ fn start_fails_without_correction() {
 }
 
 #[test]
+fn start_fails_on_unparseable_correction() {
+    let junk = b"Laser id,Elevation,Azimuth\n1,abc,0\n";
+    let mut resp = vec![0x47, 0x74, 0x05, 0];
+    resp.extend((junk.len() as u32).to_be_bytes());
+    resp.extend(junk);
+    let ptc = fake_ptc(resp);
+    let port = free_udp_port();
+    let (tx, _rx) = crossbeam_channel::unbounded();
+    let mut h = Hesai::new(Ipv4Addr::LOCALHOST, port, ptc, "http://127.0.0.1:1".into());
+    let e = h.start(tx).unwrap_err();
+    assert!(format!("{e:#}").contains("correction"), "{e:#}");
+    bind_udp(port, 1 << 20).unwrap(); // nothing bound
+}
+
+#[test]
 fn cgi_failure_recorded_not_fatal() {
     let (mut h, _rx, _) = start_hesai("http://127.0.0.1:1".into(), fake_ptc(PTC_FIXTURE.to_vec()));
     let errs = h.meta().settings["meta_errors"].as_array().unwrap().clone();
     assert_eq!(errs.len(), 2, "{errs:?}");
     assert!(errs[0].as_str().unwrap().starts_with("lidar_config"));
     assert!(h.meta().settings["correction_csv"].is_string());
+    std::thread::sleep(Duration::from_millis(300)); // first CGI poll has failed by now
+    assert_eq!(h.status().last_ptp, None);
     h.stop();
 }
 
@@ -352,6 +369,11 @@ fn hesai_end_to_end_local() {
     // meta carries the CGI config and PTC correction
     let m = h.meta();
     assert_eq!((m.id.as_str(), m.ip.as_str()), ("hesai", "127.0.0.1"));
+    assert_eq!(m.streams, ["hesai"]); // the .rpk stream name
+    // The CGI poll's raw reading is exposed whatever the lock state (here: tracking, not yet locked).
+    wait_for(|| h.status().last_ptp.is_some());
+    assert_eq!(h.status().last_ptp, Some(("Tracking".to_string(), Some(2360))));
+    assert_eq!(h.status().sync, SyncState::Unsynced);
     assert_eq!(m.settings["lidar_config"]["Body"]["ClockSource"], "1");
     assert!(m.settings["correction_csv"].as_str().unwrap().starts_with("Laser id,"));
     h.stop();

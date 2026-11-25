@@ -21,6 +21,11 @@ fn fixture(name: &str) -> Vec<u8> {
 
 /// 200 Hesai, 100 Livox point and 20 IMU datagrams of real lidar data, interleaved, timestamps increasing.
 fn mini_pcap(dir: &Path) -> PathBuf {
+    mini_pcap_with(dir, true)
+}
+
+/// `livox` false: Hesai datagrams only, so a replayed Livox never sends anything.
+fn mini_pcap_with(dir: &Path, livox: bool) -> PathBuf {
     let (h1, h2, pts, imu) =
         (fixture("hesai_real_1262.bin"), fixture("hesai_real_1266.bin"), fixture("livox_real_points.bin"), fixture("livox_real_imu.bin"));
     let mut v = Vec::new();
@@ -31,6 +36,9 @@ fn mini_pcap(dir: &Path) -> PathBuf {
     };
     for i in 0..200 {
         push(2368, if i % 2 == 0 { &h1 } else { &h2 });
+        if !livox {
+            continue;
+        }
         if i % 2 == 0 {
             push(56301, &pts);
         }
@@ -129,6 +137,14 @@ fn session_json(dir: &Path) -> Value {
     serde_json::from_slice(&std::fs::read(dir.join("session.json")).unwrap()).unwrap()
 }
 
+fn events(dir: &Path) -> Vec<Value> {
+    std::fs::read_to_string(dir.join("events.jsonl")).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+}
+
+fn sigterm(child: &Child) {
+    assert!(Command::new("kill").args(["-TERM", &child.id().to_string()]).status().unwrap().success());
+}
+
 #[test]
 fn port_owner_detected() {
     let s = UdpSocket::bind("0.0.0.0:0").unwrap();
@@ -202,9 +218,23 @@ fn clean_stop_on_sigterm() {
     assert_eq!(std::fs::read(dir.join("hesai_correction.dat")).unwrap(), std::fs::read(CORRECTION).unwrap());
     let cal: Value = serde_json::from_slice(&std::fs::read(dir.join("calibration.json")).unwrap()).unwrap();
     assert!(cal.is_null());
-    for l in std::fs::read_to_string(dir.join("events.jsonl")).unwrap().lines() {
-        serde_json::from_str::<Value>(l).unwrap();
+    // One event schema: every line has an event name and host_rx_ns, never the old host_ns.
+    let ev = events(&dir);
+    for e in &ev {
+        assert!(e["event"].is_string() && e["host_rx_ns"].is_u64() && e.get("host_ns").is_none(), "{e}");
     }
+    // PTP reading logged every second whatever the lock state (a replay has none: null state).
+    assert!(ev.iter().any(|e| e["event"] == "ptp_status" && e["sensor"] == "hesai" && e["state"].is_null()), "{ev:?}");
+    // The recording keeps its own loss figures.
+    for m in &s.session().sensors {
+        let f = &m.settings["final_status"];
+        assert!(f["packets"].as_u64().unwrap() > 0, "{}: {f}", m.id);
+        for k in ["lost", "loss_exact", "malformed", "stalled_ns", "rcvbuf_actual", "sync", "recent_errors"] {
+            assert!(f.get(k).is_some(), "{}: final_status lacks {k}: {f}", m.id);
+        }
+        assert!(f["sync"]["state"].is_string(), "{f}");
+    }
+    assert_eq!(s.session().sensors.iter().map(|m| m.streams.clone()).collect::<Vec<_>>(), [vec!["hesai"], vec!["livox_points", "livox_imu"]]);
 }
 
 #[test]
@@ -219,6 +249,8 @@ fn status_lines_are_json() {
     for k in ["t", "hesai", "livox", "bytes", "free_bytes", "eta_full_s", "stalled"] {
         assert!(parsed.iter().all(|v| v.get(k).is_some()), "missing {k}: {lines:?}");
     }
+    // SyncState is always an object with a "state" tag.
+    assert!(parsed.iter().all(|v| v["hesai"]["sync"]["state"].is_string() && v["livox"]["sync"]["state"].is_string()), "{lines:?}");
     let j = session_json(&session_dir(&tmp.path().join("root")));
     assert_eq!(j["stop_reason"], "duration");
 }
@@ -270,4 +302,91 @@ fn live_record_10s() {
     for n in ["hesai", "livox_points", "livox_imu"] {
         assert!(s.session().streams[n].packets > 0, "{n}");
     }
+}
+
+#[test]
+fn stderr_closed_still_finishes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pcap = mini_pcap(tmp.path());
+    let root = tmp.path().join("root");
+    // stderr is a pipe whose read end is already closed: every diagnostic write gets EPIPE.
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let child = Command::new(RIGD)
+        .args(["record", "--root", root.to_str().unwrap(), "--name", "t", "--loop"])
+        .args(["--replay-pcap", pcap.to_str().unwrap(), "--replay-correction", CORRECTION])
+        .args(["--min-free-bytes", &u64::MAX.to_string()])
+        .env("HOME", tmp.path())
+        .stdout(Stdio::null())
+        .stderr(writer)
+        .spawn()
+        .unwrap();
+    let mut r = Rigd { child, lines: channel().1 };
+    let status = r.wait();
+    assert_eq!(status.code(), Some(3));
+    let j = session_json(&session_dir(&root));
+    assert_eq!(j["stop_reason"], "disk_full");
+    assert!(j["ended_utc"].is_string());
+}
+
+#[test]
+fn stderr_reader_gone_during_run_still_finishes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let free = rigd::disk::free_bytes(tmp.path());
+    assert!(free > 3_000_000_000, "test needs > 3 GB free in the temp dir, have {free}");
+    // 1 GB above the stop threshold: at the replay's ~5 MB/s that is minutes away, so the
+    // 30-minute warning fires but the disk stop does not.
+    let mut r = Rigd::replay(tmp.path(), &["--loop", "--min-free-bytes", &(free - 1_000_000_000).to_string()]);
+    r.wait_for_data();
+    drop(r.child.stderr.take()); // reader closes mid-run
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let l = r.lines.recv_timeout(deadline.saturating_duration_since(Instant::now())).expect("no status line with eta < 30 min");
+        let v: Value = serde_json::from_str(&l).unwrap();
+        if v["eta_full_s"].as_f64().is_some_and(|e| e < 1800.0) {
+            break;
+        }
+    }
+    std::thread::sleep(Duration::from_millis(500)); // the warning goes to the closed stderr right after that line
+    sigterm(&r.child);
+    let status = r.wait();
+    assert_eq!(status.code(), Some(0));
+    let dir = session_dir(&tmp.path().join("root"));
+    let j = session_json(&dir);
+    assert_eq!(j["stop_reason"], "user");
+    assert!(j["ended_utc"].is_string());
+    assert!(events(&dir).iter().any(|e| e["event"] == "disk_warning"), "no disk_warning event");
+}
+
+#[test]
+fn never_receiving_sensor_logs_dropout() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pcap = mini_pcap_with(tmp.path(), false);
+    let root = tmp.path().join("root");
+    let args = ["record", "--root", root.to_str().unwrap(), "--name", "t", "--duration", "3"];
+    let mut r = Rigd::spawn(tmp.path(), &[&args[..], &["--replay-pcap", pcap.to_str().unwrap(), "--replay-correction", CORRECTION]].concat());
+    let status = r.wait();
+    assert_eq!(status.code(), Some(0), "stderr: {}", r.stderr());
+    let ev: Vec<Value> = events(&session_dir(&root)).into_iter().filter(|e| e["sensor"] == "livox").collect();
+    let starts: Vec<&Value> = ev.iter().filter(|e| e["event"] == "dropout_start").collect();
+    assert_eq!(starts.len(), 1, "{ev:?}");
+    assert_eq!(starts[0]["never_received"], true);
+    assert!(starts[0]["host_rx_ns"].as_u64().unwrap() > 0);
+    let ends: Vec<&Value> = ev.iter().filter(|e| e["event"] == "dropout_end").collect();
+    assert_eq!(ends.len(), 1, "{ev:?}");
+    assert_eq!(ends[0]["open"], true);
+}
+
+#[test]
+fn bogus_host_ip_exits_4_before_discovery() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let t = Instant::now();
+    let mut r = Rigd::spawn(tmp.path(), &["record", "--no-hesai", "--host-ip", "10.255.255.1", "--root", root.to_str().unwrap(), "--name", "t"]);
+    let status = r.wait_within(Duration::from_secs(5));
+    let err = r.stderr();
+    assert_eq!(status.code(), Some(4), "stderr: {err}");
+    assert!(t.elapsed() < Duration::from_secs(2), "took {:?}: discovery ran", t.elapsed()); // discovery alone waits 2 s
+    assert!(err.contains("10.255.255.1") && !err.contains("discovery"), "stderr: {err}");
+    assert!(!root.exists(), "session folder created");
 }

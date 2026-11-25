@@ -1,25 +1,24 @@
 //! pcap capture -> recording session.
 use crate::pcap::{for_each_udp, PcapStats};
 use chrono::{DateTime, Utc};
-use rig_proto::{parse_hesai, parse_livox};
-use rig_rec::{RecHeader, SessionWriter};
+use rig_proto::{livox_sync_code, parse_hesai, parse_livox};
+use rig_rec::{RecHeader, SessionWriter, KIND_HESAI, STREAMS};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-/// (stream name, kind, UDP destination port); index into `Summary` arrays.
-pub const STREAMS: [(&str, u8, u16); 3] = [("hesai", 0, 2368), ("livox_points", 1, 56301), ("livox_imu", 2, 56401)];
-
-/// `(sensor_ts_ns, sync)` of a datagram for `STREAMS[i]`, `None` if undecodable. Hesai in a capture is
-/// assumed PTP-synced (2); Livox reports its own `time_type`. Shared with `rigd`'s pcap replay.
-pub fn parse_stamp(i: usize, payload: &[u8]) -> Option<(u64, u8)> {
-    if i == 0 {
-        parse_hesai(payload).ok().map(|p| (p.sensor_ts_ns, 2))
+/// `(sensor_ts_ns, sync)` of a datagram of record `kind`, `None` if undecodable. Hesai gets sync 0
+/// (unknown): a capture cannot prove the lidar was PTP-locked. Livox reports its own `time_type`.
+/// Shared with `rigd`'s pcap replay.
+pub fn parse_stamp(kind: u8, payload: &[u8]) -> Option<(u64, u8)> {
+    if kind == KIND_HESAI {
+        parse_hesai(payload).ok().map(|p| (p.sensor_ts_ns, 0))
     } else {
-        parse_livox(payload).ok().map(|p| (p.sensor_ts_ns, if p.time_type == 1 { 2 } else { 1 }))
+        parse_livox(payload).ok().map(|p| (p.sensor_ts_ns, livox_sync_code(p.time_type)))
     }
 }
 
+/// Per-stream arrays are indexed like `rig_rec::STREAMS`.
 pub struct Summary {
     pub dir: PathBuf,
     pub packets: [u64; 3],
@@ -37,15 +36,16 @@ struct State {
 impl State {
     fn new(root: &Path, name: &str, now: DateTime<Utc>) -> io::Result<Self> {
         let mut w = SessionWriter::create(root, name, now)?;
-        for (n, kind, _) in STREAMS {
-            w.stream(n, kind)?;
+        for st in STREAMS {
+            w.stream(st.name, st.kind)?;
         }
         Ok(Self { w, packets: [0; 3], malformed: [0; 3] })
     }
 
     fn record(&mut self, i: usize, host_rx_ns: u64, payload: &[u8]) -> io::Result<()> {
-        let (name, kind, _) = STREAMS[i];
-        let (sensor_ts_ns, sync) = parse_stamp(i, payload).unwrap_or_else(|| {
+        let st = &STREAMS[i];
+        let (name, kind) = (st.name, st.kind);
+        let (sensor_ts_ns, sync) = parse_stamp(kind, payload).unwrap_or_else(|| {
             self.malformed[i] += 1;
             (0, 0)
         });
@@ -75,7 +75,7 @@ pub fn convert(input: &Path, out_root: &Path, name: &str) -> io::Result<Summary>
                     .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad pcap timestamp"))?;
                 st = Some(State::new(out_root, name, now)?);
             }
-            match STREAMS.iter().position(|s| s.2 == d.dst_port) {
+            match STREAMS.iter().position(|s| s.port == d.dst_port) {
                 Some(i) => st.as_mut().unwrap().record(i, d.ts_ns, &d.payload),
                 None => Ok(()),
             }

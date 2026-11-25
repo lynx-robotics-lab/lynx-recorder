@@ -1,4 +1,5 @@
-use rig_tools::convert::{convert, STREAMS};
+use rig_rec::STREAMS;
+use rig_tools::convert::convert;
 use std::path::Path;
 use std::time::Instant;
 
@@ -14,7 +15,7 @@ fn main() {
             let per: Vec<String> = STREAMS
                 .iter()
                 .enumerate()
-                .map(|(i, (n, _, _))| format!("{n}={} (malformed {})", s.packets[i], s.malformed[i]))
+                .map(|(i, st)| format!("{}={} (malformed {})", st.name, s.packets[i], s.malformed[i]))
                 .collect();
             println!(
                 "{}: {} | pcap frames={} udp={} skipped={} | {:.1}s",

@@ -5,14 +5,14 @@ use crate::replay::{now_ns, ReplaySensor};
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use crossbeam_channel::{bounded, unbounded, Receiver, RecvTimeoutError, Sender};
-use rig_rec::{RecHeader, SensorMeta, SessionWriter};
-use rig_sensors::livox::discover;
+use rig_rec::{stream_by_kind, RecHeader, SensorMeta, SessionWriter, KIND_HESAI, KIND_LIVOX_IMU, KIND_LIVOX_POINTS};
+use rig_sensors::livox::{discover, DISCOVERY_PORT};
 use rig_sensors::{Hesai, HesaiCgi, Livox, RawPacket, Sensor, SensorStatus, SyncState};
-use rig_tools::convert::STREAMS;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
+use std::fmt::Display;
 use std::io::{self, Write};
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, UdpSocket};
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -26,16 +26,14 @@ pub const EXIT_PORT_BUSY: i32 = 2;
 pub const EXIT_DISK_FULL: i32 = 3;
 pub const EXIT_SENSOR: i32 = 4;
 
-const HESAI_PORT: u16 = 2368;
 const HESAI_PTC_PORT: u16 = 9347;
-const LIVOX_DISCOVERY_PORT: u16 = 56000;
 const LIVOX_CMD_PORT: u16 = 56100;
 const LIVOX_HOST_CMD_PORT: u16 = 56101;
-const LIVOX_POINT_PORT: u16 = 56301;
-const LIVOX_IMU_PORT: u16 = 56401;
 const CHANNEL_CAP: usize = 65536;
 const TICK: Duration = Duration::from_millis(50);
 const DROPOUT_NS: u64 = 250_000_000;
+/// Extra time a sensor gets after the recording starts before "never received" counts as a dropout.
+const FIRST_PACKET_GRACE_NS: u64 = 1_000_000_000;
 const DISK_WARN_S: f64 = 1800.0;
 const RATE_WINDOW: usize = 10;
 
@@ -83,10 +81,21 @@ pub fn run(o: Opts) -> i32 {
     match record(o) {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("rigd: {e:#}");
+            diag(format_args!("{e:#}"));
             EXIT_OTHER
         }
     }
+}
+
+/// Every rigd diagnostic goes here. A closed or broken stderr must never stop a recording, so write
+/// errors are ignored (`eprintln!` would panic).
+fn diag(msg: impl Display) {
+    let _ = writeln!(io::stderr().lock(), "rigd: {msg}");
+}
+
+/// UDP port the data of record `kind` arrives on.
+fn data_port(kind: u8) -> u16 {
+    stream_by_kind(kind).expect("known kind").port
 }
 
 fn record(o: Opts) -> Result<i32> {
@@ -113,17 +122,24 @@ fn record(o: Opts) -> Result<i32> {
             sensors.push(Box::new(ReplaySensor::new("livox", pcap.clone(), o.replay_loop, o.replay_rate, None)));
         }
     } else {
+        // The Livox is told to stream to --host-ip: if no interface has it, nothing would ever arrive.
+        if !o.no_livox {
+            if let Err(e) = UdpSocket::bind((o.host_ip, 0)) {
+                diag(format_args!("--host-ip {} is not an address of this machine ({e}); add it to the rig interface or pass the right --host-ip", o.host_ip));
+                return Ok(EXIT_SENSOR);
+            }
+        }
         let mut ports = Vec::new();
         if !o.no_hesai {
-            ports.push(HESAI_PORT);
+            ports.push(data_port(KIND_HESAI));
         }
         if !o.no_livox {
-            ports.extend([LIVOX_DISCOVERY_PORT, LIVOX_POINT_PORT, LIVOX_IMU_PORT, LIVOX_HOST_CMD_PORT]);
+            ports.extend([DISCOVERY_PORT, data_port(KIND_LIVOX_POINTS), data_port(KIND_LIVOX_IMU), LIVOX_HOST_CMD_PORT]);
         }
         let busy = busy_report(&ports);
         if !busy.is_empty() {
             for l in busy {
-                eprintln!("rigd: {l}");
+                diag(l);
             }
             return Ok(EXIT_PORT_BUSY);
         }
@@ -132,40 +148,41 @@ fn record(o: Opts) -> Result<i32> {
             if !o.no_configure {
                 hesai_extra = configure_hesai(&HesaiCgi::new(base.clone()));
             }
-            sensors.push(Box::new(Hesai::new(o.hesai_ip, HESAI_PORT, HESAI_PTC_PORT, base)));
+            sensors.push(Box::new(Hesai::new(o.hesai_ip, data_port(KIND_HESAI), HESAI_PTC_PORT, base)));
         }
         if !o.no_livox {
-            let found = match discover(Duration::from_secs(2)) {
+            let found = match discover(o.host_ip, Some(o.livox_ip), Duration::from_secs(2)) {
                 Ok(f) => f,
                 Err(e) => {
-                    eprintln!("rigd: livox discovery failed: {e:#}");
+                    diag(format_args!("livox discovery failed: {e:#}"));
                     return Ok(EXIT_SENSOR);
                 }
             };
             let Some((_, info)) = found.into_iter().find(|(ip, info)| *ip == o.livox_ip || info.ip == o.livox_ip) else {
-                eprintln!("rigd: livox {} not found by discovery", o.livox_ip);
+                diag(format_args!("livox {} not found by discovery", o.livox_ip));
                 return Ok(EXIT_SENSOR);
             };
-            let l = Livox::new(o.livox_ip, o.host_ip, LIVOX_CMD_PORT, LIVOX_HOST_CMD_PORT, LIVOX_POINT_PORT, LIVOX_IMU_PORT).with_info(info);
+            let (points, imu) = (data_port(KIND_LIVOX_POINTS), data_port(KIND_LIVOX_IMU));
+            let l = Livox::new(o.livox_ip, o.host_ip, LIVOX_CMD_PORT, LIVOX_HOST_CMD_PORT, points, imu).with_info(info);
             livox_events = Some(l.events());
             sensors.push(Box::new(l));
         }
     }
 
     if stop.load(Relaxed) {
-        eprintln!("rigd: interrupted during setup; nothing started");
+        diag("interrupted during setup; nothing started");
         return Ok(EXIT_OK);
     }
     // Start before creating the session: a failed start leaves no folder; packets wait in the channel.
     let (tx, rx) = bounded::<RawPacket>(CHANNEL_CAP);
     for s in sensors.iter_mut() {
         if let Err(e) = s.start(tx.clone()) {
-            eprintln!("rigd: {} start failed: {e:#}", s.id());
+            diag(format_args!("{} start failed: {e:#}", s.id()));
             return Ok(EXIT_SENSOR); // dropping `sensors` stops the ones already started
         }
     }
     if stop.load(Relaxed) {
-        eprintln!("rigd: interrupted during startup; nothing recorded");
+        diag("interrupted during startup; nothing recorded");
         return Ok(EXIT_OK);
     }
 
@@ -175,7 +192,7 @@ fn record(o: Opts) -> Result<i32> {
         drop(sensors);
         w.session.notes = format!("setup failed: {e}");
         let reason = io_stop_reason(&e);
-        eprintln!("rigd: session setup failed: {e}");
+        diag(format_args!("session setup failed: {e}"));
         let ok = finish(w, reason);
         return Ok(final_exit(reason, ok));
     }
@@ -194,7 +211,18 @@ fn record(o: Opts) -> Result<i32> {
             let _ = writeln!(io::stdout().lock(), "{l}"); // a closed stdout must not kill the recording
         }
     });
-    let reason = main_loop(&o, &sensors, &stop, &writer, &tx, &ev_tx, &status_tx, livox_events.as_ref(), &bytes);
+    let ctx = Loop {
+        o: &o,
+        sensors: &sensors,
+        stop: &stop,
+        writer: &writer,
+        tx: &tx,
+        ev: &ev_tx,
+        status: &status_tx,
+        livox_events: livox_events.as_ref(),
+        bytes: &bytes,
+    };
+    let reason = main_loop(&ctx);
     drop(status_tx);
 
     // Stop order: sensors (join), forward their last events, close the channel, drain it in the writer, finish.
@@ -207,15 +235,21 @@ fn record(o: Opts) -> Result<i32> {
     drop(tx);
     drop(ev_tx);
     let Ok((mut w, written)) = writer.join() else {
-        eprintln!("rigd: writer thread panicked; session left unfinished (data up to the last flush is readable)");
+        diag("writer thread panicked; session left unfinished (data up to the last flush is readable)");
         return Ok(EXIT_OTHER);
     };
+    // The recording keeps its own loss figures: each sensor's counters after it stopped.
+    for s in &sensors {
+        if let Some(m) = w.session.sensors.iter_mut().find(|m| m.id == s.id()) {
+            m.settings["final_status"] = serde_json::to_value(s.status()).unwrap_or(Value::Null);
+        }
+    }
     // Force the final flush here so a failure decides the stop reason (finish would write "user" regardless).
     let flushed = written.and_then(|_| w.tick(Instant::now() + Duration::from_secs(1)));
     let reason = match flushed {
         Ok(()) => reason,
         Err(e) => {
-            eprintln!("rigd: write failed: {e}");
+            diag(format_args!("write failed: {e}"));
             w.session.notes = format!("write failed: {e}");
             io_stop_reason(&e)
         }
@@ -253,11 +287,11 @@ fn exit_code(reason: &str) -> i32 {
 fn finish(w: SessionWriter, reason: &str) -> bool {
     match w.finish(reason, Utc::now()) {
         Ok(dir) => {
-            eprintln!("rigd: session {} closed ({reason})", dir.display());
+            diag(format_args!("session {} closed ({reason})", dir.display()));
             true
         }
         Err(e) => {
-            eprintln!("rigd: finishing session ({reason}) failed: {e}");
+            diag(format_args!("finishing session ({reason}) failed: {e}"));
             false
         }
     }
@@ -286,7 +320,7 @@ fn configure_hesai(cgi: &HesaiCgi) -> Value {
         Err(e) => errors.push(format!("config_after: {e:#}")),
     }
     if !errors.is_empty() {
-        eprintln!("rigd: hesai configure: {}", errors.join("; "));
+        diag(format_args!("hesai configure: {}", errors.join("; ")));
     }
     out["configure_errors"] = json!(errors);
     out
@@ -297,15 +331,15 @@ fn setup_session(w: &mut SessionWriter, sensors: &[Box<dyn Sensor>], hesai_extra
     w.session.app_version = env!("CARGO_PKG_VERSION").into();
     w.session.clock_source = "pc_ptp".into();
     for s in sensors {
-        let m = session_meta(s.meta(), hesai_extra);
+        let m = with_configure_results(s.meta(), hesai_extra);
         if m.id == "hesai" {
             if let Some(csv) = m.settings["correction_csv"].as_str() {
                 w.write_file("hesai_correction.dat", csv.as_bytes())?;
             }
             w.write_file("hesai_lidar_config.json", &serde_json::to_vec_pretty(&m.settings["lidar_config"])?)?;
         }
-        for (name, kind, _) in STREAMS.iter().filter(|st| m.streams.iter().any(|n| n == st.0)) {
-            w.stream(name, *kind)?;
+        for st in m.streams.iter().filter_map(|n| rig_rec::stream_by_name(n)) {
+            w.stream(st.name, st.kind)?;
         }
         w.session.sensors.push(m);
     }
@@ -326,19 +360,13 @@ fn setup_session(w: &mut SessionWriter, sensors: &[Box<dyn Sensor>], hesai_extra
     w.write_session()
 }
 
-/// `meta()` as recorded in `session.json`: the Hesai gets the configure results merged in, and `streams`
-/// names the `.rpk` streams rigd writes for the sensor (rig-sensors reports packet kinds such as
-/// `hesai_point` / `livox_point`, which are not file names).
-fn session_meta(mut m: SensorMeta, hesai_extra: &Value) -> SensorMeta {
-    let kinds: &[u8] = if m.id == "hesai" {
+/// `meta()` as recorded in `session.json`: the Hesai gets the configure results merged into `settings`.
+fn with_configure_results(mut m: SensorMeta, hesai_extra: &Value) -> SensorMeta {
+    if m.id == "hesai" {
         for (k, v) in hesai_extra.as_object().into_iter().flatten() {
             m.settings[k] = v.clone();
         }
-        &[0]
-    } else {
-        &[1, 2]
-    };
-    m.streams = STREAMS.iter().filter(|s| kinds.contains(&s.1)).map(|s| s.0.to_string()).collect();
+    }
     m
 }
 
@@ -350,7 +378,7 @@ fn writer_loop(mut w: SessionWriter, rx: Receiver<RawPacket>, ev: Receiver<Value
         loop {
             match rx.recv_timeout(TICK) {
                 Ok(p) => {
-                    let name = STREAMS.iter().find(|s| s.1 == p.kind).map_or_else(|| format!("kind{}", p.kind), |s| s.0.to_string());
+                    let name = stream_by_kind(p.kind).map_or_else(|| format!("kind{}", p.kind), |s| s.name.to_string());
                     let h = RecHeader { host_rx_ns: p.host_rx_ns, sensor_ts_ns: p.sensor_ts_ns, sync: p.sync, kind: p.kind, len: 0 };
                     w.stream(&name, p.kind)?.append(h, &p.payload)?;
                     bytes.fetch_add(20 + p.payload.len() as u64, Relaxed);
@@ -373,25 +401,38 @@ fn writer_loop(mut w: SessionWriter, rx: Receiver<RawPacket>, ev: Receiver<Value
 }
 
 /// Per-sensor outage detector over sampled `last_rx_ns`.
-#[derive(Default)]
 struct Dropout {
-    /// `last_rx_ns` when the open dropout began.
+    /// Recording start (host ns): the reference while the sensor has sent nothing yet.
+    start_ns: u64,
+    /// Reference time (last packet, or `start_ns`) when the open dropout began.
     open: Option<u64>,
 }
 
 impl Dropout {
+    fn new(start_ns: u64) -> Self {
+        Self { start_ns, open: None }
+    }
+
+    /// `last_rx_ns` 0 = nothing received yet: that counts as a dropout from the recording start once the
+    /// first-packet grace has passed too, flagged `"never_received": true`.
     /// `stalled`: the sensor was blocked on a full channel recently, so a quiet `last_rx_ns` is our backlog, not an outage.
     fn update(&mut self, sensor: &str, now_ns: u64, last_rx_ns: u64, stalled: bool) -> Option<Value> {
+        let never = last_rx_ns == 0;
+        let (last, limit) = if never { (self.start_ns, DROPOUT_NS + FIRST_PACKET_GRACE_NS) } else { (last_rx_ns, DROPOUT_NS) };
         match self.open {
-            None if last_rx_ns != 0 && !stalled && now_ns.saturating_sub(last_rx_ns) > DROPOUT_NS => {
-                self.open = Some(last_rx_ns);
-                Some(json!({"event": "dropout_start", "sensor": sensor, "host_ns": last_rx_ns}))
+            None if !stalled && now_ns.saturating_sub(last) > limit => {
+                self.open = Some(last);
+                let mut e = json!({"event": "dropout_start", "sensor": sensor, "host_rx_ns": last});
+                if never {
+                    e["never_received"] = json!(true);
+                }
+                Some(e)
             }
             // ponytail: gap is measured to the newest packet at the 50 ms sample, so it can read up to 50 ms long.
-            Some(start) if last_rx_ns != start => {
+            Some(start) if last != start => {
                 self.open = None;
-                let gap_ms = last_rx_ns.saturating_sub(start) as f64 / 1e6;
-                Some(json!({"event": "dropout_end", "sensor": sensor, "host_ns": last_rx_ns, "gap_ms": gap_ms}))
+                let gap_ms = last.saturating_sub(start) as f64 / 1e6;
+                Some(json!({"event": "dropout_end", "sensor": sensor, "host_rx_ns": last, "gap_ms": gap_ms}))
             }
             _ => None,
         }
@@ -401,8 +442,18 @@ impl Dropout {
     fn close(&mut self, sensor: &str, now_ns: u64) -> Option<Value> {
         let start = self.open.take()?;
         let gap_ms = now_ns.saturating_sub(start) as f64 / 1e6;
-        Some(json!({"event": "dropout_end", "sensor": sensor, "host_ns": now_ns, "gap_ms": gap_ms, "open": true}))
+        Some(json!({"event": "dropout_end", "sensor": sensor, "host_rx_ns": now_ns, "gap_ms": gap_ms, "open": true}))
     }
+}
+
+/// 1 Hz `ptp_status` event from the sensor's last raw PTP reading, whatever the lock state. `state` and
+/// `offset_ns` are null when there is no reading (CGI unreachable, not polled yet, or a replay source).
+fn ptp_event(sensor: &str, st: &SensorStatus, now_ns: u64) -> Value {
+    let (state, offset) = match &st.last_ptp {
+        Some((s, o)) => (json!(s), json!(o)),
+        None => (Value::Null, Value::Null),
+    };
+    json!({"event": "ptp_status", "sensor": sensor, "state": state, "offset_ns": offset, "host_rx_ns": now_ns})
 }
 
 fn sync_name(s: &SyncState) -> &'static str {
@@ -431,22 +482,29 @@ struct Track {
     sync: Option<&'static str>,
 }
 
+/// What the control loop works on.
+struct Loop<'a> {
+    o: &'a Opts,
+    sensors: &'a [Box<dyn Sensor>],
+    stop: &'a AtomicBool,
+    writer: &'a JoinHandle<(SessionWriter, io::Result<()>)>,
+    tx: &'a Sender<RawPacket>,
+    ev: &'a Sender<Value>,
+    status: &'a Sender<String>,
+    livox_events: Option<&'a Receiver<Value>>,
+    bytes: &'a AtomicU64,
+}
+
 /// Runs until a stop condition; returns the stop reason. Writer failure returns "error" (refined by the caller).
-fn main_loop(
-    o: &Opts,
-    sensors: &[Box<dyn Sensor>],
-    stop: &AtomicBool,
-    writer: &JoinHandle<(SessionWriter, io::Result<()>)>,
-    tx: &Sender<RawPacket>,
-    ev: &Sender<Value>,
-    status: &Sender<String>,
-    livox_events: Option<&Receiver<Value>>,
-    bytes: &AtomicU64,
-) -> &'static str {
+fn main_loop(c: &Loop) -> &'static str {
+    let Loop { o, sensors, stop, writer, tx, ev, status, livox_events, bytes } = *c;
     let t0 = Instant::now();
+    let start_ns = now_ns();
     let mut next_sec = t0;
-    let mut tracks: Vec<Track> =
-        sensors.iter().map(|_| Track { dropout: Dropout::default(), stalled_ns: 0, stall_seen: None, stalled_ns_at_status: 0, sync: None }).collect();
+    let mut tracks: Vec<Track> = sensors
+        .iter()
+        .map(|_| Track { dropout: Dropout::new(start_ns), stalled_ns: 0, stall_seen: None, stalled_ns_at_status: 0, sync: None })
+        .collect();
     let mut hist: VecDeque<(Instant, u64)> = VecDeque::new();
     let mut disk_warned = false;
     let event = |v: Value| drop(ev.send(v)); // send fails only if the writer is gone, which ends the loop
@@ -481,7 +539,7 @@ fn main_loop(
                 let name = sync_name(&st.sync);
                 if tr.sync != Some(name) {
                     tr.sync = Some(name);
-                    event(json!({"event": "sync_change", "sensor": "hesai", "state": name, "host_ns": now_ns}));
+                    event(json!({"event": "sync_change", "sensor": "hesai", "state": name, "host_rx_ns": now_ns}));
                 }
             }
         }
@@ -514,19 +572,17 @@ fn main_loop(
                 "stalled": stalled,
             });
             let _ = status.try_send(line.to_string()); // full = printer stuck: drop the line
-            for (s, st) in sensors.iter().zip(&statuses) {
-                if let (true, SyncState::PtpLocked { offset_ns }) = (s.id() == "hesai", st.sync) {
-                    event(json!({"event": "ptp_offset", "sensor": "hesai", "offset_ns": offset_ns, "host_ns": now_ns}));
-                }
+            for (s, st) in sensors.iter().zip(&statuses).filter(|(s, _)| s.id() == "hesai") {
+                event(ptp_event(s.id(), st, now_ns));
             }
             if free <= o.min_free_bytes {
-                eprintln!("rigd: {free} bytes free (minimum {}): stopping", o.min_free_bytes);
+                diag(format_args!("{free} bytes free (minimum {}): stopping", o.min_free_bytes));
                 break "disk_full";
             }
             if let Some(eta) = eta.filter(|&e| e < DISK_WARN_S && !disk_warned) {
                 disk_warned = true;
-                eprintln!("rigd: disk full in about {:.0} min", eta / 60.0);
-                event(json!({"event": "disk_warning", "free_bytes": free, "eta_full_s": eta, "host_ns": now_ns}));
+                diag(format_args!("disk full in about {:.0} min", eta / 60.0));
+                event(json!({"event": "disk_warning", "free_bytes": free, "eta_full_s": eta, "host_rx_ns": now_ns}));
             }
         }
         std::thread::sleep(TICK);
@@ -548,12 +604,13 @@ mod tests {
 
     #[test]
     fn dropout_opens_after_250ms_and_closes_on_resume() {
-        let mut d = Dropout::default();
-        assert!(d.update("h", 1000 * MS, 0, false).is_none(), "no packets yet: no dropout");
+        let mut d = Dropout::new(900 * MS);
+        assert!(d.update("h", 1000 * MS, 0, false).is_none(), "no packets yet, within the first-packet grace: no dropout");
         assert!(d.update("h", 1200 * MS, 1000 * MS, false).is_none());
         assert!(d.update("h", 1300 * MS, 1000 * MS, true).is_none(), "stalled: our backlog, not an outage");
         let e = d.update("h", 1300 * MS, 1000 * MS, false).unwrap();
-        assert_eq!((e["event"].as_str(), e["host_ns"].as_u64()), (Some("dropout_start"), Some(1000 * MS)));
+        assert_eq!((e["event"].as_str(), e["host_rx_ns"].as_u64()), (Some("dropout_start"), Some(1000 * MS)));
+        assert!(e.get("never_received").is_none());
         assert!(d.update("h", 1900 * MS, 1000 * MS, false).is_none(), "start emitted once");
         let e = d.update("h", 2000 * MS, 1800 * MS, false).unwrap();
         assert_eq!((e["event"].as_str(), e["gap_ms"].as_f64()), (Some("dropout_end"), Some(800.0)));
@@ -566,7 +623,54 @@ mod tests {
     }
 
     #[test]
-    fn session_meta_uses_file_stream_names() {
+    fn never_received_is_one_dropout_from_the_start() {
+        let mut d = Dropout::new(1000 * MS);
+        assert!(d.update("l", 2200 * MS, 0, false).is_none(), "within 250 ms + 1 s grace");
+        assert!(d.update("l", 2300 * MS, 0, true).is_none(), "stalled");
+        let e = d.update("l", 2300 * MS, 0, false).unwrap();
+        assert_eq!(e, json!({"event": "dropout_start", "sensor": "l", "host_rx_ns": 1000 * MS, "never_received": true}));
+        for t in 1..40 {
+            assert!(d.update("l", 2300 * MS + t * 50 * MS, 0, false).is_none(), "opened once, no flapping");
+        }
+        let e = d.close("l", 5000 * MS).unwrap();
+        assert_eq!((e["open"].as_bool(), e["gap_ms"].as_f64()), (Some(true), Some(4000.0)));
+        // First packet after a never_received dropout closes it.
+        let mut d = Dropout::new(1000 * MS);
+        d.update("l", 2300 * MS, 0, false).unwrap();
+        let e = d.update("l", 3000 * MS, 2900 * MS, false).unwrap();
+        assert_eq!((e["event"].as_str(), e["gap_ms"].as_f64()), (Some("dropout_end"), Some(1900.0)));
+    }
+
+    fn status(sync: SyncState, last_ptp: Option<(&str, Option<i64>)>) -> SensorStatus {
+        SensorStatus {
+            connected: true,
+            packets: 1,
+            malformed: 0,
+            lost: 0,
+            loss_exact: false,
+            sync,
+            last_rx_ns: 1,
+            rcvbuf_actual: 0,
+            stalled_ns: 0,
+            last_ptp: last_ptp.map(|(s, o)| (s.to_string(), o)),
+            errors: 0,
+            recent_errors: vec![],
+        }
+    }
+
+    #[test]
+    fn ptp_status_logged_whatever_the_lock_state() {
+        // Tracking with a 50 µs offset: not locked, the offset is still logged.
+        let e = ptp_event("hesai", &status(SyncState::Unsynced, Some(("Tracking", Some(50_000)))), 7);
+        assert_eq!(e, json!({"event": "ptp_status", "sensor": "hesai", "state": "Tracking", "offset_ns": 50_000, "host_rx_ns": 7}));
+        let e = ptp_event("hesai", &status(SyncState::Unsynced, Some(("Listening", None))), 8);
+        assert_eq!((e["state"].as_str(), e["offset_ns"].is_null()), (Some("Listening"), true));
+        let e = ptp_event("hesai", &status(SyncState::Unknown, None), 9);
+        assert!(e["state"].is_null() && e["offset_ns"].is_null() && e["host_rx_ns"] == 9);
+    }
+
+    #[test]
+    fn configure_results_merged_into_hesai_only() {
         let live = |id: &str, streams: &[&str]| SensorMeta {
             id: id.into(),
             model: "m".into(),
@@ -576,10 +680,10 @@ mod tests {
             streams: streams.iter().map(|s| s.to_string()).collect(),
         };
         let extra = json!({"config_before": 1, "configure_errors": []});
-        let h = session_meta(live("hesai", &["hesai_point"]), &extra);
+        let h = with_configure_results(live("hesai", &["hesai"]), &extra);
         assert_eq!(h.streams, ["hesai"]);
         assert_eq!((h.settings["config_before"].as_i64(), h.settings["lidar_config"]["a"].as_i64()), (Some(1), Some(1)));
-        let l = session_meta(live("livox", &["livox_point", "livox_imu"]), &extra);
+        let l = with_configure_results(live("livox", &["livox_points", "livox_imu"]), &extra);
         assert_eq!(l.streams, ["livox_points", "livox_imu"]);
         assert!(l.settings.get("config_before").is_none(), "hesai configure results only on the hesai");
     }

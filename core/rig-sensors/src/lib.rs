@@ -5,5 +5,5 @@ pub mod udp;
 
 pub use hesai::{get_correction, get_correction_csv, Hesai, HesaiCgi, LossCounter, PtcClient, PtpLockTracker};
 pub use livox::Livox;
-pub use sensor::{RawPacket, Sensor, SensorStatus, SyncState};
+pub use sensor::{ErrorLog, RawPacket, Sensor, SensorStatus, SyncState, RECENT_ERRORS};
 pub use udp::{bind_udp, recv_stamped};

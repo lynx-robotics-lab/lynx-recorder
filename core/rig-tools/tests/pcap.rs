@@ -62,7 +62,7 @@ fn pcap2rec_makes_session() {
 
     let h: Vec<_> = r.stream("hesai").unwrap().iter().collect();
     assert_eq!(h.len(), 2);
-    assert_eq!((h[0].1.host_rx_ns, h[0].1.sync, h[0].1.kind), (T0, 2, 0));
+    assert_eq!((h[0].1.host_rx_ns, h[0].1.sync, h[0].1.kind), (T0, 0, 0));
     assert_eq!(h[0].1.sensor_ts_ns, 1_795_603_519_000_000_000); // 2026-11-25 10:45:19 UTC
     assert_eq!((h[1].1.sensor_ts_ns, h[1].1.sync, h[1].2.len()), (0, 0, 10));
 

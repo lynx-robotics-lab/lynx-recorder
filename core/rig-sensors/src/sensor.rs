@@ -1,7 +1,9 @@
 use rig_rec::SensorMeta;
 use crossbeam_channel::{SendTimeoutError, Sender, TrySendError};
 use serde::Serialize;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// One datagram as received, stamped with the kernel receive time.
@@ -11,12 +13,14 @@ pub struct RawPacket {
     pub sensor_ts_ns: u64,
     /// 0 unknown, 1 unsynced, 2 PTP.
     pub sync: u8,
-    /// 0 = hesai_point.
+    /// Record kind, see `rig_rec::STREAMS`.
     pub kind: u8,
     pub payload: Vec<u8>,
 }
 
+/// Serialized as an object, e.g. `{"state":"ptp_locked","offset_ns":120}` or `{"state":"unknown"}`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
 pub enum SyncState {
     Unknown,
     Unsynced,
@@ -37,6 +41,45 @@ pub struct SensorStatus {
     pub rcvbuf_actual: usize,
     /// Total time the receive thread spent blocked on a full channel (consumer stall).
     pub stalled_ns: u64,
+    /// Last raw PTP reading `(state, offset_ns)` from the sensor (Hesai CGI); `None` when the sensor
+    /// has no such reading or the last poll failed.
+    pub last_ptp: Option<(String, Option<i64>)>,
+    /// Diagnostics since start (receive errors, short receive buffer, panicked threads). Sensors never print.
+    pub errors: u64,
+    /// The latest distinct diagnostics, oldest first, at most [`RECENT_ERRORS`].
+    pub recent_errors: Vec<String>,
+}
+
+pub const RECENT_ERRORS: usize = 8;
+
+/// Bounded diagnostics store behind `SensorStatus::errors` / `recent_errors`. A message equal to the
+/// newest one is only counted, so an error repeating at 10 Hz cannot flush out the others.
+#[derive(Default)]
+pub struct ErrorLog {
+    total: AtomicU64,
+    recent: Mutex<VecDeque<String>>,
+}
+
+impl ErrorLog {
+    pub fn push(&self, msg: impl Into<String>) {
+        let msg = msg.into();
+        self.total.fetch_add(1, Relaxed);
+        let mut r = self.recent.lock().unwrap_or_else(|e| e.into_inner());
+        if r.back() != Some(&msg) {
+            if r.len() == RECENT_ERRORS {
+                r.pop_front();
+            }
+            r.push_back(msg);
+        }
+    }
+
+    pub fn total(&self) -> u64 {
+        self.total.load(Relaxed)
+    }
+
+    pub fn recent(&self) -> Vec<String> {
+        self.recent.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect()
+    }
 }
 
 pub trait Sensor: Send {
@@ -66,5 +109,33 @@ pub fn send_blocking(tx: &Sender<RawPacket>, pkt: RawPacket, stop: &AtomicBool, 
             Err(SendTimeoutError::Timeout(_)) if stop.load(Relaxed) => return false,
             Err(SendTimeoutError::Timeout(p)) => pkt = p,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_log_is_bounded_and_dedupes_repeats() {
+        let l = ErrorLog::default();
+        for _ in 0..100 {
+            l.push("recv: boom");
+        }
+        assert_eq!((l.total(), l.recent()), (100, vec!["recv: boom".to_string()]));
+        for i in 0..20 {
+            l.push(format!("e{i}"));
+        }
+        let r = l.recent();
+        assert_eq!(r.len(), RECENT_ERRORS);
+        assert_eq!((r[0].as_str(), r[RECENT_ERRORS - 1].as_str()), ("e12", "e19"));
+    }
+
+    #[test]
+    fn sync_state_serializes_as_object() {
+        let j = |s: SyncState| serde_json::to_value(s).unwrap();
+        assert_eq!(j(SyncState::Unknown), serde_json::json!({"state": "unknown"}));
+        assert_eq!(j(SyncState::PtpSynced), serde_json::json!({"state": "ptp_synced"}));
+        assert_eq!(j(SyncState::PtpLocked { offset_ns: -5 }), serde_json::json!({"state": "ptp_locked", "offset_ns": -5}));
     }
 }

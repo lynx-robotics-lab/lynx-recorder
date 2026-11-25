@@ -1,6 +1,6 @@
 use rig_proto::ProtoError;
 use rig_sensors::livox::{
-    ctrl_frame, ctrl_frame_ex, discover_on, discover_request, kv_set, parse_ctrl_frame, parse_discovery_ack, setup_requests, Livox,
+    broadcast_addr, ctrl_frame, ctrl_frame_ex, discover_on, discovery_destinations, discover_request, kv_set, parse_ctrl_frame, parse_discovery_ack, setup_requests, Livox,
 };
 use rig_sensors::{RawPacket, Sensor, SyncState};
 use serde_json::{json, Value};
@@ -94,11 +94,14 @@ fn discover_local() {
         fake.send_to(DISC_ACK, from).unwrap();
         fake.send_to(DISC_ACK, from).unwrap(); // duplicate reply is collapsed
     });
-    let found = discover_on(free_udp_port(), dest, Duration::from_millis(400)).unwrap();
+    // A destination whose send fails (port 0: EINVAL) must not stop the request reaching the others.
+    let found = discover_on(free_udp_port(), &[SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0), dest], Duration::from_millis(400)).unwrap();
     t.join().unwrap();
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].0, Ipv4Addr::LOCALHOST);
     assert_eq!(found[0].1.ip, Ipv4Addr::new(192, 168, 1, 3));
+    // Every send failing is an error, not an empty result.
+    assert!(discover_on(free_udp_port(), &[SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)], Duration::from_millis(50)).is_err());
 }
 
 struct Rig {
@@ -183,7 +186,7 @@ fn livox_start_handshake_local() {
     assert_eq!(st.sync, SyncState::PtpSynced);
     let m = r.livox.meta();
     assert_eq!(m.id, "livox");
-    assert_eq!(m.streams, ["livox_point", "livox_imu"]);
+    assert_eq!(m.streams, ["livox_points", "livox_imu"]); // the .rpk stream names
     let acks = m.settings["acks"].as_array().unwrap();
     assert_eq!(acks.len(), 7);
     assert!(acks.iter().all(|a| a["ret_code"] == 0));
@@ -233,8 +236,9 @@ fn livox_sync_change_logged() {
     let events: Vec<Value> = ev.try_iter().collect();
     // First packet reports the initial state; the third packet changes it.
     assert_eq!(events.len(), 2, "{events:?}");
-    for (e, tt) in events.iter().zip([1, 0]) {
+    for (e, (tt, state)) in events.iter().zip([(1, "ptp"), (0, "unsynced")]) {
         assert_eq!((e["event"].clone(), e["sensor"].clone(), e["time_type"].clone()), (json!("sync_change"), json!("livox"), json!(tt)));
+        assert_eq!(e["state"], state);
         assert!(e["host_rx_ns"].as_u64().unwrap() > 0);
     }
     assert_eq!(r.livox.status().sync, SyncState::Unsynced);
@@ -251,4 +255,17 @@ fn livox_malformed_counted_and_forwarded() {
     send(r.point_port, &[0u8; 4000]);
     wait_for(|| r.livox.status().malformed == 2);
     assert!(r.rx.recv_timeout(Duration::from_millis(300)).is_err());
+}
+
+#[test]
+fn discovery_broadcast_from_host_ip() {
+    let m24 = Ipv4Addr::new(255, 255, 255, 0);
+    assert_eq!(broadcast_addr(Ipv4Addr::new(192, 168, 1, 100), m24), Ipv4Addr::new(192, 168, 1, 255));
+    assert_eq!(broadcast_addr(Ipv4Addr::new(10, 1, 2, 3), Ipv4Addr::new(255, 255, 0, 0)), Ipv4Addr::new(10, 1, 255, 255));
+    assert_eq!(broadcast_addr(Ipv4Addr::new(172, 16, 5, 9), Ipv4Addr::new(255, 255, 255, 252)), Ipv4Addr::new(172, 16, 5, 11));
+    // 127.0.0.1 is on lo (/8 on Linux): the netmask is read from the interface.
+    let d = discovery_destinations(Ipv4Addr::LOCALHOST, Some(Ipv4Addr::new(192, 168, 1, 3)));
+    assert_eq!(d, [SocketAddrV4::new(Ipv4Addr::new(127, 255, 255, 255), 56000), SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 3), 56000)]);
+    // Not a local address: falls back to /24, and no unicast copy without a lidar IP.
+    assert_eq!(discovery_destinations(Ipv4Addr::new(10, 255, 255, 1), None), [SocketAddrV4::new(Ipv4Addr::new(10, 255, 255, 255), 56000)]);
 }
