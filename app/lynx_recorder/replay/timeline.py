@@ -44,6 +44,9 @@ class Timeline(QWidget):
             out = {}
             for lane, t in self.ix.host.items():
                 if lane == 'livox_imu':  # a line per run of data, split where the index has a gap
+                    if not len(t):
+                        out[lane] = []
+                        continue
                     br = np.flatnonzero(np.diff(t) > GAP_NS)
                     out[lane] = [(self.x(t[a]), self.x(t[b] + FRAME_NS)) for a, b in zip(np.r_[0, br + 1], np.r_[br, len(t) - 1])]
                     continue

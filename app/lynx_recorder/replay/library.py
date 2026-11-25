@@ -77,6 +77,7 @@ def scan(root):
 class Library(QWidget):
     """Title with an open-folder button, a search box and the recording list. Emits `openRequested(path)`."""
     openRequested = Signal(str)
+    rootChanged = Signal(str)
     _scanned = Signal(object)
 
     def __init__(self, root):
@@ -103,7 +104,9 @@ class Library(QWidget):
             self.openRequested.emit(it.data(256))
 
     def rescan(self, root=None):
-        self.root = root or self.root
+        if root and root != self.root:
+            self.root = root
+            self.rootChanged.emit(root)
         submit(QThreadPool.globalInstance(), self._scanned, self.root, scan, self.root)
 
     def _on_scanned(self, msg):

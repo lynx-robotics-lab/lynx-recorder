@@ -2,8 +2,9 @@
 //! (one packet per 2 ms) and Livox IMU (200 Hz), built from the real packet fixtures re-stamped from
 //! a start time. Written as a pcap, then converted like `rig-pcap2rec`, plus `hesai_correction.dat`.
 //!
-//! usage: mini_session <out_dir> [--gap] [--start-ns N]
-//! `--gap` drops all Livox packets in [0.5 s, 2.5 s). Prints the pcap path, then the session dir.
+//! usage: mini_session <out_dir> [--gap] [--livox-boot] [--start-ns N]
+//! `--gap` drops all Livox packets in [0.5 s, 2.5 s). `--livox-boot` stamps Livox packets with time since a boot
+//! 60 s before the start (an unsynced Livox), not UTC. Prints the pcap path, then the session dir.
 use chrono::{DateTime, Datelike, Timelike};
 use rig_rec::{HESAI_CORRECTION_FILE, STREAMS};
 use rig_tools::convert::convert;
@@ -51,8 +52,10 @@ fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let out = Path::new(a.first().expect("usage: mini_session <out_dir> [--gap] [--start-ns N]"));
     let gap = a.iter().any(|s| s == "--gap");
+    let boot = a.iter().any(|s| s == "--livox-boot");
     let start: u64 = a.iter().position(|s| s == "--start-ns").map_or(1_795_608_000_000_000_000, |i| a[i + 1].parse().unwrap());
     let in_gap = |t: u64| gap && (500 * MS..2_500 * MS).contains(&(t - start));
+    let livox_ts = |t: u64| if boot { t - start + 60_000 * MS } else { t };
     let port = |name: &str| STREAMS.iter().find(|s| s.name == name).unwrap().port;
     let dg = |src: [u8; 4], name: &str, ts: u64, payload: Vec<u8>| UdpDatagram {
         ts_ns: ts + LATENCY,
@@ -71,19 +74,23 @@ fn main() {
     for j in 0..DURATION / (2 * MS) {
         let ts = start + j * 2 * MS;
         if !in_gap(ts) {
-            d.push(dg([192, 168, 1, 3], "livox_points", ts, livox(LIVOX_PTS, j, ts)));
+            d.push(dg([192, 168, 1, 3], "livox_points", ts, livox(LIVOX_PTS, j, livox_ts(ts))));
         }
     }
     for j in 0..DURATION / (5 * MS) {
         let ts = start + j * 5 * MS;
         if !in_gap(ts) {
-            d.push(dg([192, 168, 1, 3], "livox_imu", ts, livox(LIVOX_IMU, j, ts)));
+            d.push(dg([192, 168, 1, 3], "livox_imu", ts, livox(LIVOX_IMU, j, livox_ts(ts))));
         }
     }
     d.sort_by_key(|x| x.ts_ns);
 
     std::fs::create_dir_all(out).unwrap();
-    let name = if gap { "mini_gap" } else { "mini" };
+    let name = match (gap, boot) {
+        (true, _) => "mini_gap",
+        (false, true) => "mini_boot",
+        (false, false) => "mini",
+    };
     let pcap = out.join(format!("{name}.pcap"));
     write_pcap(&pcap, &d).unwrap();
     let s = convert(&pcap, out, name).unwrap();

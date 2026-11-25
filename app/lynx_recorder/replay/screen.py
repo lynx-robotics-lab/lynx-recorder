@@ -9,7 +9,7 @@ from ..viewport import VERTEX, PointViewport
 from ..widgets import div, panel
 from .imu_strip import ImuStrip
 from .library import Library
-from .player import Player
+from .player import HESAI, LIVOX, Player
 from .timeline import Timeline
 from .transport import Transport
 
@@ -25,7 +25,7 @@ class ReplayScreen(QWidget):
         if pl is None:
             pl = win.replay_player = Player(win)  # lives on the window, so a theme rebuild keeps the open session
         self.player = pl
-        self.library = Library(win.settings.recordings_root)
+        self.library = Library(pl.root or win.settings.recordings_root)  # a folder picked here survives a rebuild
         self.view = PointViewport(sources=['Fused', 'Hesai', 'Livox'], source=pl.source)
         self.view.colorChanged.connect(win.set_sensor_color)
         self.timeline, self.imu = Timeline(), ImuStrip()
@@ -46,6 +46,7 @@ class ReplayScreen(QWidget):
         h.addWidget(center, 1)
 
         self.library.openRequested.connect(pl.open)
+        self.library.rootChanged.connect(lambda d: setattr(pl, 'root', d))
         self.view.sourceChanged.connect(pl.set_source)
         self.timeline.seekRequested.connect(pl.seek_host)
         tr.first.clicked.connect(pl.first)
@@ -98,11 +99,17 @@ class ReplayScreen(QWidget):
             self.view.set_readout('—', 'NO RECORDING OPEN', 'fg3')
 
     def on_frame(self, f):
+        liv = self.player.source != HESAI
         self.view.set_layers(f['layers'], f['packed'])
         if f.get('error'):
             self.view.set_tag('DECODE ERROR', f['error'][:40].upper(), 'warn')
         elif self.player.ix and self.player.ix.no_correction:
             self.view.set_tag('HESAI', 'NO CORRECTION FILE', 'warn')
+        elif self.player.source == LIVOX and not f['layers']:  # before the clock tag, which would read as the cause
+            self.view.set_tag('LIVOX', 'NO DATA IN THIS FRAME', 'fg3')
+        elif liv and self.player.ix and not self.player.ix.aligned:  # also says UNCALIBRATED: one tag slot
+            self.view.set_tag('LIVOX · PAIRED BY RECEIVE TIME', 'CLOCKS NOT ALIGNED' +
+                              (' · UNCALIBRATED' if f['uncalibrated'] else ''), 'warn')
         elif f['uncalibrated']:
             self.view.set_tag('FUSION', 'UNCALIBRATED', 'warn')
         else:
@@ -110,4 +117,4 @@ class ReplayScreen(QWidget):
         self.view.set_readout(f"{f['h'] + 1}",
                               f"FRAME / {f['n']}   ·   {timecode(f['t_ns'])} {f['clock']}", 'fg3')
         self.timeline.set_playhead(f['t_host'])
-        self.imu.set_data(f['imu'], f['t_ns'])
+        self.imu.set_data(f['imu'], f['imu_t'])

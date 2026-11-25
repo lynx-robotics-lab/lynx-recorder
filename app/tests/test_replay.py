@@ -124,7 +124,7 @@ def test_open_and_step(qapp, win, mini_session):
     assert f['imu'] is not None and len(f['imu']['t_ns']) > 0
     sc = screen(win)
     assert sc.view.readout[0] == '1' and sc.view.readout[1].startswith('FRAME / 31')
-    assert sc.view.readout[1].endswith('UTC')  # imported Hesai records carry sync 0: no PTP claim
+    assert sc.view.readout[1].endswith('UTC · UNSYNCED')  # imported Hesai records carry sync 0: no PTP claim
 
 
 def test_livox_step_crosses_gap(qapp, win, mini_session_gap):
@@ -178,6 +178,31 @@ def test_timeline_shows_gap(qapp, win, mini_session_gap):
     x = int(tl.x((a + b) / 2))
     assert img.pixelColor(x, 32) == QColor(theme.T['warn'])  # the LIVOX lane at the gap
     assert img.pixelColor(x, 16) != QColor(theme.T['warn'])  # Hesai has no gap
+    # the IMU strip leaves the gap empty (no trace bridging it) and says so while the playhead is inside it
+    t_gap = pl.ix.t0 + 1_500_000_000
+    pl.seek_host(t_gap)
+    wait_until(qapp, lambda: pl.shown == pl.wanted and pl.last['t_host'] <= t_gap)
+    strip = screen(win).imu
+    strip.repaint()
+    img = strip.grab().toImage()
+    c = pl.last['imu_t']
+    start = int(pl.ix.ti[0])  # the IMU's first frame starts with the session
+
+    def col(t):  # x of Livox sensor time t
+        return int(70 + (t - (c - P.IMU_HALF_NS)) / (2 * P.IMU_HALF_NS) * (strip.width() - 86))
+
+    def near(x, y, colors, tol=20):  # 20: an axis colour, not the fg4 text
+        px = img.pixelColor(x, y)
+        return any(max(abs(px.red() - k.red()), abs(px.green() - k.green()), abs(px.blue() - k.blue())) < tol
+                   for k in map(QColor, colors))
+
+    def trace_at(x):
+        return any(near(x, y, theme.T['axes']) for y in range(strip.height()))
+    assert trace_at(col(start + 200_000_000))  # control: data before the gap is drawn
+    inside = [x for x in range(col(start + 600_000_000), col(start + 2_400_000_000)) if abs(x - col(c)) > 3]
+    assert not any(trace_at(x) for x in inside)
+    mid = strip.height() // 2
+    assert any(near(x, y, [theme.T['fg4']], 8) for x in range(col(c) + 12, col(c) + 120) for y in range(mid - 6, mid + 6))
 
 
 def test_timeline_dropout_and_ptp_from_events(tmp_path, mini_session):
@@ -316,7 +341,7 @@ def test_no_correction_is_said_and_clock_not_utc(qapp, win, mini_session, tmp_pa
     sc.view.sourceChanged.emit(P.HESAI)
     wait_until(qapp, lambda: pl.shown == pl.wanted and pl.last['layers'] == [])
     assert sc.view.tag == ('HESAI', 'NO CORRECTION FILE', 'warn')
-    assert sc.view.readout[1].endswith('SENSOR')  # unsynced Livox time is not UTC
+    assert sc.view.readout[1].endswith('UTC · PTP')  # this Livox's codes are 2: it agrees with the host within 10 ms
     sc.view.sourceChanged.emit(P.FUSED)
 
 
@@ -339,7 +364,7 @@ def test_prefetch_follows_step_mode(qapp, win, mini_session):
 def test_error_frame_keeps_time(qapp, win, mini_session):
     pl = open_session(qapp, win, mini_session)
     f = P.error_frame(pl.ix.key(5), pl.ix, ValueError('x'))
-    assert f['t_ns'] == pl.ix.tm[5] and f['t_host'] == pl.ix.master_host[5] and f['clock'] == 'UTC'
+    assert f['t_ns'] == pl.ix.tm[5] and f['t_host'] == pl.ix.master_host[5] and f['clock'] == 'UTC · UNSYNCED'
 
 
 def test_shortcuts(qapp, win, mini_session):
@@ -395,3 +420,93 @@ def test_calibration_rejects_bad_values(xdg, tmp_path, monkeypatch):
     src.write_text(json.dumps(EXTR))
     monkeypatch.setattr(calibration, 'save_new', lambda *a: (_ for _ in ()).throw(PermissionError('read-only')))
     assert calibration.load_latest() is None  # unwritable config: uncalibrated, not a crash
+
+
+# ---------------------------------------------------------------- review round 2
+def test_unsynced_livox_pairs_by_host_time(qapp, win, mini_session, mini_session_boot, tmp_path):
+    ref = P.Index(mini_session)
+    pl = open_session(qapp, win, mini_session_boot)
+    ix = pl.ix
+    assert ref.aligned and not ix.aligned  # Livox counts from boot: its sensor time can't pair with Hesai's UTC
+    np.testing.assert_array_equal(ix.lo, ref.lo)  # host time pairs exactly as sensor time does when synced
+    np.testing.assert_array_equal(ix.hi, ref.hi)
+    pl.go(ix.key(10))
+    wait_until(qapp, lambda: pl.shown == pl.wanted)
+    f = pl.last
+    assert 'liv' in dict((n, x) for n, x, _, _ in f['layers'])
+    assert len(f['imu']['t_ns']) == 600 and f['imu']['t_ns'][0] < f['imu_t'] < f['imu']['t_ns'][-1]
+    assert screen(win).view.tag == ('LIVOX · PAIRED BY RECEIVE TIME', 'CLOCKS NOT ALIGNED · UNCALIBRATED', 'warn')
+    assert pl.next_key(f['key'], +1, P.LIVOX) == (11, 11, 12)  # Livox step snaps to the right Hesai frame
+    d = tmp_path / mini_session_boot.name
+    shutil.copytree(mini_session_boot, d)
+    (d / 'hesai_correction.dat').unlink()
+    pl = open_session(qapp, win, d)
+    assert pl.ix.aligned and pl.last['clock'] == 'SENSOR CLOCK'  # Livox master: its boot time claims nothing
+
+
+def test_ptp_band_from_sync_change():
+    ev = [{'event': 'ptp_status', 'host_rx_ns': 0, 'sensor': 'hesai', 'state': 'Tracking'},
+          {'event': 'sync_change', 'host_rx_ns': 0, 'sensor': 'hesai', 'state': 'unsynced'},
+          {'event': 'sync_change', 'host_rx_ns': 3, 'sensor': 'livox', 'state': 'ptp'},
+          {'event': 'sync_change', 'host_rx_ns': 5, 'sensor': 'hesai', 'state': 'ptp_locked'}]
+    assert P.ptp_band(ev, 9) == [(0, 5, False), (5, 9, True)]  # Tracking is not yet locked (5 s, 1 ms rule)
+    assert P.ptp_band(ev[:1], 9) == [(0, 9, True)]  # older sessions: ptp_status only
+
+
+def test_timeline_empty_imu_stream(qapp, win):
+    class Ix:
+        t0, t1, ptp = 0, 10 ** 9, []
+        host = {'hesai': np.arange(0, 10 ** 9, 10 ** 8), 'livox_imu': np.empty(0, np.int64)}
+        dropouts = {}
+    tl = screen(win).timeline
+    tl.set_index(Ix())
+    assert tl.occupied()['livox_imu'] == []
+    tl.grab()
+    tl.set_index(None)
+
+
+def test_submit_reports_base_exceptions(qapp):
+    from PySide6.QtCore import QObject, QThreadPool, Signal
+
+    class Panic(BaseException):  # what pyo3's PanicException derives from
+        pass
+
+    class Box(QObject):
+        sig = Signal(object)
+    box, got = Box(), []
+    box.sig.connect(got.append)
+
+    def boom():
+        raise Panic('core panicked')
+    P.submit(QThreadPool.globalInstance(), box.sig, 't', boom)
+    wait_until(qapp, lambda: got)
+    assert got[0][0] == 't' and isinstance(got[0][1], RuntimeError) and 'core panicked' in str(got[0][1])
+
+
+def test_leaving_replay_pauses(qapp, win, mini_session):
+    pl = open_session(qapp, win, mini_session)
+    win.show()
+    pl.set_speed(0)
+    pl.play(True)
+    assert pl.playing
+    win.set_theme('White')  # a rebuild (theme, legend colour) keeps playing
+    assert pl.playing
+    win.go(0)
+    assert not pl.playing
+    win.go(1)
+
+
+def test_picked_root_survives_rebuild(qapp, win, mini_session, tmp_path):
+    screen(win).library.rescan(str(tmp_path))
+    win.set_theme('White')
+    assert screen(win).library.root == str(tmp_path)
+
+
+def test_livox_source_says_no_data_in_gap(qapp, win, mini_session_gap):
+    pl = open_session(qapp, win, mini_session_gap)
+    sc = screen(win)
+    sc.view.sourceChanged.emit(P.LIVOX)
+    pl.go(pl.ix.key(15))
+    wait_until(qapp, lambda: pl.shown == pl.wanted and pl.shown == pl.ix.key(15))
+    assert pl.last['layers'] == [] and sc.view.tag == ('LIVOX', 'NO DATA IN THIS FRAME', 'fg3')
+    sc.view.sourceChanged.emit(P.FUSED)

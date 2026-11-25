@@ -28,6 +28,12 @@ def mini_session_gap_files(tmp_path_factory) -> dict:
 
 
 @pytest.fixture(scope="session")
+def mini_session_boot(tmp_path_factory) -> pathlib.Path:
+    """Same as mini_session, but the Livox (points and IMU) stamps time since its boot, not UTC: an unsynced Livox."""
+    return _build(tmp_path_factory.mktemp("mini_boot"), "--livox-boot")["session"]
+
+
+@pytest.fixture(scope="session")
 def mini_session(mini_session_files) -> pathlib.Path:
     """3 s session: Hesai 10 Hz (31 frames, first and last partial), Livox points 30 frames, Livox points and IMU (200 Hz), Livox PTP-synced."""
     return mini_session_files["session"]

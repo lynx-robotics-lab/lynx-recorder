@@ -3,6 +3,7 @@
 Hesai frames are the master clock. Fused frame i = Hesai frame i + the Livox frames whose start lies in
 [start_i - JITTER_NS, start_i + 100 ms - JITTER_NS). Without a usable Hesai stream (absent, or no correction),
 Livox frames are the master and each fused frame is one Livox frame.
+When the two sensor clocks disagree (an unsynced Livox counts from boot) the pairing uses host receive time instead.
 """
 import time
 from collections import OrderedDict
@@ -36,6 +37,8 @@ def submit(pool, signal, tag, fn, *args):
             r = fn(*args)
         except Exception as e:  # handed to the GUI thread, which reports it
             r = e
+        except BaseException as e:  # a pyo3 PanicException: still report back, as an ordinary error
+            r = RuntimeError(f'{type(e).__name__}: {e}')
         try:
             signal.emit((tag, r))
         except RuntimeError:  # receiver deleted (window rebuilt) while we worked
@@ -80,9 +83,16 @@ def dropouts(events, host, t_end):
 
 
 def ptp_band(events, t_end):
-    """[(a_ns, b_ns, ok)] from Hesai `ptp_status` events; ok = Tracking/Locked. Each state holds to the next."""
-    st = [(e['host_rx_ns'], str(e.get('state')).lower() in ('tracking', 'locked')) for e in events
-          if e.get('event') == 'ptp_status' and isinstance(e.get('host_rx_ns'), int)]
+    """[(a_ns, b_ns, ok)] of the Hesai lock state. Each state holds to the next.
+
+    From Hesai `sync_change` (ok = ptp_locked: the record codes' own rule, debounced), else from the 1 Hz `ptp_status`
+    samples (ok = Tracking/Locked) for sessions without them."""
+    def stamped(kind):
+        return [e for e in events if e.get('event') == kind and e.get('sensor', 'hesai') == 'hesai'
+                and isinstance(e.get('host_rx_ns'), int)]
+    sc = stamped('sync_change')
+    st = ([(e['host_rx_ns'], e.get('state') == 'ptp_locked') for e in sc] if sc else
+          [(e['host_rx_ns'], str(e.get('state')).lower() in ('tracking', 'locked')) for e in stamped('ptp_status')])
     st.sort()
     return [(a, b, ok) for (a, ok), (b, _) in zip(st, st[1:] + [(t_end, None)]) if b > a]
 
@@ -101,14 +111,19 @@ class Index:
         self.tl = s.frame_times('livox_points').astype(np.int64) if 'livox_points' in self.streams else empty
         master = 'hesai' if self.hesai else 'livox_points'
         self.tm = s.frame_times(master).astype(np.int64) if master in self.streams else empty
-        if self.hesai:  # ponytail: searchsorted assumes rising sensor time (true for soak30/live1); a clock jump mispairs
-            self.lo = np.searchsorted(self.tl, self.tm - JITTER_NS)
-            self.hi = np.searchsorted(self.tl, self.tm + FRAME_NS - JITTER_NS)
+        self.host = {k: s.frame_host_times(k).astype(np.int64) for k in self.streams if k in LANES}
+        self.master_host = self.host.get(master, empty)
+        self.ti = s.frame_times('livox_imu').astype(np.int64) if self.imu else empty
+        # pairing clock: sensor time when both clocks agree on every frame, else host time (`pm` master, `pl` Livox)
+        self.aligned = not self.hesai or all(agree(self.tm, self.master_host, t, self.host[k])
+                                             for k, t in (('livox_points', self.tl), ('livox_imu', self.ti)) if len(t))
+        self.pm, self.pl = (self.tm, self.tl) if self.aligned else (self.master_host, self.host.get('livox_points', empty))
+        if self.hesai:  # ponytail: searchsorted assumes rising time (true for soak30/live1); a clock jump mispairs
+            self.lo = np.searchsorted(self.pl, self.pm - JITTER_NS)
+            self.hi = np.searchsorted(self.pl, self.pm + FRAME_NS - JITTER_NS)
         else:
             self.lo = np.arange(len(self.tm))
             self.hi = self.lo + 1
-        self.host = {k: s.frame_host_times(k).astype(np.int64) for k in self.streams if k in LANES}
-        self.master_host = self.host.get(master, empty)
         ts = [t for t in self.host.values() if len(t)]
         self.t0 = min(int(t[0]) for t in ts) if ts else 0
         self.t1 = max(int(t[-1]) + FRAME_NS for t in ts) if ts else 1
@@ -121,40 +136,56 @@ class Index:
     def n(self):
         return len(self.tm)
 
+    def imu_time(self, h):
+        """Livox sensor time at fused frame `h`, for `read_imu`."""
+        t, t_host = frame_times(self, h)
+        if self.aligned or not len(self.ti):
+            return t
+        return int(np.interp(t_host, self.host['livox_imu'], self.ti))  # through the IMU index: host -> Livox clock
+
     def key(self, h):
         """Fused frame `h` (clamped) as (master index, first Livox index, end Livox index)."""
         h = min(max(int(h), 0), self.n - 1)
         return h, int(self.lo[h]), int(self.hi[h])
 
 
+def agree(ta, ha, tb, hb):
+    """Do sensor clocks a and b agree within one frame everywhere? Compares each b frame's sensor-minus-host offset
+    with a's at the same host time. Host receive latency differs per sensor (about 40 ms between them on live1),
+    so finer disagreement is not measurable this way."""
+    return bool(np.abs((tb - hb) - np.interp(hb, ha, ta - ha)).max() < FRAME_NS)
+
+
 def ptp_ok(spans, t_host):
-    """False if a not-ok Hesai `ptp_status` span covers `t_host`. Events are the truth over record codes (soak30's
-    Hesai codes predate the lock fix); without events, the codes stand."""
+    """False if a not-ok span of the Hesai lock band covers `t_host`. PTP is claimed only when the band and the
+    record codes both say so; without events, the codes stand."""
     return all(ok for a, b, ok in spans if a <= t_host < b)
 
 
 def decode(ix, key, extrinsic, source, colors):
     """Read and fuse one frame, pack it for the viewport and read the IMU around it. Runs in a worker."""
     h, l0, l1 = key
-    s, layers, sync = ix.session, [], []
+    s, layers, sync = ix.session, [], None
     t, t_host = frame_times(ix, h)
     if ix.hesai and source != LIVOX:
         f = s.read_frame('hesai', h)
         layers.append(('hes', f['xyz'], f['intensity'], None))
-        sync.append(f['sync'] if ptp_ok(ix.ptp, t_host) else np.zeros(1, np.uint8))
+        sync = f['sync']
     if source != HESAI and l1 > l0:
         fs = [s.read_frame('livox_points', j) for j in range(l0, l1)]
         xyz = np.concatenate([f['xyz'] for f in fs])
         if extrinsic is not None:
             xyz = rigpy.fuse_transform(np.ascontiguousarray(xyz, np.float32), extrinsic)
         layers.append(('liv', xyz, np.concatenate([f['intensity'] for f in fs]), None))
-        sync += [f['sync'] for f in fs]
-    sync = np.concatenate(sync) if sync else np.empty(0, np.uint8)
-    ptp = bool(len(sync)) and bool((sync == 2).all())
-    # Hesai packets carry UTC; Livox sensor time without PTP may count from boot, so claim nothing for it
+        if not ix.hesai:
+            sync = np.concatenate([f['sync'] for f in fs])
+    if sync is None:  # the clock word is about the master's time, whatever the view shows
+        sync = s.read_frame('hesai' if ix.hesai else 'livox_points', h)['sync']
+    ptp = bool(len(sync)) and bool((sync == 2).all()) and (not ix.hesai or ptp_ok(ix.ptp, t_host))
+    ti = ix.imu_time(h)
     return {'key': key, 'h': h, 'n': ix.n, 't_ns': t, 't_host': t_host, 'clock': clock(ix, ptp),
             'ptp': ptp, 'layers': layers, 'packed': pack(layers, colors),
-            'imu': s.read_imu(max(0, t - IMU_HALF_NS), t + IMU_HALF_NS) if ix.imu else None,
+            'imu': s.read_imu(max(0, ti - IMU_HALF_NS), ti + IMU_HALF_NS) if ix.imu else None, 'imu_t': ti,
             'uncalibrated': extrinsic is None and source != HESAI and l1 > l0}
 
 
@@ -164,13 +195,16 @@ def frame_times(ix, h):
 
 
 def clock(ix, ptp):
-    return 'PTP' if ptp else 'UTC' if ix.hesai else 'SENSOR'
+    """The HUD's word for the master clock. Hesai time is UTC, PTP-disciplined or free-running; unsynced Livox time
+    may count from boot, so it claims nothing."""
+    return 'UTC · PTP' if ptp else 'UTC · UNSYNCED' if ix.hesai else 'SENSOR CLOCK'
 
 
 def error_frame(key, ix, err):
     t, t_host = frame_times(ix, key[0])
     return {'key': key, 'h': key[0], 'n': ix.n, 't_ns': t, 't_host': t_host, 'clock': clock(ix, False), 'ptp': False,
-            'layers': [], 'packed': np.empty(0, VERTEX), 'imu': None, 'uncalibrated': False, 'error': str(err)}
+            'layers': [], 'packed': np.empty(0, VERTEX), 'imu': None, 'imu_t': t, 'uncalibrated': False,
+            'error': str(err)}
 
 
 class Player(QObject):
@@ -192,6 +226,7 @@ class Player(QObject):
         self.wanted = self.shown = None
         self.last = None  # last frame shown, for a rebuilt screen
         self.error = None  # (folder name, message) of the last failed open, until the next successful one
+        self.root = None  # the Replay list's folder when the operator picked one, else the settings' root
         self.cache, self.inflight, self.gen, self.open_gen = OrderedDict(), set(), 0, 0
         self.playing, self.anchor = False, (0.0, 0)
         self.timer = QTimer(self, interval=10, timeout=self._tick)
@@ -299,7 +334,7 @@ class Player(QObject):
             if not 0 <= l < len(ix.tl):
                 return None
             # snap Hesai to the fused frame whose window holds this Livox frame
-            return max(0, int(np.searchsorted(ix.tm - JITTER_NS, ix.tl[l], 'right')) - 1), l, l + 1
+            return max(0, int(np.searchsorted(ix.pm - JITTER_NS, ix.pl[l], 'right')) - 1), l, l + 1
         return ix.key(h + d)  # FUSED and HESAI coincide: Hesai is the master clock
 
     def step(self, d, mode=None):
