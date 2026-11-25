@@ -8,7 +8,7 @@ pub struct Session {
     pub name: String,
     pub created_utc: String,
     pub ended_utc: Option<String>,
-    /// user | disk_full | duration | error
+    /// user | duration | disk_full | error | import
     pub stop_reason: Option<String>,
     pub clock_source: String,
     pub sensors: Vec<SensorMeta>,

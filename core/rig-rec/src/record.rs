@@ -7,7 +7,7 @@ pub const MAGIC: &[u8; 8] = b"RIGPK001";
 
 /// Wire header, 20 bytes little-endian:
 /// `[u64 host_rx_ns][u64 sensor_ts_ns][u8 sync][u8 kind][u16 len]`.
-/// sync: 0 unknown, 1 unsynced, 2 PTP. kind: 0 hesai_point, 1 livox_point, 2 livox_imu.
+/// sync: 0 unknown, 1 unsynced, 2 PTP. kind: see [`crate::STREAMS`].
 #[derive(Clone, Copy, Debug)]
 pub struct RecHeader {
     pub host_rx_ns: u64,
@@ -108,7 +108,6 @@ mod tests {
         // tiny buffer: MAGIC stays buffered, the first record forces a real write
         let mut w = StreamWriter::from_file(f, 16).unwrap();
         let h = RecHeader { host_rx_ns: 1, sensor_ts_ns: 2, sync: 0, kind: 0, len: 0 };
-        
         let e = w.append(h, &[1, 2, 3]).unwrap_err();
         assert_eq!(e.raw_os_error(), Some(28)); // ENOSPC
         assert_eq!((w.packets(), w.bytes()), (0, 8));

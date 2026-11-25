@@ -26,7 +26,7 @@ python3 tools/oracle/compare.py /tmp/rig_dump/livox     fixtures/raw/livox_ros.n
 rm -rf /tmp/rig_oracle /tmp/rig_dump
 ```
 
-`rig-dump <session_dir> <stream> <out_dir> [--correction <csv|ptc.bin>] [--from-ns N] [--to-ns N]` accepts a plain CSV or a PTC `.bin` (the `0x47 0x74` header is stripped). Frames come from the session index. Output: `stamp_ns` (u64), `offsets` (i64), `x y z intensity` (float32), same names as `dump_ros.py`. `hesai` requires `--correction`, `livox_points` rejects it; other streams are refused. Unparseable records in the dumped frames are counted and printed.
+`rig-dump <session_dir> <stream> <out_dir> [--correction <csv|ptc.bin>] [--from-ns N] [--to-ns N]` accepts a plain CSV or a PTC `.bin` (the `0x47 0x74` header is stripped). Frames come from the session index. Output: `stamp_ns` (u64), `offsets` (i64), `x y z intensity` (float32), same names as `dump_ros.py`. `hesai` uses `--correction` or, without it, the session's `hesai_correction.dat`; `livox_points` rejects `--correction`; other streams are refused. Unparseable records in the dumped frames are counted and printed.
 
 `compare.py` matches each ROS frame to our frame with the nearest stamp (`--match-ms`, default 50 Hesai / 5 Livox), builds a `cKDTree` on the ROS points (all-zero rows dropped, for both drivers; the Hesai driver publishes an organized 144000-point cloud padded with zeros), and queries ours. Defaults: `--tol-mm` 2 (Hesai) / 1 (Livox), `--every 1` (no subsample; each run takes under 25 s).
 

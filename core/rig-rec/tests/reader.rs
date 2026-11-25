@@ -1,5 +1,5 @@
 use chrono::{TimeZone, Utc};
-use rig_rec::{load_or_build_index, RecHeader, SessionReader, SessionWriter, StreamReader, StreamWriter};
+use rig_rec::{load_hesai_correction, load_or_build_index, RecHeader, SessionReader, SessionWriter, StreamReader, StreamWriter};
 use std::path::Path;
 
 fn hdr(i: u64, kind: u8) -> RecHeader {
@@ -115,14 +115,14 @@ fn index_rebuilt_when_missing() {
     let idx_path = dir.path().join("hesai.idx");
     assert!(!idx_path.exists());
     check(&load_or_build_index(&p, 0).unwrap());
-    // Written back: 4 * 32 bytes.
-    assert_eq!(std::fs::metadata(&idx_path).unwrap().len(), 128);
+    // Written back: 4 * 32 bytes plus the 8-byte data_end trailer.
+    assert_eq!(std::fs::metadata(&idx_path).unwrap().len(), 136);
     // Stale .idx (offset beyond the data) is rebuilt and rewritten.
     let mut stale = vec![0u8; 32];
     stale[8..16].copy_from_slice(&(1u64 << 40).to_le_bytes());
     std::fs::write(&idx_path, &stale).unwrap();
     check(&load_or_build_index(&p, 0).unwrap());
-    assert_eq!(std::fs::metadata(&idx_path).unwrap().len(), 128);
+    assert_eq!(std::fs::metadata(&idx_path).unwrap().len(), 136);
     // Length not a multiple of 32 is rebuilt too.
     std::fs::write(&idx_path, [0u8; 33]).unwrap();
     check(&load_or_build_index(&p, 0).unwrap());
@@ -162,11 +162,11 @@ fn unclean_session_detected() {
     assert!(!s.was_closed_cleanly());
     // Streams discovered from *.rpk; kind from the first record or from the name.
     assert_eq!(s.stream("hesai").unwrap().iter().count(), 2);
-    assert_eq!(s.index("hesai").len(), 1);
+    assert_eq!(s.frame_index("hesai").len(), 1);
     assert!(s.stream("livox_imu").is_some());
-    assert!(s.index("livox_imu").is_empty());
+    assert!(s.frame_index("livox_imu").is_empty());
     assert!(s.stream("nope").is_none());
-    assert!(s.index("nope").is_empty());
+    assert!(s.frame_index("nope").is_empty());
 }
 
 #[test]
@@ -183,7 +183,7 @@ fn clean_session_roundtrip() {
     assert!(s.was_closed_cleanly());
     assert_eq!(s.session().streams["livox_imu"].packets, 25);
     assert_eq!(s.stream("livox_imu").unwrap().iter().count(), 25);
-    assert_eq!(s.index("livox_imu").len(), 2);
+    assert_eq!(s.frame_index("livox_imu").len(), 2);
 }
 
 #[test]
@@ -197,7 +197,7 @@ fn unfinished_session_with_empty_rpk_opens() {
     assert_eq!(s.stream("hesai").unwrap().iter().count(), 2);
     for n in ["zero", "three"] {
         assert_eq!(s.stream(n).unwrap().iter().count(), 0);
-        assert!(s.index(n).is_empty());
+        assert!(s.frame_index(n).is_empty());
     }
 }
 
@@ -223,11 +223,81 @@ fn unfinished_session_never_trusts_idx() {
     let partial = std::fs::read(&idx_path).unwrap()[..32].to_vec();
     std::fs::write(&idx_path, &partial).unwrap();
     let s = SessionReader::open(dir.path()).unwrap();
-    assert_eq!(s.index("hesai"), &full[..]);
+    assert_eq!(s.frame_index("hesai"), &full[..]);
     assert_eq!(full.len(), 4);
     assert_eq!(std::fs::read(&idx_path).unwrap(), partial); // not rewritten
     // And without any .idx, none is created.
     std::fs::remove_file(&idx_path).unwrap();
     SessionReader::open(dir.path()).unwrap();
     assert!(!idx_path.exists());
+}
+
+/// A closed session whose `hesai.idx` (4 entries, see index_rebuilt_when_missing) has been written.
+fn closed_hesai_session(root: &Path) -> std::path::PathBuf {
+    let t = Utc.with_ymd_and_hms(2026, 11, 25, 14, 30, 2).unwrap();
+    let mut w = SessionWriter::create(root, "t", t).unwrap();
+    let sw = w.stream("hesai", 0).unwrap();
+    for (i, az) in [35000u16, 35800, 200, 35000, 300, 34000, 100].into_iter().enumerate() {
+        sw.append(hdr(i as u64, 0), &hesai_pkt(az)).unwrap();
+    }
+    let folder = w.finish("user", t).unwrap();
+    assert_eq!(SessionReader::open(&folder).unwrap().frame_index("hesai").len(), 4);
+    folder
+}
+
+#[test]
+fn torn_idx_in_closed_session_is_rebuilt() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = closed_hesai_session(dir.path());
+    let idx_path = folder.join("hesai.idx");
+    let good = std::fs::read(&idx_path).unwrap();
+    assert_eq!(good.len(), 4 * 32 + 8);
+    let full = SessionReader::open(&folder).unwrap().frame_index("hesai").to_vec();
+    // Torn to a 32-aligned length (one whole entry, no trailer): rebuilt, not trusted, and rewritten.
+    // Same for a complete index from before the trailer existed (128 bytes), and for a trailer that
+    // names a different data_end (the stream changed after the index was written).
+    let mut wrong_end = good.clone();
+    let n = wrong_end.len();
+    wrong_end[n - 8..].copy_from_slice(&1u64.to_le_bytes());
+    for bad in [good[..32].to_vec(), good[..128].to_vec(), wrong_end] {
+        std::fs::write(&idx_path, &bad).unwrap();
+        assert_eq!(SessionReader::open(&folder).unwrap().frame_index("hesai"), &full[..]);
+        assert_eq!(std::fs::read(&idx_path).unwrap(), good);
+    }
+    // No temp files left behind.
+    let names: Vec<String> = std::fs::read_dir(&folder).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    assert!(!names.iter().any(|n| n.contains(".tmp")), "{names:?}");
+}
+
+#[test]
+fn livox_index_skips_zero_sensor_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("livox_points.rpk");
+    let mut w = StreamWriter::create(&p).unwrap();
+    // A malformed record (sensor time 0) first and mid-frame; frames are 100 ms periods.
+    let ts = [0u64, 100_000_001, 100_000_002, 0, 100_000_003, 200_000_001];
+    for (i, t) in ts.into_iter().enumerate() {
+        w.append(RecHeader { host_rx_ns: i as u64, sensor_ts_ns: t, sync: 2, kind: 1, len: 0 }, &[0; 4]).unwrap();
+    }
+    w.flush_sync().unwrap();
+    let offs: Vec<u64> = StreamReader::open(&p).unwrap().iter().map(|(o, _, _)| o).collect();
+    let idx = load_or_build_index(&p, 1).unwrap();
+    assert_eq!(idx.iter().map(|e| (e.frame_no, e.offset)).collect::<Vec<_>>(), [(0, offs[1]), (1, offs[5])]);
+}
+
+#[test]
+fn hesai_correction_loads_csv_and_ptc_reply() {
+    let csv = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../rig-proto/tests/data/p40_correction_ptc.csv")).unwrap();
+    let ptc = concat!(env!("CARGO_MANIFEST_DIR"), "/../rig-sensors/tests/data/hesai_correction_ptc.bin");
+    let from_ptc = load_hesai_correction(Path::new(ptc)).unwrap();
+    assert!(from_ptc.starts_with("Laser id,"), "{:?}", &from_ptc[..20]);
+    let dir = tempfile::tempdir().unwrap();
+    let folder = closed_hesai_session(dir.path());
+    assert!(SessionReader::open(&folder).unwrap().hesai_correction().is_none(), "no file yet");
+    std::fs::write(folder.join(rig_rec::HESAI_CORRECTION_FILE), &csv).unwrap();
+    assert_eq!(load_hesai_correction(&folder.join("hesai_correction.dat")).unwrap(), csv);
+    let c = SessionReader::open(&folder).unwrap().hesai_correction().unwrap();
+    assert_eq!((c.elevation_deg[0], c.azimuth_deg[0]), (14.999, -1.042));
+    std::fs::write(folder.join("hesai_correction.dat"), b"junk").unwrap();
+    assert!(SessionReader::open(&folder).unwrap().hesai_correction().is_none());
 }

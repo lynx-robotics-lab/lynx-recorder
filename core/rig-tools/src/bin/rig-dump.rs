@@ -1,15 +1,13 @@
 //! Dump a stream's decoded frames as `.npy` files, same field names as `tools/fixture/dump_ros.py`.
 use rig_proto::{decode_hesai, decode_livox_points, parse_hesai, parse_livox, HesaiCorrection, Point};
-use rig_rec::SessionReader;
+use rig_rec::{load_hesai_correction, stream_by_name, SessionReader, HESAI_CORRECTION_FILE, KIND_HESAI, KIND_LIVOX_POINTS};
 use rig_tools::npy::{write_f32, write_i64, write_u64};
 use std::path::Path;
 
-fn load_correction(path: &str) -> Result<HesaiCorrection, String> {
-    let b = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-    // PTC response: 0x47 0x74 header, 8 bytes in total, then the CSV.
-    let body = if b.starts_with(&[0x47, 0x74]) { &b[8.min(b.len())..] } else { &b[..] };
-    let s = std::str::from_utf8(body).map_err(|e| format!("{path}: {e}"))?;
-    HesaiCorrection::from_csv(s).map_err(|e| format!("{path}: {e}"))
+/// Plain CSV or a raw PTC reply (header stripped).
+fn load_correction(path: &Path) -> Result<HesaiCorrection, String> {
+    let s = load_hesai_correction(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    HesaiCorrection::from_csv(&s).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 fn run(a: &[String]) -> Result<(), String> {
@@ -21,23 +19,27 @@ fn run(a: &[String]) -> Result<(), String> {
         let v = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
         let ns = || v.parse::<u64>().map_err(|e| format!("{flag}: {e}"));
         match flag.as_str() {
-            "--correction" => corr = Some(load_correction(v)?),
+            "--correction" => corr = Some(load_correction(Path::new(v))?),
             "--from-ns" => from = ns()?,
             "--to-ns" => to = ns()?,
             _ => return Err(format!("unknown option {flag}")),
         }
     }
-    let hesai = match stream {
-        "hesai" => true,
-        "livox_points" => false,
+    let hesai = match stream_by_name(stream).map(|s| s.kind) {
+        Some(KIND_HESAI) => true,
+        Some(KIND_LIVOX_POINTS) => false,
         _ => return Err(format!("cannot dump stream {stream:?} (hesai or livox_points)")),
     };
-    if hesai != corr.is_some() {
-        return Err(if hesai { "hesai stream needs --correction" } else { "--correction is only for the hesai stream" }.into());
+    if !hesai && corr.is_some() {
+        return Err("--correction is only for the hesai stream".into());
+    }
+    if hesai && corr.is_none() {
+        // Default: the correction rigd saved with the session.
+        corr = Some(load_correction(&dir.join(HESAI_CORRECTION_FILE)).map_err(|e| format!("{e} (pass --correction <csv|ptc.bin>)"))?);
     }
     let r = SessionReader::open(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let sr = r.stream(stream).ok_or_else(|| format!("no stream {stream:?}"))?;
-    let index = r.index(stream);
+    let index = r.frame_index(stream);
     std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
 
     // Frame i = records from index[i].offset up to index[i+1].offset; the last runs to the end.
@@ -92,7 +94,7 @@ fn run(a: &[String]) -> Result<(), String> {
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     if a.len() < 3 {
-        eprintln!("usage: rig-dump <session_dir> <stream> <out_dir> [--correction <csv|ptc.bin>] [--from-ns N] [--to-ns N]");
+        eprintln!("usage: rig-dump <session_dir> <stream> <out_dir> [--correction <csv|ptc.bin> (hesai; default <session_dir>/hesai_correction.dat)] [--from-ns N] [--to-ns N]");
         std::process::exit(2);
     }
     if let Err(e) = run(&a) {

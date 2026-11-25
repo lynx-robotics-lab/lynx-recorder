@@ -1,13 +1,17 @@
 use crate::index::{load_or_build_index_for, IndexEntry};
 use crate::record::{RecHeader, MAGIC};
 use crate::session::Session;
+use crate::streams::stream_by_name;
 use memmap2::Mmap;
+use rig_proto::HesaiCorrection;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
 const HDR: usize = 20;
+/// Angle correction rigd saves in every session with a Hesai.
+pub const HESAI_CORRECTION_FILE: &str = "hesai_correction.dat";
 
 fn invalid(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.to_string())
@@ -86,17 +90,21 @@ impl StreamReader {
 }
 
 pub struct SessionReader {
+    dir: PathBuf,
     session: Session,
     streams: BTreeMap<String, (StreamReader, Vec<IndexEntry>)>,
 }
 
 fn default_kind(name: &str) -> u8 {
-    match name {
-        "hesai" => 0,
-        "livox_points" => 1,
-        "livox_imu" => 2,
-        _ => u8::MAX, // unknown: no index entries
-    }
+    stream_by_name(name).map_or(u8::MAX, |s| s.kind) // unknown: no index entries
+}
+
+/// Hesai angle-correction CSV from `path`: plain CSV, or a raw PTC reply whose 8-byte header
+/// (starting `0x47 0x74`) is stripped.
+pub fn load_hesai_correction(path: &Path) -> io::Result<String> {
+    let b = fs::read(path)?;
+    let body = if b.starts_with(&[0x47, 0x74]) { &b[8.min(b.len())..] } else { &b[..] };
+    String::from_utf8(body.to_vec()).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
 fn plain(file: &str) -> bool {
@@ -142,7 +150,7 @@ impl SessionReader {
             let idx = load_or_build_index_for(&r, &path, kind, session.ended_utc.is_some())?;
             streams.insert(name, (r, idx));
         }
-        Ok(Self { session, streams })
+        Ok(Self { dir: dir.to_path_buf(), session, streams })
     }
 
     pub fn session(&self) -> &Session {
@@ -153,12 +161,18 @@ impl SessionReader {
         self.streams.get(name).map(|(r, _)| r)
     }
 
-    /// Empty for unknown names.
-    pub fn index(&self, name: &str) -> &[IndexEntry] {
+    /// Frame index of a stream; empty for unknown names.
+    pub fn frame_index(&self, name: &str) -> &[IndexEntry] {
         self.streams.get(name).map_or(&[], |(_, i)| i)
     }
 
     pub fn was_closed_cleanly(&self) -> bool {
         self.session.ended_utc.is_some()
+    }
+
+    /// The session's `hesai_correction.dat`, `None` if missing or unparseable.
+    pub fn hesai_correction(&self) -> Option<HesaiCorrection> {
+        let csv = load_hesai_correction(&self.dir.join(HESAI_CORRECTION_FILE)).ok()?;
+        HesaiCorrection::from_csv(&csv).ok()
     }
 }
