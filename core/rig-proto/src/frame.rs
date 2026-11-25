@@ -44,7 +44,7 @@ pub struct LivoxFramer {
 
 impl LivoxFramer {
     pub fn new(period_ns: u64) -> Self {
-        Self { period_ns, cur: None, frame_no: 0 }
+        Self { period_ns: period_ns.max(1), cur: None, frame_no: 0 }
     }
 
     pub fn frame_no(&self) -> u64 {

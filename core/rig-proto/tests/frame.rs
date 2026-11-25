@@ -55,3 +55,10 @@ fn livox_time_backwards_new_frame() {
     assert_eq!(f.push(T + 250 * MS), None);
     assert_eq!(f.push(T + 50 * MS), Some(FrameMark { frame_no: 1, start_ns: T }));
 }
+
+#[test]
+fn livox_zero_period_no_panic() {
+    let mut f = LivoxFramer::new(0);
+    assert_eq!(f.push(5), None);
+    assert!(f.push(9).is_some());
+}
