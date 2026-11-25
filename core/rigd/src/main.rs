@@ -1,7 +1,7 @@
 use clap::Parser;
 
 #[derive(Parser)]
-#[command(name = "rigd", version, about = "RigCapture recorder")]
+#[command(name = "rigd", version, about = "Lynx Recorder recorder")]
 enum Cli {
     /// Record a session from the lidars. Exit codes: 0 ok, 1 other, 2 port busy, 3 disk full, 4 sensor not found or start failed.
     Record(rigd::record::Opts),

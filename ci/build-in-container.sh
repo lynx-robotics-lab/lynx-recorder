@@ -9,7 +9,7 @@ repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 docker run --rm \
   -v "$repo:/src:ro" \
-  -v rigcapture-cargo-registry:/root/.cargo/registry \
+  -v lynx-recorder-cargo-registry:/root/.cargo/registry \
   "$image" bash -euo pipefail -c '
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq

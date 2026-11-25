@@ -343,7 +343,7 @@ fn setup_session(w: &mut SessionWriter, sensors: &[Box<dyn Sensor>], hesai_extra
         }
         w.session.sensors.push(m);
     }
-    let cal = std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/rigcapture/calibration.json"));
+    let cal = std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/lynx-recorder/calibration.json"));
     match cal.and_then(|p| std::fs::read(p).ok()) {
         Some(bytes) => {
             w.write_file("calibration.json", &bytes)?;

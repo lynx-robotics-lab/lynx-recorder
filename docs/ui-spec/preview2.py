@@ -365,7 +365,7 @@ def page_live():
         return r
     name = QLineEdit('parking_lot_run')
     rec = QPushButton('  Record'); rec.setObjectName('rec'); rec.setIcon(icon('circle-dot', T['rec'], 18, fill=T['rec'])); rec.setIconSize(QSize(18, 18))
-    streams = V(*[H(QLabel(), L(n, 'body'), None, L(s, 'meta')) for n, s in (('Hesai raw packets', '4.5 MB/s'), ('Livox points', '0.6 MB/s'), ('Livox IMU', '0.02 MB/s'))], spacing=6)
+    streams = V(*[H(QLabel(), L(n, 'body'), None, L(s, 'meta')) for n, s in (('Hesai raw packets', '4.5 MB/s'), ('Livox points', '2.9 MB/s'), ('Livox IMU', '0.02 MB/s'))], spacing=6)
     for i in range(streams.count()):
         it = streams.itemAt(i).layout().itemAt(0).widget(); it.setPixmap(icon('check', T['acc_ink'], 14).pixmap(14, 14))
     col = V(
@@ -472,7 +472,7 @@ TABS = [('Live', page_live), ('Replay', page_replay), ('Calibrate', page_calib),
 
 class Main(QMainWindow):
     def __init__(self, app):
-        super().__init__(); self.app = app; self.setWindowTitle('RigCapture — UI preview v2 (throwaway)'); self.resize(1600, 960); self.cur = 0
+        super().__init__(); self.app = app; self.setWindowTitle('Lynx Recorder — UI preview v2 (throwaway)'); self.resize(1600, 960); self.cur = 0
         self.build('Black')
 
     def build(self, mode):
@@ -484,7 +484,7 @@ class Main(QMainWindow):
         modes = QWidget(); mh = QHBoxLayout(modes); mh.setContentsMargins(0, 0, 0, 0); mh.setSpacing(2)
         for m, ic in (('Black', 'moon'), ('White', 'sun')):
             b = ibtn(ic, f'{m} mode', 18, T['acc_ink'] if m == mode else T['fg4']); b.clicked.connect(lambda _=False, m=m: self.build(m)); mh.addWidget(b)
-        hd.setLayout(H(mark, L('RigCapture', 'word'), QWidget(), L('2 SENSORS LIVE   ·   PTP LOCKED   ·   READY TO RECORD', 'status'), None,
+        hd.setLayout(H(mark, L('Lynx Recorder', 'word'), QWidget(), L('2 SENSORS LIVE   ·   PTP LOCKED   ·   READY TO RECORD', 'status'), None,
                        L('412 GB FREE', 'meta'), QWidget(), modes, ibtn('settings', 'Settings', 18), spacing=12, margins=(20, 0, 18, 0)))
         outer.addWidget(hd)
         tabs = QWidget(); tabs.setObjectName('tabs'); th = QHBoxLayout(tabs); th.setContentsMargins(20, 0, 20, 0); th.setSpacing(0)
