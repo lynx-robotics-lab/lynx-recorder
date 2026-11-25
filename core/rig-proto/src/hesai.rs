@@ -1,5 +1,6 @@
 //! Hesai Pandar40P UDP packet (SDK `udp_protocol_p40.h`, packed, little-endian).
 use crate::ProtoError;
+use crate::Point;
 use chrono::NaiveDate;
 
 pub const HESAI_LEN: usize = 1262;
@@ -66,4 +67,71 @@ pub fn parse_hesai(buf: &[u8]) -> Result<HesaiPacket, ProtoError> {
     let sensor_ts_ns = secs as u64 * 1_000_000_000 + us as u64 * 1_000;
     let seq = (buf.len() == HESAI_LEN_SEQ).then(|| u32le(buf, HESAI_LEN));
     Ok(HesaiPacket { blocks, motor_rpm, return_mode, sensor_ts_ns, seq })
+}
+
+/// Per-channel angle correction (SDK `Pandar40P_Angle Correction File.csv`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct HesaiCorrection {
+    pub elevation_deg: [f32; 40],
+    pub azimuth_deg: [f32; 40],
+}
+
+impl HesaiCorrection {
+    /// Header `Channel,Elevation,Azimuth`, then exactly 40 rows, channels 1..=40.
+    pub fn from_csv(s: &str) -> Result<Self, ProtoError> {
+        let bad = |m: String| ProtoError::BadCsv(m);
+        let mut lines = s.lines().map(str::trim).filter(|l| !l.is_empty());
+        if lines.next() != Some("Channel,Elevation,Azimuth") {
+            return Err(bad("missing header".into()));
+        }
+        let mut c = HesaiCorrection { elevation_deg: [0.0; 40], azimuth_deg: [0.0; 40] };
+        let mut seen = 0u64;
+        for line in lines {
+            let f: Vec<&str> = line.split(',').map(str::trim).collect();
+            let [ch, el, az] = f[..] else { return Err(bad(format!("bad row {line:?}"))) };
+            let ch: usize = ch.parse().map_err(|_| bad(format!("bad channel in {line:?}")))?;
+            if !(1..=40).contains(&ch) {
+                return Err(bad(format!("channel {ch} out of range")));
+            }
+            let num = |v: &str| v.parse::<f32>().map_err(|_| bad(format!("bad number in {line:?}")));
+            if seen & (1 << ch) != 0 {
+                return Err(bad(format!("duplicate channel {ch}")));
+            }
+            seen |= 1 << ch;
+            c.elevation_deg[ch - 1] = num(el)?;
+            c.azimuth_deg[ch - 1] = num(az)?;
+        }
+        if seen.count_ones() != 40 {
+            return Err(bad(format!("expected 40 rows, got {}", seen.count_ones())));
+        }
+        Ok(c)
+    }
+}
+
+/// Decode a packet into points (SDK `ComputeXYZI`, firetime correction off).
+/// Appends to `out`; zero-distance returns are skipped.
+pub fn decode_hesai(p: &HesaiPacket, c: &HesaiCorrection, out: &mut Vec<Point>) {
+    let k = if p.return_mode == RETURN_MODE_DUAL { 2 } else { 1 };
+    for (b, block) in p.blocks.iter().enumerate() {
+        let offset_ns = -28580 - 55560 * ((9 - b as i64) / k);
+        let t_ns = (p.sensor_ts_ns as i64 + offset_ns).max(0) as u64;
+        for ch in 0..40 {
+            if block.dist_raw[ch] == 0 {
+                continue;
+            }
+            let d = block.dist_raw[ch] as f64 * 0.004;
+            let az = (block.azimuth_cdeg as f64 / 100.0 + c.azimuth_deg[ch] as f64).to_radians();
+            let el = (c.elevation_deg[ch] as f64).to_radians();
+            out.push(Point {
+                x: (d * el.cos() * az.sin()) as f32,
+                y: (d * el.cos() * az.cos()) as f32,
+                z: (d * el.sin()) as f32,
+                intensity: block.refl[ch] as f32,
+                t_ns,
+                ring: ch as u16,
+                tag: 0,
+                source: 0,
+            });
+        }
+    }
 }
