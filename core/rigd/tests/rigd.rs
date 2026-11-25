@@ -98,14 +98,18 @@ impl Rigd {
     }
 
     fn wait(&mut self) -> ExitStatus {
-        let deadline = Instant::now() + TIMEOUT;
+        self.wait_within(TIMEOUT)
+    }
+
+    fn wait_within(&mut self, limit: Duration) -> ExitStatus {
+        let deadline = Instant::now() + limit;
         while Instant::now() < deadline {
             if let Some(s) = self.child.try_wait().unwrap() {
                 return s;
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        panic!("rigd did not exit within {TIMEOUT:?}");
+        panic!("rigd did not exit within {limit:?}");
     }
 
     fn stderr(&mut self) -> String {
@@ -217,6 +221,40 @@ fn status_lines_are_json() {
     }
     let j = session_json(&session_dir(&tmp.path().join("root")));
     assert_eq!(j["stop_reason"], "duration");
+}
+
+#[test]
+fn stdout_blocked_still_stops() {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    let tmp = tempfile::tempdir().unwrap();
+    let pcap = mini_pcap(tmp.path());
+    let root = tmp.path().join("root");
+    // A stdout pipe that is already full and never read: rigd's first status write blocks.
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    let cap = nix::fcntl::fcntl(writer.as_raw_fd(), nix::fcntl::FcntlArg::F_GETPIPE_SZ).unwrap() as usize;
+    for _ in 0..cap / 4096 {
+        writer.write_all(&[b'x'; 4096]).unwrap();
+    }
+    let child = Command::new(RIGD)
+        .args(["record", "--root", root.to_str().unwrap(), "--name", "t", "--loop"])
+        .args(["--replay-pcap", pcap.to_str().unwrap(), "--replay-correction", CORRECTION])
+        .env("HOME", tmp.path())
+        .stdout(writer)
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut r = Rigd { child, lines: channel().1 };
+    std::thread::sleep(Duration::from_secs(3));
+    let pid = r.child.id().to_string();
+    assert!(Command::new("kill").args(["-TERM", &pid]).status().unwrap().success());
+    let status = r.wait_within(Duration::from_secs(5));
+    drop(reader);
+    assert_eq!(status.code(), Some(0));
+    let j = session_json(&session_dir(&root));
+    assert_eq!(j["stop_reason"], "user");
+    let s = SessionReader::open(&session_dir(&root)).unwrap();
+    assert!(s.stream("hesai").unwrap().iter().count() > 0, "recording kept going while stdout was blocked");
 }
 
 /// Manual: needs both lidars powered and the host at 192.168.1.100.

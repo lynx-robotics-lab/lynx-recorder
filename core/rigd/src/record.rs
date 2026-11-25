@@ -5,7 +5,7 @@ use crate::replay::{now_ns, ReplaySensor};
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use crossbeam_channel::{bounded, unbounded, Receiver, RecvTimeoutError, Sender};
-use rig_rec::{RecHeader, SessionWriter};
+use rig_rec::{RecHeader, SensorMeta, SessionWriter};
 use rig_sensors::livox::discover;
 use rig_sensors::{Hesai, HesaiCgi, Livox, RawPacket, Sensor, SensorStatus, SyncState};
 use rig_tools::convert::STREAMS;
@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::net::Ipv4Addr;
+use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
@@ -27,6 +28,7 @@ pub const EXIT_SENSOR: i32 = 4;
 
 const HESAI_PORT: u16 = 2368;
 const HESAI_PTC_PORT: u16 = 9347;
+const LIVOX_DISCOVERY_PORT: u16 = 56000;
 const LIVOX_CMD_PORT: u16 = 56100;
 const LIVOX_HOST_CMD_PORT: u16 = 56101;
 const LIVOX_POINT_PORT: u16 = 56301;
@@ -116,7 +118,7 @@ fn record(o: Opts) -> Result<i32> {
             ports.push(HESAI_PORT);
         }
         if !o.no_livox {
-            ports.extend([LIVOX_POINT_PORT, LIVOX_IMU_PORT, LIVOX_HOST_CMD_PORT]);
+            ports.extend([LIVOX_DISCOVERY_PORT, LIVOX_POINT_PORT, LIVOX_IMU_PORT, LIVOX_HOST_CMD_PORT]);
         }
         let busy = busy_report(&ports);
         if !busy.is_empty() {
@@ -150,6 +152,10 @@ fn record(o: Opts) -> Result<i32> {
         }
     }
 
+    if stop.load(Relaxed) {
+        eprintln!("rigd: interrupted during setup; nothing started");
+        return Ok(EXIT_OK);
+    }
     // Start before creating the session: a failed start leaves no folder; packets wait in the channel.
     let (tx, rx) = bounded::<RawPacket>(CHANNEL_CAP);
     for s in sensors.iter_mut() {
@@ -180,7 +186,16 @@ fn record(o: Opts) -> Result<i32> {
         let bytes = bytes.clone();
         std::thread::spawn(move || writer_loop(w, rx, ev_rx, bytes))
     };
-    let reason = main_loop(&o, &sensors, &stop, &writer, &tx, &ev_tx, livox_events.as_ref(), &bytes);
+    // Status goes through a detached printer thread: a stdout nobody reads must never stall the control
+    // loop (signals, duration, disk stop). Never joined; lines are dropped while it is stuck.
+    let (status_tx, status_rx) = bounded::<String>(4);
+    std::thread::spawn(move || {
+        for l in status_rx {
+            let _ = writeln!(io::stdout().lock(), "{l}"); // a closed stdout must not kill the recording
+        }
+    });
+    let reason = main_loop(&o, &sensors, &stop, &writer, &tx, &ev_tx, &status_tx, livox_events.as_ref(), &bytes);
+    drop(status_tx);
 
     // Stop order: sensors (join), forward their last events, close the channel, drain it in the writer, finish.
     for s in sensors.iter_mut() {
@@ -282,20 +297,15 @@ fn setup_session(w: &mut SessionWriter, sensors: &[Box<dyn Sensor>], hesai_extra
     w.session.app_version = env!("CARGO_PKG_VERSION").into();
     w.session.clock_source = "pc_ptp".into();
     for s in sensors {
-        let mut m = s.meta();
+        let m = session_meta(s.meta(), hesai_extra);
         if m.id == "hesai" {
-            for (k, v) in hesai_extra.as_object().into_iter().flatten() {
-                m.settings[k] = v.clone();
-            }
             if let Some(csv) = m.settings["correction_csv"].as_str() {
                 w.write_file("hesai_correction.dat", csv.as_bytes())?;
             }
             w.write_file("hesai_lidar_config.json", &serde_json::to_vec_pretty(&m.settings["lidar_config"])?)?;
-            w.stream(STREAMS[0].0, STREAMS[0].1)?;
-        } else {
-            for (name, kind, _) in &STREAMS[1..] {
-                w.stream(name, *kind)?;
-            }
+        }
+        for (name, kind, _) in STREAMS.iter().filter(|st| m.streams.iter().any(|n| n == st.0)) {
+            w.stream(name, *kind)?;
         }
         w.session.sensors.push(m);
     }
@@ -316,10 +326,27 @@ fn setup_session(w: &mut SessionWriter, sensors: &[Box<dyn Sensor>], hesai_extra
     w.write_session()
 }
 
+/// `meta()` as recorded in `session.json`: the Hesai gets the configure results merged in, and `streams`
+/// names the `.rpk` streams rigd writes for the sensor (rig-sensors reports packet kinds such as
+/// `hesai_point` / `livox_point`, which are not file names).
+fn session_meta(mut m: SensorMeta, hesai_extra: &Value) -> SensorMeta {
+    let kinds: &[u8] = if m.id == "hesai" {
+        for (k, v) in hesai_extra.as_object().into_iter().flatten() {
+            m.settings[k] = v.clone();
+        }
+        &[0]
+    } else {
+        &[1, 2]
+    };
+    m.streams = STREAMS.iter().filter(|s| kinds.contains(&s.1)).map(|s| s.0.to_string()).collect();
+    m
+}
+
 /// Owns the session: writes every packet, forwards events, flushes every 500 ms. Returns on the first
 /// write error (dropping `rx` unblocks the sensors) or once every sender is gone and the channel drained.
 fn writer_loop(mut w: SessionWriter, rx: Receiver<RawPacket>, ev: Receiver<Value>, bytes: Arc<AtomicU64>) -> (SessionWriter, io::Result<()>) {
-    let r = (|| {
+    // A panic still hands the writer back, so `finish` records stop_reason "error".
+    let r = std::panic::catch_unwind(AssertUnwindSafe(|| -> io::Result<()> {
         loop {
             match rx.recv_timeout(TICK) {
                 Ok(p) => {
@@ -340,7 +367,8 @@ fn writer_loop(mut w: SessionWriter, rx: Receiver<RawPacket>, ev: Receiver<Value
             w.event(e)?;
         }
         Ok(())
-    })();
+    }))
+    .unwrap_or_else(|_| Err(io::Error::other("writer panicked")));
     (w, r)
 }
 
@@ -367,6 +395,13 @@ impl Dropout {
             }
             _ => None,
         }
+    }
+
+    /// At stop: an outage still open is closed with `"open": true` and its length so far.
+    fn close(&mut self, sensor: &str, now_ns: u64) -> Option<Value> {
+        let start = self.open.take()?;
+        let gap_ms = now_ns.saturating_sub(start) as f64 / 1e6;
+        Some(json!({"event": "dropout_end", "sensor": sensor, "host_ns": now_ns, "gap_ms": gap_ms, "open": true}))
     }
 }
 
@@ -404,6 +439,7 @@ fn main_loop(
     writer: &JoinHandle<(SessionWriter, io::Result<()>)>,
     tx: &Sender<RawPacket>,
     ev: &Sender<Value>,
+    status: &Sender<String>,
     livox_events: Option<&Receiver<Value>>,
     bytes: &AtomicU64,
 ) -> &'static str {
@@ -414,15 +450,15 @@ fn main_loop(
     let mut hist: VecDeque<(Instant, u64)> = VecDeque::new();
     let mut disk_warned = false;
     let event = |v: Value| drop(ev.send(v)); // send fails only if the writer is gone, which ends the loop
-    loop {
+    let reason = loop {
         if stop.load(Relaxed) {
-            return "user";
+            break "user";
         }
         if o.duration.is_some_and(|d| t0.elapsed() >= Duration::from_secs(d)) {
-            return "duration";
+            break "duration";
         }
         if writer.is_finished() {
-            return "error";
+            break "error";
         }
         if let Some(rx) = livox_events {
             rx.try_iter().for_each(event);
@@ -477,8 +513,7 @@ fn main_loop(
                 "eta_full_s": eta,
                 "stalled": stalled,
             });
-            // A closed stdout must not kill the recording.
-            let _ = writeln!(io::stdout().lock(), "{line}");
+            let _ = status.try_send(line.to_string()); // full = printer stuck: drop the line
             for (s, st) in sensors.iter().zip(&statuses) {
                 if let (true, SyncState::PtpLocked { offset_ns }) = (s.id() == "hesai", st.sync) {
                     event(json!({"event": "ptp_offset", "sensor": "hesai", "offset_ns": offset_ns, "host_ns": now_ns}));
@@ -486,7 +521,7 @@ fn main_loop(
             }
             if free <= o.min_free_bytes {
                 eprintln!("rigd: {free} bytes free (minimum {}): stopping", o.min_free_bytes);
-                return "disk_full";
+                break "disk_full";
             }
             if let Some(eta) = eta.filter(|&e| e < DISK_WARN_S && !disk_warned) {
                 disk_warned = true;
@@ -495,7 +530,14 @@ fn main_loop(
             }
         }
         std::thread::sleep(TICK);
+    };
+    let now_ns = now_ns();
+    for (s, tr) in sensors.iter().zip(&mut tracks) {
+        if let Some(e) = tr.dropout.close(s.id(), now_ns) {
+            event(e);
+        }
     }
+    reason
 }
 
 #[cfg(test)]
@@ -516,6 +558,30 @@ mod tests {
         let e = d.update("h", 2000 * MS, 1800 * MS, false).unwrap();
         assert_eq!((e["event"].as_str(), e["gap_ms"].as_f64()), (Some("dropout_end"), Some(800.0)));
         assert!(d.update("h", 2010 * MS, 2000 * MS, false).is_none());
+        assert!(d.close("h", 2020 * MS).is_none(), "nothing open");
+        d.update("h", 2300 * MS, 2000 * MS, false).unwrap();
+        let e = d.close("h", 2500 * MS).unwrap();
+        assert_eq!((e["event"].as_str(), e["open"].as_bool(), e["gap_ms"].as_f64()), (Some("dropout_end"), Some(true), Some(500.0)));
+        assert!(d.close("h", 2600 * MS).is_none(), "closed once");
+    }
+
+    #[test]
+    fn session_meta_uses_file_stream_names() {
+        let live = |id: &str, streams: &[&str]| SensorMeta {
+            id: id.into(),
+            model: "m".into(),
+            ip: "1.2.3.4".into(),
+            firmware: None,
+            settings: json!({"lidar_config": {"a": 1}}),
+            streams: streams.iter().map(|s| s.to_string()).collect(),
+        };
+        let extra = json!({"config_before": 1, "configure_errors": []});
+        let h = session_meta(live("hesai", &["hesai_point"]), &extra);
+        assert_eq!(h.streams, ["hesai"]);
+        assert_eq!((h.settings["config_before"].as_i64(), h.settings["lidar_config"]["a"].as_i64()), (Some(1), Some(1)));
+        let l = session_meta(live("livox", &["livox_point", "livox_imu"]), &extra);
+        assert_eq!(l.streams, ["livox_points", "livox_imu"]);
+        assert!(l.settings.get("config_before").is_none(), "hesai configure results only on the hesai");
     }
 
     #[test]
