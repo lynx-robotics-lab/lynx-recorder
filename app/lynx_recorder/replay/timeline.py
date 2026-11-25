@@ -8,6 +8,7 @@ from PySide6.QtWidgets import QWidget
 from ..fonts import MONO
 from ..theme import T
 from .library import _clock
+from .player import FRAME_NS, GAP_NS
 
 ROWS = (('HESAI', 'hesai', 'hes'), ('LIVOX', 'livox_points', 'liv'), ('LIVOX IMU', 'livox_imu', None))
 PTP_OK = {'Black': '#7ff2c0', 'White': '#1a8f5a'}  # the Mint / Green point swatches; amber is the theme's warn
@@ -42,6 +43,10 @@ class Timeline(QWidget):
             nb = max(1, span // TICK_PX)
             out = {}
             for lane, t in self.ix.host.items():
+                if lane == 'livox_imu':  # a line per run of data, split where the index has a gap
+                    br = np.flatnonzero(np.diff(t) > GAP_NS)
+                    out[lane] = [(self.x(t[a]), self.x(t[b] + FRAME_NS)) for a, b in zip(np.r_[0, br + 1], np.r_[br, len(t) - 1])]
+                    continue
                 c = np.histogram(t, nb, (self.ix.t0, self.ix.t1))[0]
                 out[lane] = X0 + (np.flatnonzero(c) + 0.5) * span / nb
             self._bins = (key, out)
@@ -71,17 +76,18 @@ class Timeline(QWidget):
             xs = occ.get(lane)
             if xs is None or not len(xs):
                 continue
-            played = xs <= ph
-            for sel, col in ((played, QColor(*T[key]) if key else QColor(T['fg3'])), (~played, QColor(T['edge']))):
-                p.setPen(QPen(col, 1))
-                if key:  # frame ticks
+            done, todo = QColor(*T[key]) if key else QColor(T['fg3']), QColor(T['edge'])
+            if key:  # frame ticks
+                played = xs <= ph
+                for sel, col in ((played, done), (~played, todo)):
+                    p.setPen(QPen(col, 1))
                     p.drawLines([QLineF(x, y - 3, x, y + 3) for x in xs[sel]])
-                else:  # IMU: a line over each run of occupied bins
-                    v = xs[sel]
-                    if len(v):
-                        br = np.flatnonzero(np.diff(v) > TICK_PX * 1.5)
-                        for a, b in zip(np.r_[0, br + 1], np.r_[br, len(v) - 1]):
-                            p.drawLine(QLineF(v[a] - 1, y, v[b] + 1, y))
+            else:  # IMU: runs of data, played part in colour
+                for a, b in xs:
+                    for lo, hi, col in ((a, min(b, ph), done), (max(a, ph), b, todo)):
+                        if hi > lo:
+                            p.setPen(QPen(col, 1))
+                            p.drawLine(QLineF(lo, y, hi, y))
         for a, b, ok in self.ix.ptp:
             p.fillRect(QRectF(self.x(a), yb - 2, max(1.0, self.x(b) - self.x(a)), 4),
                        QColor(PTP_OK[T['mode']] if ok else T['warn']))

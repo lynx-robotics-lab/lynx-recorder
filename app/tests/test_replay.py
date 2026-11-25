@@ -202,6 +202,23 @@ def test_timeline_dropout_and_ptp_from_events(tmp_path, mini_session):
     assert [(a, ok) for a, _, ok in ix.ptp] == [(int(t[0]), False), (int(t[10]), True)] and ix.ptp[-1][1] == ix.t1
 
 
+def test_ptp_claim_follows_ptp_status():
+    spans = [(0, 10, False), (10, 20, True)]
+    assert not P.ptp_ok(spans, 5) and P.ptp_ok(spans, 15)
+    assert P.ptp_ok([], 5) and P.ptp_ok(spans, 25)  # no event covers it: the record codes stand
+
+
+def test_zero_frame_guards(qapp, win):
+    pl = win.replay_player
+
+    class Empty:
+        n = 0
+    pl.ix = Empty()
+    pl.first(), pl.last_frame(), pl.step(+1), pl.seek_host(5), pl.play(True)  # none may raise
+    assert not pl.playing
+    pl.ix = None
+
+
 # ---------------------------------------------------------------- calibration
 def test_fusion_without_calibration(qapp, win, mini_session):
     pl = open_session(qapp, win, mini_session)

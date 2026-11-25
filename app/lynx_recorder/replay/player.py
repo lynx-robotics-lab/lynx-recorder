@@ -126,14 +126,21 @@ class Index:
         return h, int(self.lo[h]), int(self.hi[h])
 
 
+def ptp_ok(spans, t_host):
+    """False if a not-ok Hesai `ptp_status` span covers `t_host`. Events are the truth over record codes (soak30's
+    Hesai codes predate the lock fix); without events, the codes stand."""
+    return all(ok for a, b, ok in spans if a <= t_host < b)
+
+
 def decode(ix, key, extrinsic, source, colors):
     """Read and fuse one frame, pack it for the viewport and read the IMU around it. Runs in a worker."""
     h, l0, l1 = key
     s, layers, sync = ix.session, [], []
+    t, t_host = int(ix.tm[h]), int(ix.master_host[h]) if len(ix.master_host) else int(ix.tm[h])
     if ix.hesai and source != LIVOX:
         f = s.read_frame('hesai', h)
         layers.append(('hes', f['xyz'], f['intensity'], None))
-        sync.append(f['sync'])
+        sync.append(f['sync'] if ptp_ok(ix.ptp, t_host) else np.zeros(1, np.uint8))
     if source != HESAI and l1 > l0:
         fs = [s.read_frame('livox_points', j) for j in range(l0, l1)]
         xyz = np.concatenate([f['xyz'] for f in fs])
@@ -141,9 +148,8 @@ def decode(ix, key, extrinsic, source, colors):
             xyz = rigpy.fuse_transform(np.ascontiguousarray(xyz, np.float32), extrinsic)
         layers.append(('liv', xyz, np.concatenate([f['intensity'] for f in fs]), None))
         sync += [f['sync'] for f in fs]
-    t = int(ix.tm[h])
     sync = np.concatenate(sync) if sync else np.empty(0, np.uint8)
-    return {'key': key, 'h': h, 'n': ix.n, 't_ns': t, 't_host': int(ix.master_host[h]) if len(ix.master_host) else t,
+    return {'key': key, 'h': h, 'n': ix.n, 't_ns': t, 't_host': t_host,
             'ptp': bool(len(sync)) and bool((sync == 2).all()), 'layers': layers, 'packed': pack(layers, colors),
             'imu': s.read_imu(max(0, t - IMU_HALF_NS), t + IMU_HALF_NS) if ix.imu else None,
             'uncalibrated': extrinsic is None and source != HESAI and bool(len(ix.tl))}
@@ -284,11 +290,11 @@ class Player(QObject):
             self._user_go(ix.key(h + d))
 
     def first(self):
-        if self.ix:
+        if self.ix and self.ix.n:
             self._user_go(self.ix.key(0))
 
     def last_frame(self):
-        if self.ix:
+        if self.ix and self.ix.n:
             self._user_go(self.ix.key(self.ix.n - 1))
 
     def seek_host(self, t_ns):
