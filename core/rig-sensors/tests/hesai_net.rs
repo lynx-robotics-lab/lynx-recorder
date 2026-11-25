@@ -207,8 +207,13 @@ fn loss_exact_with_seq_wrapping() {
 }
 
 fn start_hesai(cgi_base: String, ptc_port: u16) -> (Hesai, crossbeam_channel::Receiver<RawPacket>, u16) {
+    start_hesai_with(cgi_base, ptc_port, 0)
+}
+
+/// `cap` 0 = unbounded channel.
+fn start_hesai_with(cgi_base: String, ptc_port: u16, cap: usize) -> (Hesai, crossbeam_channel::Receiver<RawPacket>, u16) {
     let port = free_udp_port();
-    let (tx, rx) = crossbeam_channel::unbounded();
+    let (tx, rx) = if cap == 0 { crossbeam_channel::unbounded() } else { crossbeam_channel::bounded(cap) };
     let mut h = Hesai::new(Ipv4Addr::LOCALHOST, port, ptc_port, cgi_base);
     h.start(tx).unwrap();
     (h, rx, port)
@@ -222,9 +227,89 @@ fn with_seq(seq: u32) -> Vec<u8> {
 }
 
 #[test]
+fn loss_seq_reset_not_counted() {
+    let mut l = LossCounter::default();
+    for s in [100, 101, 0, 1] {
+        l.observe(Some(s), 0);
+    }
+    assert_eq!(l.lost, 0);
+}
+
+#[test]
+fn loss_reordered_not_counted() {
+    let mut l = LossCounter::default();
+    for s in [1, 3, 2, 4] {
+        l.observe(Some(s), 0);
+    }
+    assert_eq!(l.lost, 1);
+}
+
+#[test]
+fn recv_stamped_detects_truncation() {
+    let (s, _) = bind_udp(0, 1 << 20).unwrap();
+    s.set_read_timeout(Some(T)).unwrap();
+    let port = s.local_addr().unwrap().port();
+    UdpSocket::bind("127.0.0.1:0").unwrap().send_to(&[7u8; 3000], ("127.0.0.1", port)).unwrap();
+    let e = recv_stamped(&s, &mut [0u8; 2048]).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
+}
+
+#[test]
+fn hesai_oversized_counted_not_forwarded() {
+    let (mut h, rx, port) = start_hesai("http://127.0.0.1:1".into(), fake_ptc(PTC_FIXTURE.to_vec()));
+    let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+    tx.send_to(&[7u8; 3000], ("127.0.0.1", port)).unwrap();
+    tx.send_to(PKT_1262, ("127.0.0.1", port)).unwrap();
+    assert_eq!(rx.recv_timeout(T).unwrap().payload.len(), 1262);
+    assert!(rx.try_recv().is_err());
+    assert_eq!(h.status().malformed, 1);
+    h.stop();
+}
+
+#[test]
+fn start_fails_without_correction() {
+    let ptc = fake_ptc(vec![0x47, 0x74, 0x05, 3, 0, 0, 0, 0]);
+    let port = free_udp_port();
+    let (tx, _rx) = crossbeam_channel::unbounded();
+    let mut h = Hesai::new(Ipv4Addr::LOCALHOST, port, ptc, "http://127.0.0.1:1".into());
+    let e = h.start(tx).unwrap_err();
+    assert!(format!("{e:#}").contains("correction"), "{e:#}");
+    // nothing bound: the port is still free
+    bind_udp(port, 1 << 20).unwrap();
+}
+
+#[test]
+fn cgi_failure_recorded_not_fatal() {
+    let (mut h, _rx, _) = start_hesai("http://127.0.0.1:1".into(), fake_ptc(PTC_FIXTURE.to_vec()));
+    let errs = h.meta().settings["meta_errors"].as_array().unwrap().clone();
+    assert_eq!(errs.len(), 2, "{errs:?}");
+    assert!(errs[0].as_str().unwrap().starts_with("lidar_config"));
+    assert!(h.meta().settings["correction_csv"].is_string());
+    h.stop();
+}
+
+#[test]
+fn stall_is_accounted_and_stop_clears_connected() {
+    let (mut h, rx, port) = start_hesai_with("http://127.0.0.1:1".into(), fake_ptc(PTC_FIXTURE.to_vec()), 1);
+    let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+    for _ in 0..3 {
+        tx.send_to(PKT_1262, ("127.0.0.1", port)).unwrap();
+    }
+    // Bounded(1) channel, nobody reading: the 2nd packet blocks the receiver.
+    wait_for(|| h.status().stalled_ns > 300_000_000);
+    assert!(h.status().connected);
+    for _ in 0..3 {
+        rx.recv_timeout(T).unwrap();
+    }
+    assert!(h.status().rcvbuf_actual > 0);
+    h.stop();
+    assert!(!h.status().connected);
+}
+
+#[test]
 fn hesai_seq_loss_counts() {
     // CGI unreachable (closed port): sync stays Unknown, data path must still work.
-    let (mut h, rx, port) = start_hesai("http://127.0.0.1:1".into(), 1);
+    let (mut h, rx, port) = start_hesai("http://127.0.0.1:1".into(), fake_ptc(PTC_FIXTURE.to_vec()));
     let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
     for seq in [1, 2, 5] {
         tx.send_to(&with_seq(seq), ("127.0.0.1", port)).unwrap();
@@ -239,7 +324,7 @@ fn hesai_seq_loss_counts() {
 
 #[test]
 fn hesai_malformed_still_forwarded() {
-    let (mut h, rx, port) = start_hesai("http://127.0.0.1:1".into(), 1);
+    let (mut h, rx, port) = start_hesai("http://127.0.0.1:1".into(), fake_ptc(PTC_FIXTURE.to_vec()));
     UdpSocket::bind("127.0.0.1:0").unwrap().send_to(&[1, 2, 3], ("127.0.0.1", port)).unwrap();
     let p = rx.recv_timeout(T).unwrap();
     assert_eq!((p.payload, p.sensor_ts_ns, p.sync, p.kind), (vec![1, 2, 3], 0, 0, 0));

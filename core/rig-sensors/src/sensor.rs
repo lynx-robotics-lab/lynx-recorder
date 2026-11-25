@@ -30,6 +30,10 @@ pub struct SensorStatus {
     pub loss_exact: bool,
     pub sync: SyncState,
     pub last_rx_ns: u64,
+    /// Actual SO_RCVBUF after the kernel's clamp (0 before start).
+    pub rcvbuf_actual: usize,
+    /// Total time the receive thread spent blocked on a full channel (consumer stall).
+    pub stalled_ns: u64,
 }
 
 pub trait Sensor: Send {

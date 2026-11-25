@@ -22,12 +22,15 @@ pub fn bind_udp(port: u16, rcvbuf: usize) -> Result<(UdpSocket, usize)> {
 
 /// Receive one datagram, returning its length and kernel receive time (ns since the Unix epoch;
 /// falls back to `SystemTime::now()` if no timestamp cmsg arrived). Honours the socket's read timeout
-/// (`WouldBlock`/`TimedOut`).
+/// (`WouldBlock`/`TimedOut`). A datagram larger than `buf` is an `InvalidData` error, never a silent truncation.
 pub fn recv_stamped(sock: &UdpSocket, buf: &mut [u8]) -> io::Result<(usize, u64)> {
     let mut cmsg = cmsg_space!(TimeSpec);
     let mut iov = [IoSliceMut::new(buf)];
     let msg = recvmsg::<()>(sock.as_raw_fd(), &mut iov, Some(&mut cmsg), MsgFlags::empty())
         .map_err(|e| io::Error::from_raw_os_error(e as i32))?;
+    if msg.flags.contains(MsgFlags::MSG_TRUNC) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "datagram truncated"));
+    }
     let ts = msg
         .cmsgs()
         .map_err(|e| io::Error::from_raw_os_error(e as i32))?

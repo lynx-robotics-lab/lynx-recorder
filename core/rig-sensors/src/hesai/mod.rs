@@ -17,13 +17,15 @@ use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 const RCVBUF: usize = 16 << 20;
 const WINDOW: usize = 256;
 const MIN_INTERVALS: usize = 8;
 /// Sensor-time gaps beyond this are clock steps (e.g. free-run to PTP), not packet loss.
 const MAX_GAP_NS: u64 = 1_000_000_000;
+/// A seq this far or less behind the high-water mark is reordering; further back is a counter restart.
+const REORDER_WINDOW: u32 = 64;
 const LOCK_OFFSET_NS: i64 = 10_000;
 const LOCK_HOLD_NS: u64 = 5_000_000_000;
 
@@ -42,13 +44,19 @@ impl LossCounter {
     pub fn observe(&mut self, seq: Option<u32>, sensor_ts_ns: u64) {
         self.exact = seq.is_some();
         if let Some(s) = seq {
-            if let Some(last) = self.last_seq.replace(s) {
-                let missed = s.wrapping_sub(last).wrapping_sub(1);
-                // "negative" distance = duplicate/reordered/restarted counter: not loss.
-                if missed < 1 << 31 {
-                    self.lost += missed as u64;
-                }
-            }
+            let Some(last) = self.last_seq else {
+                self.last_seq = Some(s);
+                return;
+            };
+            let fwd = s.wrapping_sub(last);
+            let back = last.wrapping_sub(s);
+            if (1..1 << 31).contains(&fwd) {
+                self.lost += fwd as u64 - 1;
+                self.last_seq = Some(s);
+            } else if back > REORDER_WINDOW {
+                // Far behind: the counter restarted (lidar reboot). Re-anchor without counting loss.
+                self.last_seq = Some(s);
+            } // else duplicate or reordered packet: ignore, keep the high-water mark.
             return;
         }
         let Some(prev) = self.last_ts.replace(sensor_ts_ns) else { return };
@@ -105,6 +113,11 @@ struct Shared {
     lost: AtomicU64,
     loss_exact: AtomicBool,
     last_rx_ns: AtomicU64,
+    /// Monotonic time of the last datagram, ns since `epoch` + 1 (0 = none / stopped).
+    last_rx_mono: AtomicU64,
+    epoch: Instant,
+    rcvbuf_actual: AtomicU64,
+    stalled_ns: AtomicU64,
     sync: Mutex<SyncState>,
     firmware: Mutex<Option<String>>,
     settings: Mutex<Value>,
@@ -128,6 +141,10 @@ impl Hesai {
             lost: AtomicU64::new(0),
             loss_exact: AtomicBool::new(false),
             last_rx_ns: AtomicU64::new(0),
+            last_rx_mono: AtomicU64::new(0),
+            epoch: Instant::now(),
+            rcvbuf_actual: AtomicU64::new(0),
+            stalled_ns: AtomicU64::new(0),
             sync: Mutex::new(SyncState::Unknown),
             firmware: Mutex::new(None),
             settings: Mutex::new(json!({})),
@@ -135,27 +152,43 @@ impl Hesai {
         Self { ip, data_port, ptc_port, cgi_base, sh: Arc::new(sh), threads: Vec::new() }
     }
 
-    /// Best-effort snapshot of lidar config, device info and correction CSV for the session header.
-    fn fetch_meta(&self) {
+    /// Snapshot lidar config, device info and correction CSV for the session header. CGI failures are
+    /// recorded in `settings["meta_errors"]`; a missing correction is fatal (the recording would be undecodable).
+    fn fetch_meta(&self) -> Result<()> {
         let cgi = HesaiCgi::new(self.cgi_base.clone());
         let mut settings = json!({});
+        let mut errors: Vec<String> = Vec::new();
         match cgi.lidar_config() {
             Ok(v) => settings["lidar_config"] = v,
-            Err(e) => eprintln!("hesai: lidar_config: {e:#}"),
+            Err(e) => errors.push(format!("lidar_config: {e:#}")),
         }
         match cgi.device_info() {
             Ok(v) => {
-                *self.sh.firmware.lock().unwrap() = v["Body"]["FW_Ver"].as_str().map(str::to_string);
+                *lock(&self.sh.firmware) = v["Body"]["FW_Ver"].as_str().map(str::to_string);
                 settings["device_info"] = v;
             }
-            Err(e) => eprintln!("hesai: device_info: {e:#}"),
+            Err(e) => errors.push(format!("device_info: {e:#}")),
         }
-        match PtcClient::connect(self.ip, self.ptc_port, Duration::from_secs(2)).and_then(|mut c| get_correction_csv(&mut c)) {
-            Ok(csv) => settings["correction_csv"] = Value::String(csv),
-            Err(e) => eprintln!("hesai: correction: {e:#}"),
-        }
-        *self.sh.settings.lock().unwrap() = settings;
+        let csv = PtcClient::connect(self.ip, self.ptc_port, Duration::from_secs(2)).and_then(|mut c| get_correction_csv(&mut c));
+        let result = match csv {
+            Ok(csv) => {
+                settings["correction_csv"] = Value::String(csv);
+                Ok(())
+            }
+            Err(e) => {
+                errors.push(format!("correction: {e:#}"));
+                Err(e.context("cannot fetch Hesai angle correction over PTC"))
+            }
+        };
+        settings["meta_errors"] = json!(errors);
+        *lock(&self.sh.settings) = settings;
+        result
     }
+}
+
+/// Poisoned locks only mean another thread panicked; the data is still fine to read.
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl Sensor for Hesai {
@@ -167,10 +200,16 @@ impl Sensor for Hesai {
         if !self.threads.is_empty() {
             bail!("hesai already started");
         }
-        let (sock, _) = bind_udp(self.data_port, RCVBUF)?;
+        // Fetch first (fails fast), bind last, so the kernel buffer never fills while we are busy.
+        self.fetch_meta()?;
+        let (sock, actual) = bind_udp(self.data_port, RCVBUF)?;
         sock.set_read_timeout(Some(Duration::from_millis(200)))?;
+        self.sh.rcvbuf_actual.store(actual as u64, Relaxed);
+        if actual < RCVBUF {
+            lock(&self.sh.settings)["rcvbuf_actual"] = json!(actual);
+            eprintln!("hesai: SO_RCVBUF is {actual} bytes (wanted {RCVBUF}); raise net.core.rmem_max");
+        }
         self.sh.stop.store(false, Relaxed);
-        self.fetch_meta();
         let sh = self.sh.clone();
         self.threads.push(std::thread::spawn(move || recv_loop(sock, tx, sh)));
         let (sh, cgi) = (self.sh.clone(), HesaiCgi::new(self.cgi_base.clone()));
@@ -181,22 +220,27 @@ impl Sensor for Hesai {
     fn stop(&mut self) {
         self.sh.stop.store(true, Relaxed);
         for t in self.threads.drain(..) {
-            let _ = t.join();
+            if t.join().is_err() {
+                eprintln!("hesai: worker thread panicked");
+            }
         }
+        self.sh.last_rx_mono.store(0, Relaxed);
     }
 
     fn status(&self) -> SensorStatus {
         let sh = &self.sh;
-        let (packets, last_rx_ns) = (sh.packets.load(Relaxed), sh.last_rx_ns.load(Relaxed));
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+        let last_mono = sh.last_rx_mono.load(Relaxed);
+        let age = (sh.epoch.elapsed().as_nanos() as u64).saturating_sub(last_mono.saturating_sub(1));
         SensorStatus {
-            connected: packets > 0 && now.saturating_sub(last_rx_ns) < 2_000_000_000,
-            packets,
+            connected: last_mono != 0 && age < 2_000_000_000,
+            packets: sh.packets.load(Relaxed),
             malformed: sh.malformed.load(Relaxed),
             lost: sh.lost.load(Relaxed),
             loss_exact: sh.loss_exact.load(Relaxed),
-            sync: *sh.sync.lock().unwrap(),
-            last_rx_ns,
+            sync: *lock(&sh.sync),
+            last_rx_ns: sh.last_rx_ns.load(Relaxed),
+            rcvbuf_actual: sh.rcvbuf_actual.load(Relaxed) as usize,
+            stalled_ns: sh.stalled_ns.load(Relaxed),
         }
     }
 
@@ -205,8 +249,8 @@ impl Sensor for Hesai {
             id: self.id().into(),
             model: "Pandar40P".into(),
             ip: self.ip.to_string(),
-            firmware: self.sh.firmware.lock().unwrap().clone(),
-            settings: self.sh.settings.lock().unwrap().clone(),
+            firmware: lock(&self.sh.firmware).clone(),
+            settings: lock(&self.sh.settings).clone(),
             streams: vec!["hesai_point".into()],
         }
     }
@@ -224,6 +268,12 @@ fn recv_loop(sock: std::net::UdpSocket, tx: Sender<RawPacket>, sh: Arc<Shared>) 
     while !sh.stop.load(Relaxed) {
         let (n, host_rx_ns) = match recv_stamped(&sock, &mut buf) {
             Ok(x) => x,
+            // Oversized datagram: the bytes are incomplete, so count it but do not record it.
+            Err(e) if e.kind() == ErrorKind::InvalidData => {
+                sh.malformed.fetch_add(1, Relaxed);
+                touch(&sh);
+                continue;
+            }
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => continue,
             Err(e) => {
                 eprintln!("hesai: recv: {e}");
@@ -237,7 +287,7 @@ fn recv_loop(sock: std::net::UdpSocket, tx: Sender<RawPacket>, sh: Arc<Shared>) 
                 loss.observe(p.seq, p.sensor_ts_ns);
                 sh.lost.store(loss.lost, Relaxed);
                 sh.loss_exact.store(loss.exact, Relaxed);
-                let sync = match *sh.sync.lock().unwrap() {
+                let sync = match *lock(&sh.sync) {
                     SyncState::Unknown => 0,
                     SyncState::Unsynced => 1,
                     SyncState::PtpLocked { .. } | SyncState::PtpSynced => 2,
@@ -252,10 +302,14 @@ fn recv_loop(sock: std::net::UdpSocket, tx: Sender<RawPacket>, sh: Arc<Shared>) 
         };
         sh.packets.fetch_add(1, Relaxed);
         sh.last_rx_ns.store(host_rx_ns, Relaxed);
+        touch(&sh);
         let mut pkt = RawPacket { host_rx_ns, sensor_ts_ns, sync, kind: 0, payload };
-        // Block on a full channel (never drop recorded data) but keep noticing `stop`.
+        // Block on a full channel (never drop recorded data), account the stall, keep noticing `stop`.
         loop {
-            match tx.send_timeout(pkt, Duration::from_millis(200)) {
+            let t = Instant::now();
+            let r = tx.send_timeout(pkt, Duration::from_millis(200));
+            sh.stalled_ns.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+            match r {
                 Ok(()) => break,
                 Err(SendTimeoutError::Disconnected(_)) => return,
                 Err(SendTimeoutError::Timeout(p)) if sh.stop.load(Relaxed) => return drop(p),
@@ -265,12 +319,16 @@ fn recv_loop(sock: std::net::UdpSocket, tx: Sender<RawPacket>, sh: Arc<Shared>) 
     }
 }
 
+fn touch(sh: &Shared) {
+    sh.last_rx_mono.store(sh.epoch.elapsed().as_nanos() as u64 + 1, Relaxed);
+}
+
 fn poll_loop(cgi: HesaiCgi, sh: Arc<Shared>) {
     let (t0, mut tracker) = (Instant::now(), PtpLockTracker::default());
     while !sh.stop.load(Relaxed) {
         let sample = cgi.ptp_status().ok();
         let st = tracker.update(t0.elapsed().as_nanos() as u64, sample.as_ref().map(|(s, o)| (s.as_str(), *o)));
-        *sh.sync.lock().unwrap() = st;
+        *lock(&sh.sync) = st;
         for _ in 0..10 {
             if sh.stop.load(Relaxed) {
                 return;
