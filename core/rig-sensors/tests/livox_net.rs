@@ -1,0 +1,253 @@
+use rig_proto::ProtoError;
+use rig_sensors::livox::{
+    ctrl_frame, ctrl_frame_ex, discover_on, discover_request, kv_set, parse_ctrl_frame, parse_discovery_ack, setup_requests, Livox,
+};
+use rig_sensors::{RawPacket, Sensor, SyncState};
+use serde_json::{json, Value};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+const POINTS: &[u8] = include_bytes!("../../rig-proto/tests/data/livox_real_points.bin");
+const IMU: &[u8] = include_bytes!("../../rig-proto/tests/data/livox_real_imu.bin");
+const DISC_REQ: &[u8] = include_bytes!("data/livox_ctrl/disc_req.bin");
+const DISC_ACK: &[u8] = include_bytes!("data/livox_ctrl/disc_ack.bin");
+
+macro_rules! fixtures {
+    ($kind:literal) => {
+        [
+            include_bytes!(concat!("data/livox_ctrl/", $kind, "_00.bin")).as_slice(),
+            include_bytes!(concat!("data/livox_ctrl/", $kind, "_01.bin")),
+            include_bytes!(concat!("data/livox_ctrl/", $kind, "_02.bin")),
+            include_bytes!(concat!("data/livox_ctrl/", $kind, "_03.bin")),
+            include_bytes!(concat!("data/livox_ctrl/", $kind, "_04.bin")),
+            include_bytes!(concat!("data/livox_ctrl/", $kind, "_05.bin")),
+            include_bytes!(concat!("data/livox_ctrl/", $kind, "_06.bin")),
+        ]
+    };
+}
+const REQS: [&[u8]; 7] = fixtures!("req");
+const ACKS: [&[u8]; 7] = fixtures!("ack");
+
+const HOST: Ipv4Addr = Ipv4Addr::new(192, 168, 1, 100);
+
+fn free_udp_port() -> u16 {
+    UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+/// CRC-16/CCITT-FALSE and CRC-32/ISO-HDLC check values, via a frame whose data is "123456789".
+#[test]
+fn ctrl_crc_vectors() {
+    let f = ctrl_frame_ex(0, 0, 0, 0, b"123456789");
+    assert_eq!(u32::from_le_bytes(f[20..24].try_into().unwrap()), 0xCBF43926);
+    assert_eq!(rig_sensors::livox::crc16(b"123456789"), 0x29B1);
+    // No data: crc32 field is 0.
+    assert_eq!(&ctrl_frame(1, 0, 0, &[])[20..24], &[0; 4]);
+}
+
+#[test]
+fn ctrl_matches_sdk_bytes() {
+    let reqs = setup_requests(HOST, 56301, 56401);
+    assert_eq!(reqs.len(), REQS.len());
+    for (i, (r, want)) in reqs.iter().zip(REQS).enumerate() {
+        let seq = parse_ctrl_frame(want).unwrap().seq;
+        assert_eq!(ctrl_frame(seq, r.cmd_id, 0, &r.data), want, "request {i} ({})", r.name);
+    }
+    let seq = parse_ctrl_frame(DISC_REQ).unwrap().seq;
+    assert_eq!(discover_request(seq), DISC_REQ);
+    // kv_set layout: key_num, reserved, (key, len, value)...
+    assert_eq!(kv_set(&[(0x1a, vec![1])]), [1, 0, 0, 0, 0x1a, 0, 1, 0, 1]);
+}
+
+#[test]
+fn ctrl_parse_checks_crcs() {
+    for a in ACKS.iter().chain(REQS.iter()) {
+        parse_ctrl_frame(a).unwrap();
+    }
+    let mut bad = REQS[1].to_vec();
+    bad[30] ^= 1; // data byte -> crc32
+    assert_eq!(parse_ctrl_frame(&bad), Err(ProtoError::BadCrc));
+    let mut bad = REQS[1].to_vec();
+    bad[5] ^= 1; // header byte -> crc16
+    assert_eq!(parse_ctrl_frame(&bad), Err(ProtoError::BadCrc));
+    assert!(parse_ctrl_frame(&REQS[1][..40]).is_err());
+}
+
+#[test]
+fn discovery_reply_parses() {
+    let info = parse_discovery_ack(DISC_ACK).unwrap();
+    assert!(!info.serial.is_empty());
+    assert_eq!(info.ip, Ipv4Addr::new(192, 168, 1, 3));
+    assert_eq!(info.cmd_port, 56100);
+    assert_eq!(info.dev_type, 9);
+    assert!(parse_discovery_ack(DISC_REQ).is_err());
+}
+
+#[test]
+fn discover_local() {
+    let fake = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let dest = SocketAddrV4::new(Ipv4Addr::LOCALHOST, fake.local_addr().unwrap().port());
+    let t = std::thread::spawn(move || {
+        let mut b = [0u8; 64];
+        let (n, from) = fake.recv_from(&mut b).unwrap();
+        assert_eq!(&b[..n], DISC_REQ);
+        fake.send_to(DISC_ACK, from).unwrap();
+        fake.send_to(DISC_ACK, from).unwrap(); // duplicate reply is collapsed
+    });
+    let found = discover_on(free_udp_port(), dest, Duration::from_millis(400)).unwrap();
+    t.join().unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].0, Ipv4Addr::LOCALHOST);
+    assert_eq!(found[0].1.ip, Ipv4Addr::new(192, 168, 1, 3));
+}
+
+struct Rig {
+    livox: Livox,
+    rx: crossbeam_channel::Receiver<RawPacket>,
+    point_port: u16,
+    imu_port: u16,
+    fake: JoinHandle<Vec<Vec<u8>>>,
+}
+
+/// Fake lidar: acks each request with the captured ack (seq rewritten, CRCs recomputed), returns the requests.
+fn fake_lidar(sock: UdpSocket, n: usize) -> JoinHandle<Vec<Vec<u8>>> {
+    sock.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    std::thread::spawn(move || {
+        let mut got = Vec::new();
+        let mut buf = [0u8; 2048];
+        while got.len() < n {
+            let (len, from) = sock.recv_from(&mut buf).unwrap();
+            let req = parse_ctrl_frame(&buf[..len]).unwrap();
+            let ack = parse_ctrl_frame(ACKS[got.len()]).unwrap();
+            assert_eq!((req.cmd_id, req.cmd_type, req.sender_type), (ack.cmd_id, 0, 0));
+            sock.send_to(&ctrl_frame_ex(req.seq, ack.cmd_id, 1, 1, &ack.data), from).unwrap();
+            got.push(buf[..len].to_vec());
+        }
+        got
+    })
+}
+
+fn start_rig() -> Rig {
+    let (lidar_port, host_port, point_port, imu_port) = (free_udp_port(), free_udp_port(), free_udp_port(), free_udp_port());
+    let lidar_sock = UdpSocket::bind(("127.0.0.1", lidar_port)).unwrap();
+    let fake = fake_lidar(lidar_sock, REQS.len());
+    let mut livox = Livox::new(Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST, lidar_port, host_port, point_port, imu_port);
+    let (tx, rx) = crossbeam_channel::bounded(64);
+    livox.start(tx).expect("start");
+    Rig { livox, rx, point_port, imu_port, fake }
+}
+
+fn send(port: u16, bytes: &[u8]) {
+    UdpSocket::bind("127.0.0.1:0").unwrap().send_to(bytes, SocketAddr::from(([127, 0, 0, 1], port))).unwrap();
+}
+
+/// Real point packet with udp_cnt and time_type patched.
+fn pkt(udp_cnt: u16, time_type: u8) -> Vec<u8> {
+    let mut p = POINTS.to_vec();
+    p[7..9].copy_from_slice(&udp_cnt.to_le_bytes());
+    p[11] = time_type;
+    p
+}
+
+fn wait_for(mut cond: impl FnMut() -> bool) {
+    let t = Instant::now();
+    while !cond() {
+        assert!(t.elapsed() < Duration::from_secs(5), "timed out");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn livox_start_handshake_local() {
+    let mut r = start_rig();
+    let sent = r.fake.join().unwrap();
+    assert_eq!(sent.len(), 7);
+    // Point and IMU data ports are announced in the host-IP config frame.
+    let cfg = parse_ctrl_frame(&sent[1]).unwrap();
+    assert_eq!(cfg.data[0], 3);
+    let ports: Vec<u16> = cfg.data[4..].chunks(12).map(|c| u16::from_le_bytes([c[8], c[9]])).collect();
+    assert_eq!(ports, [56201, r.point_port, r.imu_port]);
+
+    send(r.point_port, POINTS);
+    send(r.imu_port, IMU);
+    let mut got: Vec<RawPacket> = (0..2).map(|_| r.rx.recv_timeout(Duration::from_secs(5)).unwrap()).collect();
+    got.sort_by_key(|p| p.kind);
+    assert_eq!(got.iter().map(|p| p.kind).collect::<Vec<_>>(), [1, 2]);
+    assert_eq!(got[0].payload, POINTS);
+    assert_eq!(got[1].payload, IMU);
+    assert!(got.iter().all(|p| p.sync == 2 && p.sensor_ts_ns > 0));
+
+    let st = r.livox.status();
+    assert!(st.connected && st.loss_exact && st.rcvbuf_actual > 0);
+    assert_eq!((st.packets, st.malformed, st.lost), (2, 0, 0));
+    assert_eq!(st.sync, SyncState::PtpSynced);
+    let m = r.livox.meta();
+    assert_eq!(m.id, "livox");
+    assert_eq!(m.streams, ["livox_point", "livox_imu"]);
+    let acks = m.settings["acks"].as_array().unwrap();
+    assert_eq!(acks.len(), 7);
+    assert!(acks.iter().all(|a| a["ret_code"] == 0));
+    r.livox.stop();
+    assert!(!r.livox.status().connected);
+}
+
+#[test]
+fn livox_start_fails_without_ack() {
+    let ports: Vec<u16> = (0..4).map(|_| free_udp_port()).collect();
+    let mut l = Livox::new(Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST, ports[0], ports[1], ports[2], ports[3])
+        .with_ack_timeout(Duration::from_millis(100));
+    let (tx, _rx) = crossbeam_channel::bounded(1);
+    let t = Instant::now();
+    let e = l.start(tx).unwrap_err();
+    assert!(t.elapsed() < Duration::from_secs(15), "took {:?}", t.elapsed());
+    assert!(format!("{e:#}").contains("no ack"), "{e:#}");
+    // Sockets are released on failure: the same ports bind again.
+    for p in &ports[1..] {
+        UdpSocket::bind(("0.0.0.0", *p)).unwrap();
+    }
+}
+
+#[test]
+fn livox_udp_cnt_loss() {
+    let r = start_rig();
+    for c in [65534u16, 65535, 1] {
+        send(r.point_port, &pkt(c, 1));
+        r.rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+    let st = r.livox.status();
+    assert_eq!((st.packets, st.lost), (3, 1));
+    assert!(st.loss_exact);
+}
+
+#[test]
+fn livox_sync_change_logged() {
+    let r = start_rig();
+    let ev = r.livox.events();
+    let mut syncs = Vec::new();
+    for (c, tt) in [(1u16, 1u8), (2, 1), (3, 0)] {
+        send(r.point_port, &pkt(c, tt));
+        syncs.push(r.rx.recv_timeout(Duration::from_secs(5)).unwrap().sync);
+    }
+    assert_eq!(syncs, [2, 2, 1]);
+    let events: Vec<Value> = ev.try_iter().collect();
+    // First packet reports the initial state; the third packet changes it.
+    assert_eq!(events.len(), 2, "{events:?}");
+    for (e, tt) in events.iter().zip([1, 0]) {
+        assert_eq!((e["event"].clone(), e["sensor"].clone(), e["time_type"].clone()), (json!("sync_change"), json!("livox"), json!(tt)));
+        assert!(e["host_rx_ns"].as_u64().unwrap() > 0);
+    }
+    assert_eq!(r.livox.status().sync, SyncState::Unsynced);
+}
+
+#[test]
+fn livox_malformed_counted_and_forwarded() {
+    let r = start_rig();
+    send(r.point_port, &POINTS[..20]);
+    let p = r.rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!((p.kind, p.sync, p.sensor_ts_ns, p.payload.len()), (1, 0, 0, 20));
+    wait_for(|| r.livox.status().malformed == 1);
+    // Oversized datagram: counted, not forwarded.
+    send(r.point_port, &[0u8; 4000]);
+    wait_for(|| r.livox.status().malformed == 2);
+    assert!(r.rx.recv_timeout(Duration::from_millis(300)).is_err());
+}

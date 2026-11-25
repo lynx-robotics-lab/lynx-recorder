@@ -4,10 +4,10 @@ mod ptc;
 pub use cgi::HesaiCgi;
 pub use ptc::{get_correction, get_correction_csv, PtcClient};
 
-use crate::sensor::{RawPacket, Sensor, SensorStatus, SyncState};
+use crate::sensor::{send_blocking, RawPacket, Sensor, SensorStatus, SyncState};
 use crate::udp::{bind_udp, recv_stamped};
 use anyhow::{bail, Result};
-use crossbeam_channel::{SendTimeoutError, Sender};
+use crossbeam_channel::Sender;
 use rig_proto::parse_hesai;
 use rig_rec::SensorMeta;
 use serde_json::{json, Value};
@@ -41,22 +41,33 @@ pub struct LossCounter {
 }
 
 impl LossCounter {
+    /// Exact loss from a 16-bit wrapping counter (Livox `udp_cnt`); same forward-step and reorder rules.
+    pub fn observe_u16(&mut self, seq: u16) {
+        self.exact = true;
+        self.observe_seq(seq as u32, 0xFFFF);
+    }
+
+    /// `mask` is the counter's width (all ones); differences are taken modulo it.
+    fn observe_seq(&mut self, s: u32, mask: u32) {
+        let Some(last) = self.last_seq else {
+            self.last_seq = Some(s);
+            return;
+        };
+        let fwd = s.wrapping_sub(last) & mask;
+        let back = last.wrapping_sub(s) & mask;
+        if (1..=mask / 2).contains(&fwd) {
+            self.lost += fwd as u64 - 1;
+            self.last_seq = Some(s);
+        } else if back > REORDER_WINDOW {
+            // Far behind: the counter restarted (lidar reboot). Re-anchor without counting loss.
+            self.last_seq = Some(s);
+        } // else duplicate or reordered packet: ignore, keep the high-water mark.
+    }
+
     pub fn observe(&mut self, seq: Option<u32>, sensor_ts_ns: u64) {
         self.exact = seq.is_some();
         if let Some(s) = seq {
-            let Some(last) = self.last_seq else {
-                self.last_seq = Some(s);
-                return;
-            };
-            let fwd = s.wrapping_sub(last);
-            let back = last.wrapping_sub(s);
-            if (1..1 << 31).contains(&fwd) {
-                self.lost += fwd as u64 - 1;
-                self.last_seq = Some(s);
-            } else if back > REORDER_WINDOW {
-                // Far behind: the counter restarted (lidar reboot). Re-anchor without counting loss.
-                self.last_seq = Some(s);
-            } // else duplicate or reordered packet: ignore, keep the high-water mark.
+            self.observe_seq(s, u32::MAX);
             return;
         }
         let Some(prev) = self.last_ts.replace(sensor_ts_ns) else { return };
@@ -187,7 +198,7 @@ impl Hesai {
 }
 
 /// Poisoned locks only mean another thread panicked; the data is still fine to read.
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -303,18 +314,9 @@ fn recv_loop(sock: std::net::UdpSocket, tx: Sender<RawPacket>, sh: Arc<Shared>) 
         sh.packets.fetch_add(1, Relaxed);
         sh.last_rx_ns.store(host_rx_ns, Relaxed);
         touch(&sh);
-        let mut pkt = RawPacket { host_rx_ns, sensor_ts_ns, sync, kind: 0, payload };
-        // Block on a full channel (never drop recorded data), account the stall, keep noticing `stop`.
-        loop {
-            let t = Instant::now();
-            let r = tx.send_timeout(pkt, Duration::from_millis(200));
-            sh.stalled_ns.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
-            match r {
-                Ok(()) => break,
-                Err(SendTimeoutError::Disconnected(_)) => return,
-                Err(SendTimeoutError::Timeout(p)) if sh.stop.load(Relaxed) => return drop(p),
-                Err(SendTimeoutError::Timeout(p)) => pkt = p,
-            }
+        let pkt = RawPacket { host_rx_ns, sensor_ts_ns, sync, kind: 0, payload };
+        if !send_blocking(&tx, pkt, &sh.stop, &sh.stalled_ns) {
+            return;
         }
     }
 }
