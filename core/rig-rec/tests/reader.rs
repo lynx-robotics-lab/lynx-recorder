@@ -10,7 +10,7 @@ fn hdr(i: u64, kind: u8) -> RecHeader {
 fn hesai_pkt(az: u16) -> Vec<u8> {
     let mut b = vec![0u8; 1262];
     for i in 0..10 {
-        b[i * 124..i * 124 + 2].copy_from_slice(&0xFFEEu16.to_le_bytes());
+        b[i * 124..i * 124 + 2].copy_from_slice(&[0xFF, 0xEE]);
     }
     b[2..4].copy_from_slice(&az.to_le_bytes());
     b[1240 + 14] = 0x39;

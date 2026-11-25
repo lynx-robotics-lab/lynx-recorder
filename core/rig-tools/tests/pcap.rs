@@ -9,7 +9,7 @@ const T0: u64 = 1_795_603_519_000_000_000; // whole microseconds
 fn hesai(len: usize) -> Vec<u8> {
     let mut b = vec![0u8; len];
     for i in 0..10 {
-        b[i * 124..i * 124 + 2].copy_from_slice(&0xFFEEu16.to_le_bytes());
+        b[i * 124..i * 124 + 2].copy_from_slice(&[0xFF, 0xEE]);
     }
     b[1240 + 16..1240 + 22].copy_from_slice(&[126, 11, 25, 10, 45, 19]);
     b

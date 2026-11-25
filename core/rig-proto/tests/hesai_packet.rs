@@ -4,7 +4,7 @@ fn synth_packet(seq: Option<u32>) -> Vec<u8> {
     let mut b = vec![0u8; if seq.is_some() { HESAI_LEN_SEQ } else { HESAI_LEN }];
     for i in 0..10 {
         let o = i * 124;
-        b[o..o + 2].copy_from_slice(&0xFFEEu16.to_le_bytes());
+        b[o..o + 2].copy_from_slice(&[0xFF, 0xEE]);
         b[o + 2..o + 4].copy_from_slice(&(1000 + 20 * i as u16).to_le_bytes());
         for c in 0..40 {
             let p = o + 4 + c * 3;
@@ -52,6 +52,9 @@ fn hesai_rejects_wrong_length() {
         assert!(matches!(parse_hesai(&vec![0u8; n]), Err(ProtoError::WrongLength(_))));
     }
     let mut b = synth_packet(None);
-    b[0] = 0;
+    b[0] = 0xEE; // old, wrong assumption: block magic is FF EE on the wire
+    assert_eq!(parse_hesai(&b).unwrap_err(), ProtoError::BadMagic);
+    let mut b = synth_packet(None);
+    b[124 + 1] = 0xFF; // any block, second byte
     assert_eq!(parse_hesai(&b).unwrap_err(), ProtoError::BadMagic);
 }

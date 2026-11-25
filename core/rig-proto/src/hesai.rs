@@ -7,6 +7,8 @@ pub const HESAI_LEN: usize = 1262;
 pub const HESAI_LEN_SEQ: usize = 1266;
 pub const RETURN_MODE_DUAL: u8 = 0x39;
 
+/// Wire bytes at the start of every block (SDK `udp_p40_parser.h` checks `buffer[0]==0xFF && buffer[1]==0xEE`).
+const BLOCK_MAGIC: [u8; 2] = [0xFF, 0xEE];
 const BLOCK_LEN: usize = 124;
 const TAIL: usize = 10 * BLOCK_LEN;
 
@@ -51,7 +53,7 @@ pub fn parse_hesai(buf: &[u8]) -> Result<HesaiPacket, ProtoError> {
         }
         HesaiBlock { azimuth_cdeg: u16le(buf, o + 2), dist_raw, refl }
     });
-    if (0..10).any(|i| u16le(buf, i * BLOCK_LEN) != 0xFFEE) {
+    if (0..10).any(|i| buf[i * BLOCK_LEN..i * BLOCK_LEN + 2] != BLOCK_MAGIC) {
         return Err(ProtoError::BadMagic);
     }
     let motor_rpm = u16le(buf, TAIL + 8);
