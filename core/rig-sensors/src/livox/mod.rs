@@ -10,7 +10,7 @@ use crate::sensor::{send_blocking, ErrorLog, RawPacket, Sensor, SensorStatus, Sy
 use crate::udp::{bind_udp, recv_stamped};
 use anyhow::{bail, Context, Result};
 use crossbeam_channel::{Receiver, Sender};
-use rig_proto::{livox_sync_code, parse_livox};
+use rig_proto::{livox_sync_code, parse_livox, LIVOX_SYNC_TOLERANCE_NS};
 use rig_rec::{stream_by_kind, SensorMeta, KIND_LIVOX_IMU, KIND_LIVOX_POINTS};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -190,34 +190,57 @@ struct Shared {
     info: Mutex<Option<LivoxInfo>>,
 }
 
-/// A new sync state must hold this long (host time, measured over packets) before it is reported.
-const SYNC_HOLD_NS: u64 = 1_000_000_000;
+/// Upgrade (unsynced -> ptp) needs every packet synced for this long (host time).
+const SYNC_UPGRADE_NS: u64 = 1_000_000_000;
+/// Downgrade (ptp -> unsynced) when more than half the packets in this sliding window are unsynced.
+const SYNC_WINDOW_NS: u64 = 200_000_000;
+/// ... or at once for a single packet whose clock is further than this from the host.
+const SYNC_HARD_NS: u64 = 2 * LIVOX_SYNC_TOLERANCE_NS;
 
-/// Debounces the per-packet sync code so a clock offset sitting right at the tolerance does not flap
-/// the status and `sync_change` events. Per-packet codes in the recording are not affected.
+/// Debounces the per-packet sync code into the reported state behind the status and `sync_change`
+/// events. Asymmetric on purpose: never claim PTP longer than needed, so downgrades are fast and
+/// upgrades slow. Per-packet codes in the recording are exact and authoritative; this state can
+/// transiently disagree with them.
 #[derive(Default)]
 struct SyncTrack {
-    /// Last reported sync code (1/2); `None` before the first packet.
+    /// Reported sync code (1/2); `None` before the first packet.
     state: Option<u8>,
-    /// A differing code seen since this host time, with no packet back in `state` in between.
-    pending_since: Option<u64>,
+    /// `(host_rx_ns, unsynced)` of the packets in the last [`SYNC_WINDOW_NS`], and how many are unsynced.
+    window: std::collections::VecDeque<(u64, bool)>,
+    bad: usize,
+    /// Start of the current run of all-synced packets.
+    good_since: Option<u64>,
 }
 
 impl SyncTrack {
-    /// `Some(new_state)` when `code` becomes the reported state: at once for the first packet,
-    /// otherwise after it has held for [`SYNC_HOLD_NS`].
-    fn observe(&mut self, code: u8, host_rx_ns: u64) -> Option<u8> {
-        if self.state == Some(code) {
-            self.pending_since = None;
+    /// Feed one packet: its record sync `code`, receive time and `offset_ns` (sensor - host, `None`
+    /// without a sensor timestamp). `Some(new_state)` when the reported state changes; the first
+    /// packet sets it at once.
+    fn observe(&mut self, code: u8, host_rx_ns: u64, offset_ns: Option<i128>) -> Option<u8> {
+        let bad = code != 2;
+        self.window.push_back((host_rx_ns, bad));
+        self.bad += bad as usize;
+        while let Some(&(t, b)) = self.window.front() {
+            if host_rx_ns.saturating_sub(t) <= SYNC_WINDOW_NS {
+                break;
+            }
+            self.bad -= b as usize;
+            self.window.pop_front();
+        }
+        self.good_since = if bad { None } else { self.good_since.or(Some(host_rx_ns)) };
+
+        let next = match self.state {
+            None => code,
+            Some(2) if offset_ns.is_some_and(|o| o.unsigned_abs() > SYNC_HARD_NS as u128) || self.bad * 2 > self.window.len() => 1,
+            Some(1) if self.good_since.is_some_and(|t| host_rx_ns - t >= SYNC_UPGRADE_NS) => 2,
+            Some(s) => s,
+        };
+        if self.state == Some(next) {
             return None;
         }
-        let since = *self.pending_since.get_or_insert(host_rx_ns);
-        if self.state.is_none() || host_rx_ns.saturating_sub(since) >= SYNC_HOLD_NS {
-            self.state = Some(code);
-            self.pending_since = None;
-            return Some(code);
-        }
-        None
+        self.state = Some(next);
+        self.good_since = None;
+        Some(next)
     }
 }
 
@@ -468,10 +491,11 @@ fn recv_loop(sock: UdpSocket, tx: Sender<RawPacket>, sh: Arc<Shared>, kind: u8) 
                 loss.observe_u16(p.udp_cnt);
                 sh.lost[(kind == KIND_LIVOX_IMU) as usize].store(loss.lost, Relaxed);
                 let sync = livox_sync_code(p.time_type, p.sensor_ts_ns, host_rx_ns);
-                if let Some(new) = lock(&sh.track).observe(sync, host_rx_ns) {
+                let offset_ns = (p.sensor_ts_ns != 0).then(|| p.sensor_ts_ns as i128 - host_rx_ns as i128);
+                if let Some(new) = lock(&sh.track).observe(sync, host_rx_ns, offset_ns) {
                     sh.sync.store(new as i32, Relaxed);
                     let state = if new == 2 { "ptp" } else { "unsynced" };
-                    let offset_ms = (p.sensor_ts_ns as i128 - host_rx_ns as i128) as f64 / 1e6;
+                    let offset_ms = offset_ns.map(|o| o as f64 / 1e6); // null without a sensor timestamp
                     let e = json!({"event": "sync_change", "sensor": "livox", "state": state, "time_type": p.time_type, "offset_ms": offset_ms, "host_rx_ns": host_rx_ns});
                     let _ = sh.events.send(e); // receiver gone only means nobody is listening
                 }
@@ -494,4 +518,87 @@ fn recv_loop(sock: UdpSocket, tx: Sender<RawPacket>, sh: Arc<Shared>, kind: u8) 
 
 fn touch(sh: &Shared) {
     sh.last_rx_mono.store(sh.epoch.elapsed().as_nanos() as u64 + 1, Relaxed);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MS: u64 = 1_000_000;
+    const T0: u64 = 1_795_603_519_000_000_000;
+
+    /// Feeds one packet every `step_ms` from `from_ms` to `to_ms` (inclusive); `bad(i)` says whether packet
+    /// `i` is unsynced (offset +11 ms: beyond the tolerance but not the 20 ms hard limit; else -1.2 ms). Returns the `(time_ms, new_state)` transitions.
+    fn run(t: &mut SyncTrack, from_ms: u64, to_ms: u64, step_ms: u64, bad: impl Fn(u64) -> bool) -> Vec<(u64, u8)> {
+        let mut out = Vec::new();
+        for (i, ms) in (from_ms..=to_ms).step_by(step_ms as usize).enumerate() {
+            let b = bad(i as u64);
+            let (code, off) = if b { (1, 11 * MS as i128) } else { (2, -(12 * MS as i128) / 10) };
+            if let Some(s) = t.observe(code, T0 + ms * MS, Some(off)) {
+                out.push((ms, s));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn drifted_first_packet_reports_unsynced_at_once() {
+        let mut t = SyncTrack::default();
+        assert_eq!(t.observe(1, T0, Some(-43 * MS as i128)), Some(1));
+        assert_eq!(t.observe(1, T0 + MS, Some(-43 * MS as i128)), None);
+    }
+
+    #[test]
+    fn upgrade_after_one_second_of_all_synced() {
+        let mut t = SyncTrack::default();
+        assert_eq!(run(&mut t, 0, 500, 1, |_| true), [(0, 1)]);
+        let tr = run(&mut t, 501, 3000, 1, |_| false);
+        assert_eq!(tr, [(1501, 2)]); // 1 s after the first synced packet
+    }
+
+    #[test]
+    fn stuck_case_downgrades_within_window() {
+        let mut t = SyncTrack::default();
+        assert_eq!(run(&mut t, 0, 2000, 1, |_| false), [(0, 2)]);
+        // 10% good / 90% bad: the old consecutive rule never committed this.
+        let tr = run(&mut t, 2001, 3000, 1, |i| i % 10 != 0);
+        assert_eq!(tr.len(), 1);
+        assert_eq!(tr[0].1, 1);
+        assert!(tr[0].0 <= 2000 + 200 + 1, "{tr:?}");
+        // ... and it stays unsynced: 10% good packets never run for 1 s.
+    }
+
+    #[test]
+    fn flap_faster_than_one_second_does_not_upgrade() {
+        let mut t = SyncTrack::default();
+        assert_eq!(run(&mut t, 0, 100, 1, |_| true), [(0, 1)]);
+        // 900 ms synced, 1 bad packet, repeating: never a full second of synced packets.
+        assert_eq!(run(&mut t, 101, 10_000, 1, |i| i % 900 == 0), []);
+        // Likewise a clock at the tolerance edge, alternating good/bad.
+        assert_eq!(run(&mut t, 10_001, 12_000, 1, |i| i % 2 == 0), []);
+    }
+
+    #[test]
+    fn downgrade_when_over_half_of_window_unsynced() {
+        let mut t = SyncTrack::default();
+        run(&mut t, 0, 1000, 1, |_| false);
+        // 40% bad stays ptp; 60% bad downgrades.
+        assert_eq!(run(&mut t, 1001, 1400, 1, |i| i % 10 < 4), []);
+        let tr = run(&mut t, 1401, 2000, 1, |i| i % 10 < 6);
+        assert_eq!(tr.len(), 1);
+        assert_eq!(tr[0].1, 1);
+    }
+
+    #[test]
+    fn hard_downgrade_on_one_packet_beyond_twice_tolerance() {
+        let mut t = SyncTrack::default();
+        run(&mut t, 0, 1000, 1, |_| false);
+        assert_eq!(t.observe(1, T0 + 1001 * MS, Some(15 * MS as i128)), None); // unsynced but within 20 ms: window rule only
+        assert_eq!(t.observe(2, T0 + 1002 * MS, Some(-(MS as i128))), None);
+        assert_eq!(t.observe(1, T0 + 1003 * MS, Some(-21 * MS as i128)), Some(1));
+        // A missing sensor timestamp is not "far": the window decides.
+        let mut u = SyncTrack::default();
+        run(&mut u, 0, 1000, 1, |_| false);
+        assert_eq!(u.observe(1, T0 + 1001 * MS, None), None);
+    }
 }

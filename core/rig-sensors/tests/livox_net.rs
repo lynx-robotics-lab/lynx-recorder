@@ -237,32 +237,25 @@ fn livox_udp_cnt_loss() {
     assert!(st.loss_exact);
 }
 
-/// time_type 1 but the clock disagrees with the host (PTP holdover, drifting): unsynced per packet,
-/// and reported as such only once it has held for 1 s.
+/// End to end: time_type 1 but the clock disagrees with the host (PTP holdover, drifting) is unsynced
+/// per packet and downgrades the reported state at once (beyond 2x tolerance). The debounce rules are
+/// unit-tested on `SyncTrack` in `livox/mod.rs`.
 #[test]
 fn livox_sync_change_logged() {
     let r = start_rig();
     let ev = r.livox.events();
     let mut c = 0u16;
-    let mut send_one = |tt: u8, off_ms: f64| {
+    let mut send_one = |off_ms: f64| {
         c += 1;
-        send(r.point_port, &pkt_off(c, tt, (off_ms * 1e6) as i64));
+        send(r.point_port, &pkt_off(c, 1, (off_ms * 1e6) as i64));
         r.rx.recv_timeout(Duration::from_secs(5)).unwrap().sync
     };
-    // Drifted clock, time_type still 1: per-packet sync is exact (1) at once, the event is held back.
-    let syncs = [send_one(1, -1.2), send_one(1, -1.2), send_one(1, -43.0), send_one(1, -43.0)];
-    assert_eq!(syncs, [2, 2, 1, 1]);
-    assert_eq!(ev.try_iter().count(), 1, "only the initial state so far");
+    assert_eq!([send_one(-1.2), send_one(-1.2)], [2, 2]);
+    let first: Vec<Value> = ev.try_iter().collect();
+    assert_eq!(first.len(), 1, "{first:?}");
+    assert_eq!((first[0]["state"].clone(), first[0]["time_type"].clone()), (json!("ptp"), json!(1)));
     assert_eq!(r.livox.status().sync, SyncState::PtpSynced);
-    // A packet back in the old state restarts the hold, so a brief excursion never emits.
-    send_one(1, -1.2);
-    std::thread::sleep(Duration::from_millis(600));
-    send_one(1, -43.0);
-    std::thread::sleep(Duration::from_millis(600));
-    send_one(1, -43.0); // only 0.6 s into this excursion
-    assert_eq!(ev.try_iter().count(), 0);
-    std::thread::sleep(Duration::from_millis(600));
-    send_one(1, -43.0); // 1.2 s: held
+    assert_eq!(send_one(-43.0), 1);
     let events: Vec<Value> = ev.try_iter().collect();
     assert_eq!(events.len(), 1, "{events:?}");
     let e = &events[0];
@@ -271,6 +264,20 @@ fn livox_sync_change_logged() {
     assert!((e["offset_ms"].as_f64().unwrap() + 43.0).abs() < 5.0, "{e}");
     assert!(e["host_rx_ns"].as_u64().unwrap() > 0);
     assert_eq!(r.livox.status().sync, SyncState::Unsynced);
+}
+
+/// `offset_ms` is null when the packet has no sensor timestamp.
+#[test]
+fn livox_sync_change_offset_null_without_timestamp() {
+    let r = start_rig();
+    let ev = r.livox.events();
+    let mut p = pkt(1, 1);
+    p[28..36].copy_from_slice(&[0; 8]);
+    send(r.point_port, &p);
+    assert_eq!(r.rx.recv_timeout(Duration::from_secs(5)).unwrap().sync, 1);
+    let e = ev.try_iter().next().unwrap();
+    assert_eq!(e["state"], "unsynced");
+    assert!(e["offset_ms"].is_null(), "{e}");
 }
 
 /// The first packet reports the initial state immediately, with its offset.
