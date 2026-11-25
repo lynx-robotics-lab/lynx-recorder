@@ -1,4 +1,4 @@
-use crate::index::{cached_data_end, load_or_build_index_for, IndexEntry};
+use crate::index::{read_cached_index, load_or_build_index_for, IndexEntry};
 use crate::record::{RecHeader, MAGIC};
 use crate::session::Session;
 use crate::streams::stream_by_name;
@@ -66,6 +66,21 @@ impl StreamReader {
             end += HDR + h.len as usize;
         }
         Ok(Self { map, end })
+    }
+
+    /// True if walking whole records from `from` (a record start) lands exactly on `to`.
+    fn chain_reaches(&self, from: u64, to: u64) -> bool {
+        let (Ok(mut off), Ok(to)) = (usize::try_from(from), usize::try_from(to)) else { return false };
+        if off < MAGIC.len() {
+            return false;
+        }
+        while off < to {
+            match parse(&self.map, off, to) {
+                Some((h, _)) => off += HDR + h.len as usize,
+                None => return false,
+            }
+        }
+        off == to
     }
 
     /// A stream with no records and no data, for unreadable (crash-truncated) files.
@@ -150,9 +165,18 @@ impl SessionReader {
         let mut streams = BTreeMap::new();
         for (name, path, kind) in found {
             // Closed session with a trailered .idx: skip the full header scan (7-14 s on 13 GB).
-            let trusted = if session.ended_utc.is_some() { cached_data_end(&path) } else { None };
-            let fast = trusted.and_then(|e| StreamReader::open_trusting(&path, e).ok());
-            let r = match fast.map_or_else(|| StreamReader::open(&path), Ok) {
+            // Trust the trailer only if nothing follows it and the last indexed frame's records chain
+            // exactly onto it (so it is a record boundary); anything else takes the full scan below.
+            let cached = if session.ended_utc.is_some() { read_cached_index(&path) } else { None };
+            let fast = cached.and_then(|(idx, end)| {
+                let r = StreamReader::open_trusting(&path, end).ok()?;
+                (r.data_end() == end && r.chain_reaches(idx.last()?.offset, end)).then_some((r, idx))
+            });
+            if let Some(ri) = fast {
+                streams.insert(name, ri);
+                continue;
+            }
+            let r = match StreamReader::open(&path) {
                 Ok(r) => r,
                 // Discovered file cut short by a crash (e.g. 0 bytes): treat as empty.
                 Err(e) if kind.is_none() && e.kind() == io::ErrorKind::InvalidData => StreamReader::empty()?,

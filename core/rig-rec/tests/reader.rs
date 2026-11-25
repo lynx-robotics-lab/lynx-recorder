@@ -380,3 +380,51 @@ fn open_large_session_fast() {
     assert!(s.was_closed_cleanly());
     assert!(warm < std::time::Duration::from_secs(2), "{warm:?}");
 }
+
+/// Closed hesai session whose `.idx` trailer is replaced by `f(offsets, data_end)`; returns the folder,
+/// the original idx bytes and the idx path.
+fn with_trailer(root: &Path, f: impl Fn(&[u64], u64) -> u64) -> (std::path::PathBuf, Vec<u8>, std::path::PathBuf) {
+    let folder = closed_hesai_session(root);
+    let idx_path = folder.join("hesai.idx");
+    let good = std::fs::read(&idx_path).unwrap();
+    let r = StreamReader::open(&folder.join("hesai.rpk")).unwrap();
+    let offs: Vec<u64> = r.iter().map(|(o, _, _)| o).collect();
+    let mut bad = good.clone();
+    let n = bad.len();
+    bad[n - 8..].copy_from_slice(&f(&offs, r.data_end()).to_le_bytes());
+    std::fs::write(&idx_path, bad).unwrap();
+    (folder, good, idx_path)
+}
+
+fn assert_recovered(folder: &Path, good: &[u8], idx_path: &Path) {
+    let s = SessionReader::open(folder).unwrap();
+    assert_eq!(s.stream("hesai").unwrap().iter().count(), 7);
+    assert_eq!(s.frame_index("hesai").len(), 4);
+    assert_eq!(std::fs::read(idx_path).unwrap(), good);
+}
+
+#[test]
+fn misaligned_trailer_falls_back() {
+    for k in [1usize, 3, 6] {
+        let dir = tempfile::tempdir().unwrap();
+        let (folder, good, idx) = with_trailer(dir.path(), |o, _| o[k] + 3);
+        assert_recovered(&folder, &good, &idx);
+    }
+    // Misaligned and also at/after the last indexed record.
+    let dir = tempfile::tempdir().unwrap();
+    let (folder, good, idx) = with_trailer(dir.path(), |_, end| end - 3);
+    assert_recovered(&folder, &good, &idx);
+}
+
+#[test]
+fn trailer_past_real_end_falls_back() {
+    // Beyond the file: rejected by open_trusting.
+    let dir = tempfile::tempdir().unwrap();
+    let (folder, good, idx) = with_trailer(dir.path(), |_, end| end + 100);
+    assert_recovered(&folder, &good, &idx);
+    // Inside the file, but past the last complete record (torn bytes follow it).
+    let dir = tempfile::tempdir().unwrap();
+    let (folder, good, idx) = with_trailer(dir.path(), |_, end| end + 10);
+    std::fs::OpenOptions::new().append(true).open(folder.join("hesai.rpk")).unwrap().write_all(&[0xFF; 30]).unwrap();
+    assert_recovered(&folder, &good, &idx);
+}

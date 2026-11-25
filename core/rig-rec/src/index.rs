@@ -58,9 +58,9 @@ fn decode(b: &[u8]) -> Option<(Vec<IndexEntry>, u64)> {
     Some((idx, u(trailer, 0)))
 }
 
-/// `data_end` from `<stream>.idx`'s trailer; `None` if missing, torn or pre-trailer.
-pub(crate) fn cached_data_end(stream_path: &Path) -> Option<u64> {
-    fs::read(stream_path.with_extension("idx")).ok().as_deref().and_then(decode).map(|(_, end)| end)
+/// Entries and trailer `data_end` from `<stream>.idx`; `None` if missing, torn or pre-trailer.
+pub(crate) fn read_cached_index(stream_path: &Path) -> Option<(Vec<IndexEntry>, u64)> {
+    fs::read(stream_path.with_extension("idx")).ok().as_deref().and_then(decode)
 }
 
 fn encode(idx: &[IndexEntry], data_end: u64) -> Vec<u8> {
