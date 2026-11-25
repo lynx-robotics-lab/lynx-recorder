@@ -29,7 +29,7 @@ def mini_session_gap_files(tmp_path_factory) -> dict:
 
 @pytest.fixture(scope="session")
 def mini_session(mini_session_files) -> pathlib.Path:
-    """3 s session: Hesai 10 Hz (30 frames, first partial), Livox points and IMU (200 Hz), Livox PTP-synced."""
+    """3 s session: Hesai 10 Hz (31 frames, first and last partial), Livox points 30 frames, Livox points and IMU (200 Hz), Livox PTP-synced."""
     return mini_session_files["session"]
 
 
