@@ -1,4 +1,4 @@
-# RigCapture: design
+# Lynx Recorder: design
 
 Status: draft for approval, 2026-11-25. Approved UI look: `docs/ui-spec/` (run `preview2.py`; screenshots in `screens/`).
 
@@ -38,7 +38,7 @@ What matters most: recordings are complete and correctly timestamped, the user n
 - **Livox:** 192.168.1.3. Points go to host 192.168.1.100:56301 and IMU to :56401 (200 Hz), with control on 56100/56101. Each packet header carries a time-sync flag; no PTP offset value has been seen.
 - **Network:** this PC is on `enp5s0`, a Realtek r8169 with no hardware timestamping, so `ptp4l` must use `-S` (software). Rig alias 192.168.1.100/24. The receive buffer must be raised (`rmem_max`).
 - **Port ownership:** only one process can receive each sensor port. The app must stop the old ROS pipeline and be the only receiver.
-- **Data rate:** raw recording is about 18 GB/hour; decoded clouds would be about 165 GB/hour.
+- **Data rate (measured in the 30-minute live soak, 2026-11-25):** about 26 GB/hour of raw data (Hesai 4.6 MB/s, Livox points 2.9 MB/s, Livox IMU 0.02 MB/s). Decoded clouds would be several times larger.
 - **Toolkit pitfall:** PySide 6.12 crashes on thousands of repeated `QPainterPath.lineTo` calls. Draw plots with one `drawPolyline` or on the GPU.
 
 ## 4. Approaches considered
@@ -59,7 +59,7 @@ What matters most: recordings are complete and correctly timestamped, the user n
                         │  writes session folders (append-only)
                         │  serves live frames + status over a local socket / shared memory
                         ▼
-   rigcapture (Python, PySide6 UI) ◀── rigpy (Rust core as a Python module: decode, read, fuse)
+   lynx_recorder (Python, PySide6 UI) ◀── rigpy (Rust core as a Python module: decode, read, fuse)
         │                                   ▲
         └── calibration, export tools (Python, open3d, numpy) ──┘
    rig-helper (small root helper, polkit-gated): ptp4l control, network alias, rmem_max
@@ -110,7 +110,7 @@ Every number has a real source: Hesai offset from the CGI, Livox shows "synced/u
 
 ## 8. Calibration
 
-The existing `hesai_livox/calibrate.py` approach, moved into the app: 1 s of Hesai and 3 s of Livox, cropped to the shared −10°…+18° band, multi-start GICP, scored at 10 cm. Results go to `~/.config/rigcapture/calibrations/` with history. Fine-tune offers manual nudge controls.
+The existing `hesai_livox/calibrate.py` approach, moved into the app: 1 s of Hesai and 3 s of Livox, cropped to the shared −10°…+18° band, multi-start GICP, scored at 10 cm. Results go to `~/.config/lynx-recorder/calibrations/` with history. Fine-tune offers manual nudge controls.
 
 ## 9. Install and privileges
 
@@ -119,11 +119,23 @@ The existing `hesai_livox/calibrate.py` approach, moved into the app: 1 s of Hes
 - installs a pinned Rust toolchain;
 - builds `rigd` and the `rigpy` wheel;
 - creates the app venv with pinned PySide6, numpy and open3d;
-- configures `ptp4l@<nic>` with software timestamping, the NetworkManager alias and the sysctl setting;
-- installs `rig-helper` and a polkit rule so the app can restart ptp4l and fix the network without a password;
-- adds a desktop entry and the `rigcapture` command.
+- installs a `ptp4l@<nic>` systemd unit with software timestamping, **not enabled at boot** (see PTP lifecycle below), plus the NetworkManager alias and the sysctl setting;
+- installs `rig-helper` and a polkit rule so the app can start, stop and restart ptp4l and fix the network without a password;
+- adds a desktop entry and the `lynx-recorder` command.
 
 The installer is tested in a clean 24.04 Docker container from the first working slice onward. Real-lidar testing on 24.04 is the user's.
+
+### PTP lifecycle (decided 2026-11-25)
+
+`ptp4l` runs only while Lynx Recorder needs it, not permanently. On this PC the rig shares its network card with the office LAN (172.19.23.x), so a permanent grandmaster would also announce itself on that network.
+
+- **App opens:** the app starts `ptp4l@<nic>` through `rig-helper`, with no password. The Sync tab and the top bar show "Waiting for PTP lock" until the Hesai is locked and the Livox is synced. That takes about 20–30 s on this rig.
+- **Recording before lock:** Record stays available but warns: "Lidars are not synced yet; timestamps will be marked unsynced". Records are honestly flagged, per the sync rules in `docs/recording-format.md`.
+- **App closes:** the app stops `ptp4l` unless "Keep PTP running after closing" is on. The lidars drift in holdover, which is harmless while nothing records. `rigd` reports it honestly if a recording ever runs without a master: the Hesai reports "Frozen", and the Livox is marked unsynced once its clock is more than 10 ms off the PC.
+- **App crashes:** `ptp4l` is a system service, so it keeps running, and the next launch reuses it. A running `rigd` is never left without a clock because of a UI crash.
+- **Setting "Keep PTP running after closing"** (off by default): for using the ROS tools or PandarView with synced timestamps outside the app.
+- **Already running:** if `ptp4l` was started some other way (by hand or by another tool), the app uses it, shows "PTP started outside Lynx Recorder", and doesn't stop it on close.
+- **Future GPS + PPS master:** the same lifecycle applies to the GPS time chain (`gpsd`/`chrony` plus `ptp4l`).
 
 ## 10. Verification
 
