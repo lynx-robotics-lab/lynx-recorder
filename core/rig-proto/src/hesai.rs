@@ -79,11 +79,14 @@ pub struct HesaiCorrection {
 }
 
 impl HesaiCorrection {
-    /// Header `Channel,Elevation,Azimuth`, then exactly 40 rows, channels 1..=40.
+    /// Header `Channel,Elevation,Azimuth` (SDK file) or `Laser id,Elevation,Azimuth` (lidar PTC
+    /// response), trimmed and case-insensitive, then exactly 40 rows, channels 1..=40.
     pub fn from_csv(s: &str) -> Result<Self, ProtoError> {
         let bad = |m: String| ProtoError::BadCsv(m);
         let mut lines = s.lines().map(str::trim).filter(|l| !l.is_empty());
-        if lines.next() != Some("Channel,Elevation,Azimuth") {
+        let header = lines.next().map(|h| h.split(',').map(|f| f.trim().to_ascii_lowercase()).collect::<Vec<_>>());
+        let ok = |first: &str| header.as_deref() == Some(&[first.into(), "elevation".into(), "azimuth".into()][..]);
+        if !ok("channel") && !ok("laser id") {
             return Err(bad("missing header".into()));
         }
         let mut c = HesaiCorrection { elevation_deg: [0.0; 40], azimuth_deg: [0.0; 40] };
@@ -95,7 +98,7 @@ impl HesaiCorrection {
             if !(1..=40).contains(&ch) {
                 return Err(bad(format!("channel {ch} out of range")));
             }
-            let num = |v: &str| v.parse::<f32>().map_err(|_| bad(format!("bad number in {line:?}")));
+            let num = |v: &str| v.parse::<f32>().ok().filter(|x| x.is_finite()).ok_or_else(|| bad(format!("bad number in {line:?}")));
             if seen & (1 << ch) != 0 {
                 return Err(bad(format!("duplicate channel {ch}")));
             }

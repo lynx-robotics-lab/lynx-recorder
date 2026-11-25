@@ -105,3 +105,20 @@ fn correction_rejects_duplicate_channel() {
     let dup = CSV.replacen("\r\n40,", "\r\n39,", 1);
     assert!(matches!(HesaiCorrection::from_csv(&dup), Err(ProtoError::BadCsv(_))));
 }
+
+#[test]
+fn correction_parses_lidar_ptc_header() {
+    let c = HesaiCorrection::from_csv(include_str!("data/p40_correction_ptc.csv")).unwrap();
+    assert_eq!(c.elevation_deg[0], 14.999);
+    assert_eq!(c.azimuth_deg[0], -1.042);
+    let upper = CSV.replacen("Channel,Elevation,Azimuth", " LASER ID , elevation,Azimuth ", 1);
+    assert!(HesaiCorrection::from_csv(&upper).is_ok());
+}
+
+#[test]
+fn correction_rejects_non_finite() {
+    for v in ["NaN", "inf", "-inf"] {
+        let bad = CSV.replacen("15.21", v, 1);
+        assert!(matches!(HesaiCorrection::from_csv(&bad), Err(ProtoError::BadCsv(_))), "{v}");
+    }
+}
