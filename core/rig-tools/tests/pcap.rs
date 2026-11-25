@@ -6,6 +6,8 @@ use std::net::Ipv4Addr;
 
 const T0: u64 = 1_795_603_519_000_000_000; // whole microseconds
 
+const P_TS: u64 = T0 + 1000 - 1_200_000;
+
 fn hesai(len: usize) -> Vec<u8> {
     let mut b = vec![0u8; len];
     for i in 0..10 {
@@ -45,7 +47,7 @@ fn pcap2rec_makes_session() {
     let p = dir.path().join("a.pcap");
     let d = vec![
         dg(0, 2368, hesai(HESAI_LEN)),
-        dg(1, 56301, livox(1, 77)),
+        dg(1, 56301, livox(1, P_TS)), // clock 1.2 ms behind the capture time: synced
         dg(2, 9999, vec![1, 2, 3]),
         dg(3, 56401, livox(0, 88)),
         dg(4, 2368, vec![0; 10]), // undecodable: kept raw
@@ -67,7 +69,7 @@ fn pcap2rec_makes_session() {
     assert_eq!((h[1].1.sensor_ts_ns, h[1].1.sync, h[1].2.len()), (0, 0, 10));
 
     let l: Vec<_> = r.stream("livox_points").unwrap().iter().collect();
-    assert_eq!((l[0].1.sensor_ts_ns, l[0].1.sync, l[0].1.kind), (77, 2, 1));
+    assert_eq!((l[0].1.sensor_ts_ns, l[0].1.sync, l[0].1.kind), (P_TS, 2, 1));
     let i: Vec<_> = r.stream("livox_imu").unwrap().iter().collect();
     assert_eq!((i[0].1.sensor_ts_ns, i[0].1.sync, i[0].1.kind), (88, 1, 2));
 }

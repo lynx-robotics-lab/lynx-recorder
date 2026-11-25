@@ -71,11 +71,13 @@ impl Sensor for ReplaySensor {
                         std::thread::sleep(wait);
                     }
                     n += 1;
-                    let (sensor_ts_ns, sync) = parse_stamp(kind, &d.payload).unwrap_or_else(|| {
+                    // Replay re-stamps host time to now, so recorded Livox timestamps (from the capture
+                    // day) disagree with it and come out unsynced (sync 1): honest, not PTP.
+                    let host_rx_ns = now_ns();
+                    let (sensor_ts_ns, sync) = parse_stamp(kind, &d.payload, host_rx_ns).unwrap_or_else(|| {
                         sh.malformed.fetch_add(1, Relaxed);
                         (0, 0)
                     });
-                    let host_rx_ns = now_ns();
                     sh.packets.fetch_add(1, Relaxed);
                     sh.last_rx_ns.store(host_rx_ns, Relaxed);
                     let pkt = RawPacket { host_rx_ns, sensor_ts_ns, sync, kind, payload: d.payload };

@@ -40,10 +40,17 @@ Streams (`rig_rec::STREAMS`, the single source for names, kinds and ports):
 - `host_rx_ns`: kernel receive time (SO_TIMESTAMPNS), host ns.
 - `sensor_ts_ns`: the packet's own timestamp (Hesai: UTC fields plus microseconds; Livox: header
   timestamp). It is 0 when the packet could not be parsed. Such records are still stored raw.
-- `sync`: 0 unknown, 1 unsynced, 2 PTP. Hesai uses the PTP lock state at receive time. Livox maps
-  `time_type` 1 to 2 and anything else to 1 (`rig_proto::livox_sync_code`). Sessions imported from
-  pcap (`stop_reason` `import`) store Hesai with sync 0, because a capture cannot prove the lidar was
-  locked.
+- `sync`: 0 unknown, 1 unsynced, 2 PTP. Hesai uses the PTP lock state at receive time. A Livox
+  packet is 2 only if `time_type` is 1 AND `|sensor_ts_ns - host_rx_ns| <= 10 ms`
+  (`rig_proto::livox_sync_code`, `LIVOX_SYNC_TOLERANCE_NS`); otherwise 1. A Mid-360 in PTP holdover
+  keeps reporting `time_type` 1 while its clock drifts (about -43 ms seen live, against about
+  -1.2 ms when truly synced), so `time_type` alone is not proof. The PC is the PTP grandmaster, so
+  its CLOCK_REALTIME is master time, and 10 ms covers network and stack latency with a wide margin.
+  The code is exact per packet, with no smoothing. Sessions imported from pcap (`stop_reason`
+  `import`) store Hesai with sync 0, because a capture cannot prove the lidar was locked. Imported
+  Livox records use the same rule with the pcap timestamp as the receive time. Replayed Livox data
+  (`rigd` replay sources) is stamped with the current time while its sensor times come from the
+  capture, so it is sync 1.
 - `kind`: see the stream table.
 
 Records are flushed and fdatasynced every 0.5 s. A crash loses at most the unflushed tail, and the
@@ -101,7 +108,7 @@ sensor also have `sensor` (`hesai` or `livox`).
 | `dropout_start` | `sensor`, `host_rx_ns` = last packet's receive time (the recording start when `never_received`), `never_received` (only when true) | nothing from the sensor for more than 250 ms. A sensor that never sends counts from the recording start, after a further 1 s grace, with `never_received: true`. Not raised while the sensor is blocked on our own backlog. |
 | `dropout_end` | `sensor`, `host_rx_ns`, `gap_ms`, `open` (only when true) | the next packet arrives, or at stop for an outage still open (`open: true`, `gap_ms` measured to the stop) |
 | `sync_change` | `sensor: "hesai"`, `state`: `unknown`, `unsynced` or `ptp_locked` | the Hesai lock state changes. It is locked when the CGI reports Tracking with \|offset\| < 10 µs held for 5 s. |
-| `sync_change` | `sensor: "livox"`, `state`: `ptp` or `unsynced`, `time_type` (raw header value) | the Livox `time_type` changes, including at the first packet |
+| `sync_change` | `sensor: "livox"`, `state`: `ptp` or `unsynced`, `time_type` (raw header value of the packet that triggered it), `offset_ms` (sensor minus host, float, same packet) | the Livox sync state changes: `ptp` means `time_type` 1 and a clock offset within 10 ms (the per-packet rule above). The first packet reports the initial state at once. A later change is emitted only after the new state has held for 1 s of packets, so an offset sitting at the tolerance does not flap. A packet back in the old state restarts the hold. The status `sync` follows the same debounced state. |
 | `ptp_status` | `sensor: "hesai"`, `state` (raw CGI state, e.g. `Tracking`), `offset_ns` (null when the CGI gives none) | every second, whatever the lock state. Both fields are null when there is no reading (CGI unreachable, not polled yet, or a replay source). |
 | `disk_warning` | `free_bytes`, `eta_full_s` | once, when the write rate predicts the disk stop within 30 minutes |
 
@@ -111,6 +118,7 @@ sensor also have `sensor` (`hesai` or `livox`).
 - Events use `host_rx_ns` everywhere. rigd used to write `host_ns`.
 - `ptp_offset` (logged only while locked) became `ptp_status` (every second, any state).
 - Livox `sync_change` gained `state`.
+- Livox sync requires clock agreement with the host (within 10 ms), not just `time_type` 1. `sync_change` is driven by that state, with a 1 s hold, and gained `offset_ms`.
 - `dropout_start` can carry `never_received`.
 - `sensors[].settings.final_status` was added.
 - `SyncState` is serialized as a tagged object.

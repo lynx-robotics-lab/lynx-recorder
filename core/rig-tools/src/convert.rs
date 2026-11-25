@@ -7,14 +7,15 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-/// `(sensor_ts_ns, sync)` of a datagram of record `kind`, `None` if undecodable. Hesai gets sync 0
-/// (unknown): a capture cannot prove the lidar was PTP-locked. Livox reports its own `time_type`.
-/// Shared with `rigd`'s pcap replay.
-pub fn parse_stamp(kind: u8, payload: &[u8]) -> Option<(u64, u8)> {
+/// `(sensor_ts_ns, sync)` of a datagram of record `kind` captured at `host_rx_ns`, `None` if
+/// undecodable. Hesai gets sync 0 (unknown): a capture cannot prove the lidar was PTP-locked. Livox
+/// is synced only if its `time_type` says PTP and its clock agrees with the capture time (see
+/// `livox_sync_code`). Shared with `rigd`'s pcap replay.
+pub fn parse_stamp(kind: u8, payload: &[u8], host_rx_ns: u64) -> Option<(u64, u8)> {
     if kind == KIND_HESAI {
         parse_hesai(payload).ok().map(|p| (p.sensor_ts_ns, 0))
     } else {
-        parse_livox(payload).ok().map(|p| (p.sensor_ts_ns, livox_sync_code(p.time_type)))
+        parse_livox(payload).ok().map(|p| (p.sensor_ts_ns, livox_sync_code(p.time_type, p.sensor_ts_ns, host_rx_ns)))
     }
 }
 
@@ -45,7 +46,7 @@ impl State {
     fn record(&mut self, i: usize, host_rx_ns: u64, payload: &[u8]) -> io::Result<()> {
         let st = &STREAMS[i];
         let (name, kind) = (st.name, st.kind);
-        let (sensor_ts_ns, sync) = parse_stamp(kind, payload).unwrap_or_else(|| {
+        let (sensor_ts_ns, sync) = parse_stamp(kind, payload, host_rx_ns).unwrap_or_else(|| {
             self.malformed[i] += 1;
             (0, 0)
         });

@@ -123,5 +123,15 @@ fn livox_zero_dot_num_is_empty() {
 
 #[test]
 fn livox_sync_code_maps_time_type() {
-    assert_eq!([0, 1, 2, 9].map(rig_proto::livox_sync_code), [1, 2, 1, 1]);
+    use rig_proto::{livox_sync_code as code, LIVOX_SYNC_TOLERANCE_NS as TOL};
+    let host = 1_795_603_519_000_000_000u64;
+    assert_eq!(code(1, host - 1_200_000, host), 2); // truly synced: -1.2 ms
+    assert_eq!(code(1, host - 43_000_000, host), 1); // PTP holdover, drifted: -43 ms
+    assert_eq!(code(1, host + 11_000_000, host), 1); // +11 ms
+    assert_eq!(code(1, host + TOL, host), 2); // boundary is inclusive
+    assert_eq!(code(1, host - TOL - 1, host), 1);
+    for tt in [0, 2, 9] {
+        assert_eq!(code(tt, host, host), 1, "time_type {tt}");
+    }
+    assert_eq!(code(1, 0, 5_000_000), 1); // no sensor timestamp
 }

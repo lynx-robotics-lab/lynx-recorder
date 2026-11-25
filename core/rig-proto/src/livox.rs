@@ -28,10 +28,16 @@ pub struct ImuSample {
     pub acc: [f32; 3],
 }
 
-/// Record sync code for a packet's `time_type`: 1 (PTP) -> 2 (PTP), anything else -> 1 (unsynced).
-/// Codes: 0 unknown, 1 unsynced, 2 PTP.
-pub fn livox_sync_code(time_type: u8) -> u8 {
-    if time_type == 1 {
+/// Max |sensor - host| clock disagreement for a Livox packet to count as PTP-synced. The PC is the
+/// PTP grandmaster, so host CLOCK_REALTIME is master time; 10 ms covers network and stack latency
+/// (a truly synced Mid-360 reads about -1.2 ms, one in PTP holdover with a drifting clock -43 ms).
+pub const LIVOX_SYNC_TOLERANCE_NS: u64 = 10_000_000;
+
+/// Record sync code (0 unknown, 1 unsynced, 2 PTP) for a Livox packet: 2 only if `time_type == 1`
+/// (the lidar claims PTP) AND its timestamp agrees with the host receive time within
+/// [`LIVOX_SYNC_TOLERANCE_NS`]. A zero sensor timestamp is never synced.
+pub fn livox_sync_code(time_type: u8, sensor_ts_ns: u64, host_rx_ns: u64) -> u8 {
+    if time_type == 1 && sensor_ts_ns != 0 && sensor_ts_ns.abs_diff(host_rx_ns) <= LIVOX_SYNC_TOLERANCE_NS {
         2
     } else {
         1

@@ -181,12 +181,44 @@ struct Shared {
     epoch: Instant,
     rcvbuf_actual: AtomicU64,
     stalled_ns: AtomicU64,
-    /// Last seen `time_type`, -1 before the first packet.
-    time_type: AtomicI32,
+    /// Debounced sync state (see [`SyncTrack`]): -1 before the first packet, else the record sync code 1/2.
+    sync: AtomicI32,
+    track: Mutex<SyncTrack>,
     errors: ErrorLog,
     events: Sender<Value>,
     settings: Mutex<Value>,
     info: Mutex<Option<LivoxInfo>>,
+}
+
+/// A new sync state must hold this long (host time, measured over packets) before it is reported.
+const SYNC_HOLD_NS: u64 = 1_000_000_000;
+
+/// Debounces the per-packet sync code so a clock offset sitting right at the tolerance does not flap
+/// the status and `sync_change` events. Per-packet codes in the recording are not affected.
+#[derive(Default)]
+struct SyncTrack {
+    /// Last reported sync code (1/2); `None` before the first packet.
+    state: Option<u8>,
+    /// A differing code seen since this host time, with no packet back in `state` in between.
+    pending_since: Option<u64>,
+}
+
+impl SyncTrack {
+    /// `Some(new_state)` when `code` becomes the reported state: at once for the first packet,
+    /// otherwise after it has held for [`SYNC_HOLD_NS`].
+    fn observe(&mut self, code: u8, host_rx_ns: u64) -> Option<u8> {
+        if self.state == Some(code) {
+            self.pending_since = None;
+            return None;
+        }
+        let since = *self.pending_since.get_or_insert(host_rx_ns);
+        if self.state.is_none() || host_rx_ns.saturating_sub(since) >= SYNC_HOLD_NS {
+            self.state = Some(code);
+            self.pending_since = None;
+            return Some(code);
+        }
+        None
+    }
 }
 
 pub struct Livox {
@@ -215,7 +247,8 @@ impl Livox {
             epoch: Instant::now(),
             rcvbuf_actual: AtomicU64::new(0),
             stalled_ns: AtomicU64::new(0),
-            time_type: AtomicI32::new(-1),
+            sync: AtomicI32::new(-1),
+            track: Mutex::new(SyncTrack::default()),
             errors: ErrorLog::default(),
             events,
             settings: Mutex::new(json!({})),
@@ -246,7 +279,8 @@ impl Livox {
         self
     }
 
-    /// `{"event":"sync_change",...}` whenever the lidar's `time_type` changes (first packet included).
+    /// `{"event":"sync_change",...}` whenever the debounced sync state (`ptp`/`unsynced`, from `time_type`
+    /// and the sensor-vs-host clock offset) changes; the first packet reports the initial state.
     pub fn events(&self) -> Receiver<Value> {
         self.events_rx.clone()
     }
@@ -357,9 +391,9 @@ impl Sensor for Livox {
             malformed: sh.malformed.load(Relaxed),
             lost: sh.lost.iter().map(|l| l.load(Relaxed)).sum(),
             loss_exact: true,
-            sync: match sh.time_type.load(Relaxed) {
+            sync: match sh.sync.load(Relaxed) {
                 -1 => SyncState::Unknown,
-                1 => SyncState::PtpSynced,
+                2 => SyncState::PtpSynced,
                 _ => SyncState::Unsynced,
             },
             last_rx_ns: sh.last_rx_ns.load(Relaxed),
@@ -433,10 +467,12 @@ fn recv_loop(sock: UdpSocket, tx: Sender<RawPacket>, sh: Arc<Shared>, kind: u8) 
             Ok(p) => {
                 loss.observe_u16(p.udp_cnt);
                 sh.lost[(kind == KIND_LIVOX_IMU) as usize].store(loss.lost, Relaxed);
-                let sync = livox_sync_code(p.time_type);
-                if sh.time_type.swap(p.time_type as i32, Relaxed) != p.time_type as i32 {
-                    let state = if sync == 2 { "ptp" } else { "unsynced" };
-                    let e = json!({"event": "sync_change", "sensor": "livox", "state": state, "time_type": p.time_type, "host_rx_ns": host_rx_ns});
+                let sync = livox_sync_code(p.time_type, p.sensor_ts_ns, host_rx_ns);
+                if let Some(new) = lock(&sh.track).observe(sync, host_rx_ns) {
+                    sh.sync.store(new as i32, Relaxed);
+                    let state = if new == 2 { "ptp" } else { "unsynced" };
+                    let offset_ms = (p.sensor_ts_ns as i128 - host_rx_ns as i128) as f64 / 1e6;
+                    let e = json!({"event": "sync_change", "sensor": "livox", "state": state, "time_type": p.time_type, "offset_ms": offset_ms, "host_rx_ns": host_rx_ns});
                     let _ = sh.events.send(e); // receiver gone only means nobody is listening
                 }
                 (p.sensor_ts_ns, sync)
