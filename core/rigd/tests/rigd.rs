@@ -4,6 +4,7 @@ use rigd::ports::port_owners;
 use serde_json::Value;
 use std::io::{BufRead, BufReader};
 use std::net::{Ipv4Addr, UdpSocket};
+use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{channel, Receiver};
@@ -367,14 +368,161 @@ fn never_receiving_sensor_logs_dropout() {
     let mut r = Rigd::spawn(tmp.path(), &[&args[..], &["--replay-pcap", pcap.to_str().unwrap(), "--replay-correction", CORRECTION]].concat());
     let status = r.wait();
     assert_eq!(status.code(), Some(0), "stderr: {}", r.stderr());
-    let ev: Vec<Value> = events(&session_dir(&root)).into_iter().filter(|e| e["sensor"] == "livox").collect();
-    let starts: Vec<&Value> = ev.iter().filter(|e| e["event"] == "dropout_start").collect();
-    assert_eq!(starts.len(), 1, "{ev:?}");
-    assert_eq!(starts[0]["never_received"], true);
-    assert!(starts[0]["host_rx_ns"].as_u64().unwrap() > 0);
-    let ends: Vec<&Value> = ev.iter().filter(|e| e["event"] == "dropout_end").collect();
-    assert_eq!(ends.len(), 1, "{ev:?}");
-    assert_eq!(ends[0]["open"], true);
+    let all = events(&session_dir(&root));
+    assert!(!all.iter().any(|e| e["event"].as_str().unwrap().starts_with("dropout") && e["sensor"] == "livox"), "Livox dropouts are per stream: {all:?}");
+    // The Livox has two streams, each with its own dropout.
+    for stream in ["livox_points", "livox_imu"] {
+        let ev: Vec<&Value> = all.iter().filter(|e| e["sensor"] == stream).collect();
+        let starts: Vec<&&Value> = ev.iter().filter(|e| e["event"] == "dropout_start").collect();
+        assert_eq!(starts.len(), 1, "{stream}: {ev:?}");
+        assert_eq!(starts[0]["never_received"], true);
+        assert!(starts[0]["host_rx_ns"].as_u64().unwrap() > 0);
+        let ends: Vec<&&Value> = ev.iter().filter(|e| e["event"] == "dropout_end").collect();
+        assert_eq!(ends.len(), 1, "{stream}: {ev:?}");
+        assert_eq!(ends[0]["open"], true);
+    }
+}
+
+/// Livox points keep flowing while the IMU goes quiet: the IMU stream raises its own dropout.
+#[test]
+fn imu_only_dropout_raised() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (pts, imu) = (fixture("livox_real_points.bin"), fixture("livox_real_imu.bin"));
+    // 2 s of points at the replay rate below; IMU only in the first few ms. --loop makes it resume.
+    let v: Vec<UdpDatagram> = (0..2000u64)
+        .map(|i| {
+            let (port, payload) = if i < 5 { (56401, &imu) } else { (56301, &pts) };
+            UdpDatagram { ts_ns: T0 + i * 1_000_000, src: Ipv4Addr::new(192, 168, 1, 3), src_port: 10000, dst_port: port, payload: payload.clone() }
+        })
+        .collect();
+    let pcap = tmp.path().join("imu_gap.pcap");
+    write_pcap(&pcap, &v).unwrap();
+    let root = tmp.path().join("root");
+    let mut r = Rigd::spawn(
+        tmp.path(),
+        &["record", "--root", root.to_str().unwrap(), "--name", "t", "--duration", "3", "--no-hesai", "--loop", "--rate", "1000", "--replay-pcap", pcap.to_str().unwrap()],
+    );
+    let status = r.wait();
+    assert_eq!(status.code(), Some(0), "stderr: {}", r.stderr());
+    let lines: Vec<Value> = std::iter::from_fn(|| r.lines.recv_timeout(TIMEOUT).ok()).map(|l| serde_json::from_str(&l).unwrap()).collect();
+    let last = lines.last().expect("status lines");
+    assert!(last["livox"]["points_last_rx_ns"].as_u64().unwrap() > 0 && last["livox"]["imu_last_rx_ns"].as_u64().unwrap() > 0, "{last}");
+    let ev = events(&session_dir(&root));
+    let imu_start = ev.iter().find(|e| e["event"] == "dropout_start" && e["sensor"] == "livox_imu").unwrap_or_else(|| panic!("no IMU dropout: {ev:?}"));
+    assert!(imu_start.get("never_received").is_none(), "{imu_start}");
+    assert!(!ev.iter().any(|e| e["event"] == "dropout_start" && e["sensor"] == "livox_points"), "points never stopped: {ev:?}");
+}
+
+fn tap_header(d: &[u8]) -> (u64, u64, u8, u8, usize) {
+    let u64_at = |i: usize| u64::from_le_bytes(d[i..i + 8].try_into().unwrap());
+    (u64_at(0), u64_at(8), d[16], d[17], u16::from_le_bytes([d[18], d[19]]) as usize)
+}
+
+#[test]
+fn tap_receives_packets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sock_path = tmp.path().join("tap.sock");
+    let sock = UnixDatagram::bind(&sock_path).unwrap();
+    sock.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let mut r = Rigd::replay(tmp.path(), &["--loop", "--tap", sock_path.to_str().unwrap()]);
+    let (h1, h2) = (fixture("hesai_real_1262.bin"), fixture("hesai_real_1266.bin"));
+    let mut buf = vec![0u8; 65536];
+    let mut kinds = std::collections::BTreeSet::new();
+    for _ in 0..300 {
+        let n = sock.recv(&mut buf).expect("tap datagram");
+        let d = &buf[..n];
+        let (host_rx_ns, _, sync, kind, len) = tap_header(d);
+        assert_eq!(n, 20 + len, "datagram is header + payload");
+        assert!(host_rx_ns > T0 && sync <= 2 && kind <= 2, "{:?}", tap_header(d));
+        if kind == 0 {
+            assert!(d[20..] == h1[..] || d[20..] == h2[..], "Hesai payload is the raw datagram");
+        }
+        kinds.insert(kind);
+    }
+    assert_eq!(kinds.into_iter().collect::<Vec<_>>(), [0, 1, 2]);
+    sigterm(&r.child);
+    assert_eq!(r.wait().code(), Some(0), "stderr: {}", r.stderr());
+    assert!(sock_path.exists(), "rigd never unlinks the tap path");
+}
+
+/// The tap reader never reads: the tap drops and counts, the recording keeps every packet.
+#[test]
+fn tap_never_blocks_writer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sock_path = tmp.path().join("tap.sock");
+    let _sock = UnixDatagram::bind(&sock_path).unwrap();
+    let mut r = Rigd::replay(tmp.path(), &["--loop", "--duration", "3", "--tap", sock_path.to_str().unwrap()]);
+    let status = r.wait();
+    assert_eq!(status.code(), Some(0), "stderr: {}", r.stderr());
+    let lines: Vec<Value> = std::iter::from_fn(|| r.lines.recv_timeout(TIMEOUT).ok()).map(|l| serde_json::from_str(&l).unwrap()).collect();
+    let dropped = lines.iter().filter_map(|v| v["tap_dropped"].as_u64()).max().unwrap_or(0);
+    assert!(dropped > 0, "tap_dropped never grew: {lines:?}");
+    let s = SessionReader::open(&session_dir(&tmp.path().join("root"))).unwrap();
+    assert!(s.was_closed_cleanly());
+    let count = |n: &str| s.stream(n).unwrap().iter().count() as u64;
+    for (name, m) in &s.session().streams {
+        assert_eq!(m.packets, count(name), "{name}");
+    }
+    // Every packet the sensors received was recorded.
+    let received = |id: &str| s.session().sensors.iter().find(|m| m.id == id).unwrap().settings["final_status"]["packets"].as_u64().unwrap();
+    assert_eq!(received("hesai"), count("hesai"));
+    assert_eq!(received("livox"), count("livox_points") + count("livox_imu"));
+    assert!(count("hesai") > 1000, "the replay ran at full rate: {}", count("hesai"));
+}
+
+/// Preview runs the sensors and the status, and writes nothing but the status file.
+#[test]
+fn preview_writes_no_session() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pcap = mini_pcap(tmp.path());
+    let status_file = tmp.path().join("status.json");
+    let mut r = Rigd::spawn(
+        tmp.path(),
+        &["preview", "--duration", "2", "--loop", "--status-file", status_file.to_str().unwrap(), "--replay-pcap", pcap.to_str().unwrap()],
+    );
+    let status = r.wait();
+    assert_eq!(status.code(), Some(0), "stderr: {}", r.stderr());
+    let lines: Vec<Value> = std::iter::from_fn(|| r.lines.recv_timeout(TIMEOUT).ok()).map(|l| serde_json::from_str(&l).unwrap()).collect();
+    assert!(!lines.is_empty());
+    for v in &lines {
+        assert_eq!((v["mode"].as_str(), v["bytes"].as_u64(), &v["session_dir"]), (Some("preview"), Some(0), &Value::Null), "{v}");
+    }
+    assert!(lines.last().unwrap()["hesai"]["packets"].as_u64().unwrap() > 0);
+    let left: Vec<_> = std::fs::read_dir(tmp.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(left, [std::ffi::OsString::from("mini.pcap")], "preview left files behind");
+}
+
+#[test]
+fn status_file_written_and_removed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (status_file, pid_file) = (tmp.path().join("run/status.json"), tmp.path().join("run/rigd.pid"));
+    std::fs::create_dir(tmp.path().join("run")).unwrap();
+    let mut r = Rigd::replay(tmp.path(), &["--loop", "--status-file", status_file.to_str().unwrap(), "--pid-file", pid_file.to_str().unwrap()]);
+    let pid = r.child.id();
+    r.wait_for_data();
+    let deadline = Instant::now() + TIMEOUT;
+    let v = loop {
+        // Atomic rename: the file is either absent or complete JSON, never torn.
+        if let Ok(b) = std::fs::read(&status_file) {
+            let v: Value = serde_json::from_slice(&b).unwrap_or_else(|e| panic!("torn status file: {e}"));
+            if v["bytes"].as_u64().unwrap_or(0) > 0 {
+                break v;
+            }
+        }
+        assert!(Instant::now() < deadline, "no status file with data");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(std::fs::read_to_string(&pid_file).unwrap().trim(), pid.to_string());
+    assert_eq!((v["pid"].as_u64(), v["mode"].as_str()), (Some(pid as u64), Some("record")));
+    assert!(v["started_utc"].is_string() && v["tap_dropped"].as_u64() == Some(0), "{v}");
+    for k in ["t", "hesai", "livox", "bytes", "free_bytes", "eta_full_s", "stalled"] {
+        assert!(v.get(k).is_some(), "status file lacks {k}: {v}");
+    }
+    assert_eq!(PathBuf::from(v["session_dir"].as_str().unwrap()), session_dir(&tmp.path().join("root")));
+    sigterm(&r.child);
+    assert_eq!(r.wait().code(), Some(0));
+    let left: Vec<_> = std::fs::read_dir(tmp.path().join("run")).unwrap().map(|e| e.unwrap().path()).collect();
+    assert!(left.is_empty(), "left behind: {left:?}");
 }
 
 #[test]
@@ -382,11 +530,14 @@ fn bogus_host_ip_exits_4_before_discovery() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("root");
     let t = Instant::now();
-    let mut r = Rigd::spawn(tmp.path(), &["record", "--no-hesai", "--host-ip", "10.255.255.1", "--root", root.to_str().unwrap(), "--name", "t"]);
+    let pid_file = tmp.path().join("rigd.pid");
+    let args = ["record", "--no-hesai", "--host-ip", "10.255.255.1", "--root", root.to_str().unwrap(), "--name", "t", "--pid-file", pid_file.to_str().unwrap()];
+    let mut r = Rigd::spawn(tmp.path(), &args);
     let status = r.wait_within(Duration::from_secs(5));
     let err = r.stderr();
     assert_eq!(status.code(), Some(4), "stderr: {err}");
     assert!(t.elapsed() < Duration::from_secs(2), "took {:?}: discovery ran", t.elapsed()); // discovery alone waits 2 s
     assert!(err.contains("10.255.255.1") && !err.contains("discovery"), "stderr: {err}");
     assert!(!root.exists(), "session folder created");
+    assert!(!pid_file.exists(), "pid file left behind on an early exit");
 }

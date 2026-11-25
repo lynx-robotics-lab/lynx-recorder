@@ -96,23 +96,79 @@ trailer: [u64 data_end]   offset just past the last complete record when the ind
 
 - `final_status`: the sensor's status after it stopped, holding `connected`, `packets`, `malformed`,
   `lost`, `loss_exact` (true when counted from sequence numbers, false when estimated), `sync`,
-  `last_rx_ns`, `rcvbuf_actual`, `stalled_ns`, `last_ptp`, `errors` and `recent_errors`. `sync` is
+  `last_rx_ns`, `rcvbuf_actual`, `stalled_ns`, `last_ptp`, `errors` and `recent_errors`. The Livox
+  also has `points_last_rx_ns` and `imu_last_rx_ns` (per-stream receive times, 0 = none; its
+  `last_rx_ns` is the later of the two). `sync` is
   an object: `{"state": "unknown" | "unsynced" | "ptp_synced"}`, or
   `{"state": "ptp_locked", "offset_ns": N}` (`N` is null when the CGI gave no offset). `last_ptp` is `[state, offset_ns | null]` or null.
 
 ## `events.jsonl`
 
 Every event has `event` (its type) and `host_rx_ns` (host ns when it was observed). Events about one
-sensor also have `sensor` (`hesai` or `livox`).
+sensor also have `sensor` (`hesai` or `livox`). Dropout events name a stream for the Livox
+(`livox_points` or `livox_imu`), because its two streams can fail separately.
 
 | event | fields | when |
 |---|---|---|
-| `dropout_start` | `sensor`, `host_rx_ns` = last packet's receive time (the recording start when `never_received`), `never_received` (only when true) | nothing from the sensor for more than 250 ms. A sensor that never sends counts from the recording start, after a further 1 s grace, with `never_received: true`. Not raised while the sensor is blocked on our own backlog. |
+| `dropout_start` | `sensor` (`hesai`, `livox_points` or `livox_imu`), `host_rx_ns` = last packet's receive time (the recording start when `never_received`), `never_received` (only when true) | nothing from the sensor (Livox: from that stream) for more than 250 ms. An IMU-only outage raises a `livox_imu` dropout while points keep flowing. A sensor that never sends counts from the recording start, after a further 1 s grace, with `never_received: true`. Not raised while the sensor is blocked on our own backlog. |
 | `dropout_end` | `sensor`, `host_rx_ns`, `gap_ms`, `open` (only when true) | the next packet arrives, or at stop for an outage still open (`open: true`, `gap_ms` measured to the stop) |
 | `sync_change` | `sensor: "hesai"`, `state`: `unknown`, `unsynced` or `ptp_locked` | the Hesai lock state changes. It is locked when the CGI reports `Tracking` or `Locked` (case-insensitive prefix) with \|offset\| <= 1 ms (`HESAI_PTP_TOLERANCE_NS`) held for 5 s. A state with no offset part counts as good and the state decides. Any other state (e.g. `Frozen`, seen when the master is gone), an offset over 1 ms, or an unreachable CGI (`unknown`) downgrades at once. 1 ms because `ptp4l -S` software timestamping gave offsets with median 1.9 µs, p99 47 µs and max 130 µs live. |
 | `sync_change` | `sensor: "livox"`, `state`: `ptp` or `unsynced`, `time_type` (raw header value of the packet that triggered it), `offset_ms` (sensor minus host, float, same packet; null when the packet has no sensor timestamp) | the reported Livox sync state changes. The first packet reports the initial state at once. The debounce is asymmetric, so PTP is never claimed longer than needed. Points and IMU packets are tracked in separate windows. Downgrade (`ptp` to `unsynced`): as soon as unsynced packets (per-packet sync 1) are more than 50% of either stream's sliding 200 ms window, or at once for a single packet more than 20 ms (2x tolerance) from the host. Upgrade (`unsynced` to `ptp`): every packet of every active stream synced for 1 s (a stream silent for over 1 s, or never seen, does not block it). The status `sync` follows the same state. Per-packet record codes stay authoritative; this state can lag or briefly disagree with them. |
 | `ptp_status` | `sensor: "hesai"`, `state` (raw CGI state, e.g. `Tracking`), `offset_ns` (null when the CGI gives none) | every second, whatever the lock state. Both fields are null when there is no reading (CGI unreachable, not polled yet, or a replay source). |
 | `disk_warning` | `free_bytes`, `eta_full_s` | once, when the write rate predicts the disk stop within 30 minutes |
+
+## Live interfaces
+
+These belong to a running `rigd`, not to the session folder.
+
+### `rigd preview`
+
+`rigd preview` takes the sensor flags of `rigd record` but not `--root`, `--name` or
+`--min-free-bytes`. It does the same port check, Hesai configure, Livox discovery and start, has the
+same status, tap, exit codes and signal handling, but creates no session and writes nothing to disk
+except the status and pid files. Its status lines have `"mode": "preview"`, `bytes` 0,
+`session_dir`, `free_bytes` and `eta_full_s` null, and it never stops as `disk_full`.
+
+### Status line and `--status-file`
+
+Every second rigd prints one JSON line on stdout. With `--status-file <path>` it also writes the
+same JSON to `<path>` (written to `<path>.tmp` in the same folder, then renamed, so a reader never
+sees a torn file). The file is removed when rigd exits by any path that runs its code (normal end,
+signal, error, early exit). A SIGKILL leaves it behind, so check `pid` too.
+
+| field | meaning |
+|---|---|
+| `t` | host time, seconds (float) |
+| `hesai`, `livox` | the sensor's status (fields as in `final_status`), null when the sensor is off |
+| `bytes` | bytes written to the session so far (0 in preview) |
+| `free_bytes`, `eta_full_s` | free space on the recordings root, and seconds until the disk stop at the current rate (null when not writing, and in preview) |
+| `stalled` | a sensor was blocked on the writer since the previous line, or the writer's queue is 90% full |
+| `tap_dropped` | packets the tap dropped since start (0 without `--tap`) |
+| `pid` | rigd's process id |
+| `mode` | `record` or `preview` |
+| `session_dir` | the session folder being written, null in preview |
+| `started_utc` | when sensors were up and the session (or preview) started, RFC 3339 ms UTC |
+
+`--pid-file <path>` gets rigd's pid and a newline at start (same tmp-then-rename write) and is removed
+at exit like the status file.
+
+### `--tap <path>`
+
+A lossy live copy of every packet, for a viewer. The reader binds a Unix `SOCK_DGRAM` socket at
+`<path>`. rigd only sends to that path: it never creates, binds or unlinks it, so the tap starts
+working whenever the reader binds and stops when it goes away. Each datagram is one packet:
+
+```
+[u64 host_rx_ns][u64 sensor_ts_ns][u8 sync][u8 kind][u16 len][len bytes payload]
+```
+
+This is the 20-byte `.rpk` record header followed by the raw sensor payload. The fields and the `kind`
+values are as in the `.rpk` file. In record mode a packet goes to the tap after it is written.
+
+Recording never waits on the tap. Packets go to a dedicated sender thread through an 8192-packet
+queue, by a non-blocking send. A full queue, or any send error on the non-blocking socket (EAGAIN
+when the reader is behind, ENOENT or ECONNREFUSED when nobody is bound), drops the packet and counts
+it in `tap_dropped`.
 
 ## Changes made in the final review (still v1)
 
@@ -125,5 +181,7 @@ sensor also have `sensor` (`hesai` or `livox`).
 - `sensors[].settings.final_status` was added.
 - `SyncState` is serialized as a tagged object.
 - Hesai records imported from pcap use sync 0 (they used to be 2).
+- Livox dropout events name the stream (`livox_points`, `livox_imu`), not `livox`, and the Livox
+  status has `points_last_rx_ns` and `imu_last_rx_ns`.
 - `sensors[].streams` reports stream (file) names as recorded. The drivers used to report
   `hesai_point` or `livox_point`.

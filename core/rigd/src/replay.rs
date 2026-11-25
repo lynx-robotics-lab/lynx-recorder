@@ -18,7 +18,8 @@ struct Shared {
     stop: AtomicBool,
     packets: AtomicU64,
     malformed: AtomicU64,
-    last_rx_ns: AtomicU64,
+    /// Indexed by record kind.
+    last_rx_ns: [AtomicU64; 3],
     stalled_ns: AtomicU64,
     errors: ErrorLog,
 }
@@ -79,7 +80,7 @@ impl Sensor for ReplaySensor {
                         (0, 0)
                     });
                     sh.packets.fetch_add(1, Relaxed);
-                    sh.last_rx_ns.store(host_rx_ns, Relaxed);
+                    sh.last_rx_ns[kind as usize].store(host_rx_ns, Relaxed);
                     let pkt = RawPacket { host_rx_ns, sensor_ts_ns, sync, kind, payload: d.payload };
                     quit = !send_blocking(&tx, pkt, &sh.stop, &sh.stalled_ns);
                 });
@@ -105,7 +106,10 @@ impl Sensor for ReplaySensor {
     }
 
     fn status(&self) -> SensorStatus {
-        let last_rx_ns = self.sh.last_rx_ns.load(Relaxed);
+        let last = |k: u8| self.sh.last_rx_ns[k as usize].load(Relaxed);
+        let last_rx_ns = self.kinds.iter().map(|&k| last(k)).max().unwrap_or(0);
+        // Like the Livox driver: per-stream receive times for the Livox.
+        let livox = |k| (self.id == "livox").then(|| last(k));
         SensorStatus {
             connected: last_rx_ns != 0 && now_ns().saturating_sub(last_rx_ns) < 2_000_000_000,
             packets: self.sh.packets.load(Relaxed),
@@ -119,6 +123,8 @@ impl Sensor for ReplaySensor {
             last_ptp: None,
             errors: self.sh.errors.total(),
             recent_errors: self.sh.errors.recent(),
+            points_last_rx_ns: livox(KIND_LIVOX_POINTS),
+            imu_last_rx_ns: livox(KIND_LIVOX_IMU),
         }
     }
 

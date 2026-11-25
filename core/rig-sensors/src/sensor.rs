@@ -48,6 +48,12 @@ pub struct SensorStatus {
     pub errors: u64,
     /// The latest distinct diagnostics, oldest first, at most [`RECENT_ERRORS`].
     pub recent_errors: Vec<String>,
+    /// Livox only: receive time of the latest point / IMU datagram (0 = none yet), so an outage of one
+    /// stream shows while the other keeps `last_rx_ns` fresh. `None` (and absent in JSON) otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub points_last_rx_ns: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub imu_last_rx_ns: Option<u64>,
 }
 
 pub const RECENT_ERRORS: usize = 8;

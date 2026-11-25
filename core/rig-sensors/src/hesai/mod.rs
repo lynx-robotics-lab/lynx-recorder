@@ -272,6 +272,8 @@ impl Sensor for Hesai {
             last_ptp: lock(&sh.last_ptp).clone(),
             errors: sh.errors.total(),
             recent_errors: sh.errors.recent(),
+            points_last_rx_ns: None,
+            imu_last_rx_ns: None,
         }
     }
 

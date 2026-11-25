@@ -175,7 +175,8 @@ struct Shared {
     malformed: AtomicU64,
     /// Per stream: [points, imu].
     lost: [AtomicU64; 2],
-    last_rx_ns: AtomicU64,
+    /// Per stream: [points, imu].
+    last_rx_ns: [AtomicU64; 2],
     /// Monotonic time of the last datagram, ns since `epoch` + 1 (0 = none / stopped).
     last_rx_mono: AtomicU64,
     epoch: Instant,
@@ -307,7 +308,7 @@ impl Livox {
             packets: AtomicU64::new(0),
             malformed: AtomicU64::new(0),
             lost: [AtomicU64::new(0), AtomicU64::new(0)],
-            last_rx_ns: AtomicU64::new(0),
+            last_rx_ns: [AtomicU64::new(0), AtomicU64::new(0)],
             last_rx_mono: AtomicU64::new(0),
             epoch: Instant::now(),
             rcvbuf_actual: AtomicU64::new(0),
@@ -450,6 +451,7 @@ impl Sensor for Livox {
         let sh = &self.sh;
         let last_mono = sh.last_rx_mono.load(Relaxed);
         let age = (sh.epoch.elapsed().as_nanos() as u64).saturating_sub(last_mono.saturating_sub(1));
+        let [points, imu] = [0, 1].map(|i| sh.last_rx_ns[i].load(Relaxed));
         SensorStatus {
             connected: last_mono != 0 && age < 2_000_000_000,
             packets: sh.packets.load(Relaxed),
@@ -461,12 +463,14 @@ impl Sensor for Livox {
                 2 => SyncState::PtpSynced,
                 _ => SyncState::Unsynced,
             },
-            last_rx_ns: sh.last_rx_ns.load(Relaxed),
+            last_rx_ns: points.max(imu),
             rcvbuf_actual: sh.rcvbuf_actual.load(Relaxed) as usize,
             stalled_ns: sh.stalled_ns.load(Relaxed),
             last_ptp: None,
             errors: sh.errors.total(),
             recent_errors: sh.errors.recent(),
+            points_last_rx_ns: Some(points),
+            imu_last_rx_ns: Some(imu),
         }
     }
 
@@ -550,7 +554,7 @@ fn recv_loop(sock: UdpSocket, tx: Sender<RawPacket>, sh: Arc<Shared>, kind: u8) 
             }
         };
         sh.packets.fetch_add(1, Relaxed);
-        sh.last_rx_ns.store(host_rx_ns, Relaxed);
+        sh.last_rx_ns[(kind == KIND_LIVOX_IMU) as usize].store(host_rx_ns, Relaxed);
         touch(&sh);
         if !send_blocking(&tx, RawPacket { host_rx_ns, sensor_ts_ns, sync, kind, payload }, &sh.stop, &sh.stalled_ns) {
             return;

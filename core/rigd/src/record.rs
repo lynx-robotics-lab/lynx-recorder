@@ -1,7 +1,10 @@
-//! `rigd record`: start sensors, write a session, report status, stop cleanly.
+//! `rigd record` and `rigd preview`: start sensors, write a session (record only), report status,
+//! feed the live tap, stop cleanly.
 use crate::disk::free_bytes;
 use crate::ports::busy_report;
 use crate::replay::{now_ns, ReplaySensor};
+use crate::status::{write_atomic, RunFiles};
+use crate::tap::Tap;
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use crossbeam_channel::{bounded, unbounded, Receiver, RecvTimeoutError, Sender};
@@ -45,6 +48,16 @@ pub struct Opts {
     /// Session name (folder suffix).
     #[arg(long)]
     pub name: String,
+    /// Stop as disk full at or below this many free bytes.
+    #[arg(long, hide = true, default_value_t = 2_000_000_000)]
+    pub min_free_bytes: u64,
+    #[command(flatten)]
+    pub live: Live,
+}
+
+/// Sensor, status and tap options shared by `record` and `preview`.
+#[derive(clap::Args, Debug)]
+pub struct Live {
     /// Stop after this many seconds.
     #[arg(long)]
     pub duration: Option<u64>,
@@ -61,9 +74,15 @@ pub struct Opts {
     /// Do not set PTP clock, sync angle and UDP sequence on the Hesai.
     #[arg(long)]
     pub no_configure: bool,
-    /// Stop as disk full at or below this many free bytes.
-    #[arg(long, hide = true, default_value_t = 2_000_000_000)]
-    pub min_free_bytes: u64,
+    /// Send every packet, lossy and non-blocking, as a datagram to this Unix socket (bound by the reader).
+    #[arg(long)]
+    pub tap: Option<PathBuf>,
+    /// Write the status JSON here every second (atomically); removed at exit.
+    #[arg(long)]
+    pub status_file: Option<PathBuf>,
+    /// Write rigd's pid here at start; removed at exit.
+    #[arg(long)]
+    pub pid_file: Option<PathBuf>,
     /// Test source: replay this pcap instead of the lidars (no port check, no configure).
     #[arg(long, hide = true)]
     pub replay_pcap: Option<PathBuf>,
@@ -77,14 +96,34 @@ pub struct Opts {
     pub replay_correction: Option<PathBuf>,
 }
 
+/// `rigd record`.
 pub fn run(o: Opts) -> i32 {
-    match record(o) {
+    run_live(&o.live, Some(&o))
+}
+
+/// `rigd preview`: the sensors, status and tap of a recording, with no session and no disk writes
+/// besides the status and pid files.
+pub fn preview(l: Live) -> i32 {
+    run_live(&l, None)
+}
+
+fn run_live(l: &Live, rec: Option<&Opts>) -> i32 {
+    let files = match RunFiles::new(l.pid_file.as_deref(), l.status_file.as_deref()) {
+        Ok(f) => f,
+        Err(e) => {
+            diag(format_args!("pid file {:?}: {e}", l.pid_file));
+            return EXIT_OTHER;
+        }
+    };
+    let code = match record(l, rec) {
         Ok(code) => code,
         Err(e) => {
             diag(format_args!("{e:#}"));
             EXIT_OTHER
         }
-    }
+    };
+    drop(files); // removes the pid and status files on every path out
+    code
 }
 
 /// Every rigd diagnostic goes here. A closed or broken stderr must never stop a recording, so write
@@ -98,10 +137,16 @@ fn data_port(kind: u8) -> u16 {
     stream_by_kind(kind).expect("known kind").port
 }
 
-fn record(o: Opts) -> Result<i32> {
+/// `rec` None is preview: no session, nothing written but the status file.
+fn record(o: &Live, rec: Option<&Opts>) -> Result<i32> {
     if o.no_hesai && o.no_livox {
-        bail!("--no-hesai and --no-livox: nothing to record");
+        bail!("--no-hesai and --no-livox: no sensor to run");
     }
+    let tap_dropped = Arc::new(AtomicU64::new(0));
+    let tap = match &o.tap {
+        Some(p) => Some(Tap::spawn(p.clone(), tap_dropped.clone()).context("tap socket")?),
+        None => None,
+    };
     let stop = Arc::new(AtomicBool::new(false));
     for sig in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
         signal_hook::flag::register(sig, stop.clone())?;
@@ -186,22 +231,35 @@ fn record(o: Opts) -> Result<i32> {
         return Ok(EXIT_OK);
     }
 
-    std::fs::create_dir_all(&o.root).with_context(|| format!("create {:?}", o.root))?;
-    let mut w = SessionWriter::create(&o.root, &o.name, Utc::now()).with_context(|| format!("create session in {:?}", o.root))?;
-    if let Err(e) = setup_session(&mut w, &sensors, &hesai_extra) {
-        drop(sensors);
-        w.session.notes = format!("setup failed: {e}");
-        let reason = io_stop_reason(&e);
-        diag(format_args!("session setup failed: {e}"));
-        let ok = finish(w, reason);
-        return Ok(final_exit(reason, ok));
+    let started = Utc::now();
+    let mut session = None;
+    if let Some(r) = rec {
+        std::fs::create_dir_all(&r.root).with_context(|| format!("create {:?}", r.root))?;
+        let mut w = SessionWriter::create(&r.root, &r.name, started).with_context(|| format!("create session in {:?}", r.root))?;
+        if let Err(e) = setup_session(&mut w, &sensors, &hesai_extra) {
+            drop(sensors);
+            w.session.notes = format!("setup failed: {e}");
+            let reason = io_stop_reason(&e);
+            diag(format_args!("session setup failed: {e}"));
+            let ok = finish(w, reason);
+            return Ok(final_exit(reason, ok));
+        }
+        session = Some(w);
     }
+    // The folder SessionWriter::create made (it has no accessor): `<root>/<UTC start>_<name>`.
+    let session_dir = rec.map(|r| r.root.join(format!("{}_{}", started.format("%Y-%m-%d_%H-%M-%S"), r.name)));
+    let meta = json!({
+        "pid": std::process::id(),
+        "mode": if rec.is_some() { "record" } else { "preview" },
+        "session_dir": session_dir,
+        "started_utc": started.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+    });
 
     let bytes = Arc::new(AtomicU64::new(0));
     let (ev_tx, ev_rx) = unbounded::<Value>();
     let writer = {
         let bytes = bytes.clone();
-        std::thread::spawn(move || writer_loop(w, rx, ev_rx, bytes))
+        std::thread::spawn(move || writer_loop(session, rx, ev_rx, bytes, tap))
     };
     // Status goes through a detached printer thread: a stdout nobody reads must never stall the control
     // loop (signals, duration, disk stop). Never joined; lines are dropped while it is stuck.
@@ -212,7 +270,10 @@ fn record(o: Opts) -> Result<i32> {
         }
     });
     let ctx = Loop {
-        o: &o,
+        o,
+        rec,
+        meta,
+        tap_dropped: &tap_dropped,
         sensors: &sensors,
         stop: &stop,
         writer: &writer,
@@ -234,9 +295,19 @@ fn record(o: Opts) -> Result<i32> {
     }
     drop(tx);
     drop(ev_tx);
-    let Ok((mut w, written)) = writer.join() else {
+    let Ok((w, written)) = writer.join() else {
         diag("writer thread panicked; session left unfinished (data up to the last flush is readable)");
         return Ok(EXIT_OTHER);
+    };
+    let Some(mut w) = w else {
+        // Preview: nothing to finish.
+        return Ok(match written {
+            Ok(()) => exit_code(reason),
+            Err(e) => {
+                diag(format_args!("preview: {e}"));
+                EXIT_OTHER
+            }
+        });
     };
     // The recording keeps its own loss figures: each sensor's counters after it stopped.
     for s in &sensors {
@@ -370,29 +441,48 @@ fn with_configure_results(mut m: SensorMeta, hesai_extra: &Value) -> SensorMeta 
     m
 }
 
-/// Owns the session: writes every packet, forwards events, flushes every 500 ms. Returns on the first
-/// write error (dropping `rx` unblocks the sensors) or once every sender is gone and the channel drained.
-fn writer_loop(mut w: SessionWriter, rx: Receiver<RawPacket>, ev: Receiver<Value>, bytes: Arc<AtomicU64>) -> (SessionWriter, io::Result<()>) {
+/// Owns the session (none in preview): writes every packet, then hands it to the tap, forwards events,
+/// flushes every 500 ms. Returns on the first write error (dropping `rx` unblocks the sensors) or once
+/// every sender is gone and the channel drained. Preview still drains `rx` and `ev`, so sensors never
+/// block and events don't pile up.
+fn writer_loop(
+    mut w: Option<SessionWriter>,
+    rx: Receiver<RawPacket>,
+    ev: Receiver<Value>,
+    bytes: Arc<AtomicU64>,
+    tap: Option<Tap>,
+) -> (Option<SessionWriter>, io::Result<()>) {
     // A panic still hands the writer back, so `finish` records stop_reason "error".
     let r = std::panic::catch_unwind(AssertUnwindSafe(|| -> io::Result<()> {
         loop {
             match rx.recv_timeout(TICK) {
                 Ok(p) => {
-                    let name = stream_by_kind(p.kind).map_or_else(|| format!("kind{}", p.kind), |s| s.name.to_string());
-                    let h = RecHeader { host_rx_ns: p.host_rx_ns, sensor_ts_ns: p.sensor_ts_ns, sync: p.sync, kind: p.kind, len: 0 };
-                    w.stream(&name, p.kind)?.append(h, &p.payload)?;
-                    bytes.fetch_add(20 + p.payload.len() as u64, Relaxed);
+                    if let Some(w) = &mut w {
+                        let name = stream_by_kind(p.kind).map_or_else(|| format!("kind{}", p.kind), |s| s.name.to_string());
+                        let h = RecHeader { host_rx_ns: p.host_rx_ns, sensor_ts_ns: p.sensor_ts_ns, sync: p.sync, kind: p.kind, len: 0 };
+                        w.stream(&name, p.kind)?.append(h, &p.payload)?;
+                        bytes.fetch_add(20 + p.payload.len() as u64, Relaxed);
+                    }
+                    if let Some(t) = &tap {
+                        t.send(p); // never waits
+                    }
                 }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
             }
             for e in ev.try_iter() {
-                w.event(e)?;
+                if let Some(w) = &mut w {
+                    w.event(e)?;
+                }
             }
-            w.tick(Instant::now())?;
+            if let Some(w) = &mut w {
+                w.tick(Instant::now())?;
+            }
         }
         for e in ev.try_iter() {
-            w.event(e)?;
+            if let Some(w) = &mut w {
+                w.event(e)?;
+            }
         }
         Ok(())
     }))
@@ -472,8 +562,19 @@ fn eta_full_s(hist: &VecDeque<(Instant, u64)>, free: u64, min_free: u64) -> Opti
     (rate > 0.0 && rate.is_finite()).then(|| free.saturating_sub(min_free) as f64 / rate)
 }
 
+/// What a dropout is detected on, with its latest receive time: each Livox stream on its own (so an
+/// IMU-only outage is seen while points keep flowing), else the whole sensor.
+fn rx_channels<'a>(id: &'a str, st: &SensorStatus) -> Vec<(&'a str, u64)> {
+    let name = |k| stream_by_kind(k).expect("known kind").name;
+    match (st.points_last_rx_ns, st.imu_last_rx_ns) {
+        (Some(p), Some(i)) => vec![(name(KIND_LIVOX_POINTS), p), (name(KIND_LIVOX_IMU), i)],
+        _ => vec![(id, st.last_rx_ns)],
+    }
+}
+
 struct Track {
-    dropout: Dropout,
+    /// One per [`rx_channels`] entry, same order.
+    dropouts: Vec<Dropout>,
     stalled_ns: u64,
     /// When `stalled_ns` last grew.
     stall_seen: Option<Instant>,
@@ -484,10 +585,15 @@ struct Track {
 
 /// What the control loop works on.
 struct Loop<'a> {
-    o: &'a Opts,
+    o: &'a Live,
+    /// None in preview: no disk figures, no disk stop.
+    rec: Option<&'a Opts>,
+    /// `pid`, `mode`, `session_dir`, `started_utc`: merged into every status line.
+    meta: Value,
+    tap_dropped: &'a AtomicU64,
     sensors: &'a [Box<dyn Sensor>],
     stop: &'a AtomicBool,
-    writer: &'a JoinHandle<(SessionWriter, io::Result<()>)>,
+    writer: &'a JoinHandle<(Option<SessionWriter>, io::Result<()>)>,
     tx: &'a Sender<RawPacket>,
     ev: &'a Sender<Value>,
     status: &'a Sender<String>,
@@ -497,13 +603,19 @@ struct Loop<'a> {
 
 /// Runs until a stop condition; returns the stop reason. Writer failure returns "error" (refined by the caller).
 fn main_loop(c: &Loop) -> &'static str {
-    let Loop { o, sensors, stop, writer, tx, ev, status, livox_events, bytes } = *c;
+    let Loop { o, rec, ref meta, tap_dropped, sensors, stop, writer, tx, ev, status, livox_events, bytes } = *c;
     let t0 = Instant::now();
     let start_ns = now_ns();
     let mut next_sec = t0;
     let mut tracks: Vec<Track> = sensors
         .iter()
-        .map(|_| Track { dropout: Dropout::new(start_ns), stalled_ns: 0, stall_seen: None, stalled_ns_at_status: 0, sync: None })
+        .map(|s| Track {
+            dropouts: rx_channels(s.id(), &s.status()).iter().map(|_| Dropout::new(start_ns)).collect(),
+            stalled_ns: 0,
+            stall_seen: None,
+            stalled_ns_at_status: 0,
+            sync: None,
+        })
         .collect();
     let mut hist: VecDeque<(Instant, u64)> = VecDeque::new();
     let mut disk_warned = false;
@@ -532,8 +644,10 @@ fn main_loop(c: &Loop) -> &'static str {
             // send_blocking reports stalls in up-to-200 ms chunks, so look back a full second; a nearly
             // full channel means the writer is behind and the sensor is about to block.
             let stalled = tr.stall_seen.is_some_and(|t| now.duration_since(t) < Duration::from_secs(1)) || tx.len() >= CHANNEL_CAP * 9 / 10;
-            if let Some(e) = tr.dropout.update(s.id(), now_ns, st.last_rx_ns, stalled) {
-                event(e);
+            for (d, (name, last_rx_ns)) in tr.dropouts.iter_mut().zip(rx_channels(s.id(), st)) {
+                if let Some(e) = d.update(name, now_ns, last_rx_ns, stalled) {
+                    event(e);
+                }
             }
             if s.id() == "hesai" {
                 let name = sync_name(&st.sync);
@@ -546,13 +660,13 @@ fn main_loop(c: &Loop) -> &'static str {
 
         if now >= next_sec {
             next_sec += Duration::from_secs(1);
-            let free = free_bytes(&o.root);
+            let free = rec.map(|r| free_bytes(&r.root));
             let b = bytes.load(Relaxed);
             hist.push_back((now, b));
             if hist.len() > RATE_WINDOW + 1 {
                 hist.pop_front();
             }
-            let eta = eta_full_s(&hist, free, o.min_free_bytes);
+            let eta = rec.zip(free).and_then(|(r, free)| eta_full_s(&hist, free, r.min_free_bytes));
             let status_of = |id: &str| {
                 sensors.iter().position(|s| s.id() == id).map_or(Value::Null, |i| serde_json::to_value(&statuses[i]).unwrap_or(Value::Null))
             };
@@ -562,7 +676,7 @@ fn main_loop(c: &Loop) -> &'static str {
                 tr.stalled_ns_at_status = st.stalled_ns;
                 acc | grew
             });
-            let line = json!({
+            let mut line = json!({
                 "t": now_ns as f64 / 1e9,
                 "hesai": status_of("hesai"),
                 "livox": status_of("livox"),
@@ -570,14 +684,24 @@ fn main_loop(c: &Loop) -> &'static str {
                 "free_bytes": free,
                 "eta_full_s": eta,
                 "stalled": stalled,
+                "tap_dropped": tap_dropped.load(Relaxed),
             });
-            let _ = status.try_send(line.to_string()); // full = printer stuck: drop the line
+            line.as_object_mut().expect("object").extend(meta.as_object().expect("object").clone());
+            let line = line.to_string();
+            if let Some(p) = &o.status_file {
+                // ponytail: written from this loop (a small file; no fsync), so it can't outlive the removal at exit.
+                // A status file on a hung network mount would stall the loop; keep it on a local or runtime dir.
+                let _ = write_atomic(p, line.as_bytes());
+            }
+            let _ = status.try_send(line); // full = printer stuck: drop the line
             for (s, st) in sensors.iter().zip(&statuses).filter(|(s, _)| s.id() == "hesai") {
                 event(ptp_event(s.id(), st, now_ns));
             }
-            if free <= o.min_free_bytes {
-                diag(format_args!("{free} bytes free (minimum {}): stopping", o.min_free_bytes));
-                break "disk_full";
+            if let (Some(r), Some(free)) = (rec, free) {
+                if free <= r.min_free_bytes {
+                    diag(format_args!("{free} bytes free (minimum {}): stopping", r.min_free_bytes));
+                    break "disk_full";
+                }
             }
             if let Some(eta) = eta.filter(|&e| e < DISK_WARN_S && !disk_warned) {
                 disk_warned = true;
@@ -589,8 +713,10 @@ fn main_loop(c: &Loop) -> &'static str {
     };
     let now_ns = now_ns();
     for (s, tr) in sensors.iter().zip(&mut tracks) {
-        if let Some(e) = tr.dropout.close(s.id(), now_ns) {
-            event(e);
+        for (d, (name, _)) in tr.dropouts.iter_mut().zip(rx_channels(s.id(), &s.status())) {
+            if let Some(e) = d.close(name, now_ns) {
+                event(e);
+            }
         }
     }
     reason
@@ -655,6 +781,8 @@ mod tests {
             last_ptp: last_ptp.map(|(s, o)| (s.to_string(), o)),
             errors: 0,
             recent_errors: vec![],
+            points_last_rx_ns: None,
+            imu_last_rx_ns: None,
         }
     }
 

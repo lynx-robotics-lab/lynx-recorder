@@ -198,6 +198,10 @@ fn livox_start_handshake_local() {
     assert!(st.connected && st.loss_exact && st.rcvbuf_actual > 0);
     assert_eq!((st.packets, st.malformed, st.lost), (2, 0, 0));
     assert_eq!(st.sync, SyncState::PtpSynced);
+    // Per-stream receive times, so an IMU-only outage is visible on its own.
+    let (pt, im) = (st.points_last_rx_ns.unwrap(), st.imu_last_rx_ns.unwrap());
+    assert_eq!((pt, im), (got[0].host_rx_ns, got[1].host_rx_ns));
+    assert_eq!(st.last_rx_ns, pt.max(im));
     let m = r.livox.meta();
     assert_eq!(m.id, "livox");
     assert_eq!(m.streams, ["livox_points", "livox_imu"]); // the .rpk stream names

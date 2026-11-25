@@ -3,3 +3,5 @@ pub mod disk;
 pub mod ports;
 pub mod record;
 pub mod replay;
+pub mod status;
+pub mod tap;
