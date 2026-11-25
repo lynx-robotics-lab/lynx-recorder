@@ -73,6 +73,7 @@ trailer: [u64 data_end]   offset just past the last complete record when the ind
   trailer equals the stream's current `data_end`. Otherwise it is rebuilt and rewritten. Live sessions
   never read or write it.
 - A file written before the trailer existed (`32·n` bytes) fails the length check and is rebuilt.
+- For such a session `SessionReader::open` starts the stream scan at the trailer's `data_end` instead of the file start (`StreamReader::open_trusting`), so opening does not read the whole `.rpk`.
 
 ## `session.json`
 

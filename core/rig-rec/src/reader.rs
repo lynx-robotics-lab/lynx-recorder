@@ -1,4 +1,4 @@
-use crate::index::{load_or_build_index_for, IndexEntry};
+use crate::index::{cached_data_end, load_or_build_index_for, IndexEntry};
 use crate::record::{RecHeader, MAGIC};
 use crate::session::Session;
 use crate::streams::stream_by_name;
@@ -39,6 +39,18 @@ pub struct StreamReader {
 
 impl StreamReader {
     pub fn open(path: &Path) -> io::Result<Self> {
+        Self::open_at(path, MAGIC.len() as u64)
+    }
+
+    /// Like `open`, but skips the scan of the first `data_end` bytes: the caller vouches that
+    /// `data_end` is a record boundary (e.g. from an `.idx` trailer). Only MAGIC and
+    /// `MAGIC.len() <= data_end <= file len` are checked; records after it are scanned as usual, so
+    /// `data_end()` may come out larger.
+    pub fn open_trusting(path: &Path, data_end: u64) -> io::Result<Self> {
+        Self::open_at(path, data_end)
+    }
+
+    fn open_at(path: &Path, start: u64) -> io::Result<Self> {
         let f = File::open(path)?;
         if f.metadata()?.len() < MAGIC.len() as u64 {
             return Err(invalid("file shorter than magic"));
@@ -49,7 +61,7 @@ impl StreamReader {
         if map.get(..MAGIC.len()) != Some(&MAGIC[..]) {
             return Err(invalid("bad magic"));
         }
-        let mut end = MAGIC.len();
+        let mut end = usize::try_from(start).ok().filter(|&s| s >= MAGIC.len() && s <= map.len()).ok_or_else(|| invalid("data_end out of range"))?;
         while let Some((h, _)) = parse(&map, end, map.len()) {
             end += HDR + h.len as usize;
         }
@@ -137,7 +149,10 @@ impl SessionReader {
         }
         let mut streams = BTreeMap::new();
         for (name, path, kind) in found {
-            let r = match StreamReader::open(&path) {
+            // Closed session with a trailered .idx: skip the full header scan (7-14 s on 13 GB).
+            let trusted = if session.ended_utc.is_some() { cached_data_end(&path) } else { None };
+            let fast = trusted.and_then(|e| StreamReader::open_trusting(&path, e).ok());
+            let r = match fast.map_or_else(|| StreamReader::open(&path), Ok) {
                 Ok(r) => r,
                 // Discovered file cut short by a crash (e.g. 0 bytes): treat as empty.
                 Err(e) if kind.is_none() && e.kind() == io::ErrorKind::InvalidData => StreamReader::empty()?,

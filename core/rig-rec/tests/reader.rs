@@ -1,5 +1,6 @@
 use chrono::{TimeZone, Utc};
 use rig_rec::{load_hesai_correction, load_or_build_index, RecHeader, SessionReader, SessionWriter, StreamReader, StreamWriter};
+use std::io::Write;
 use std::path::Path;
 
 fn hdr(i: u64, kind: u8) -> RecHeader {
@@ -300,4 +301,82 @@ fn hesai_correction_loads_csv_and_ptc_reply() {
     assert_eq!((c.elevation_deg[0], c.azimuth_deg[0]), (14.999, -1.042));
     std::fs::write(folder.join("hesai_correction.dat"), b"junk").unwrap();
     assert!(SessionReader::open(&folder).unwrap().hesai_correction().is_none());
+}
+
+fn seven_hesai(dir: &Path) -> std::path::PathBuf {
+    let azs = [35000u16, 35800, 200, 35000, 300, 34000, 100];
+    write_stream(dir, "hesai", 0, &azs.iter().map(|&a| hesai_pkt(a)).collect::<Vec<_>>())
+}
+
+#[test]
+fn open_trusting_equals_full_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = seven_hesai(dir.path());
+    let full = StreamReader::open(&p).unwrap();
+    let fast = StreamReader::open_trusting(&p, full.data_end()).unwrap();
+    assert_eq!((fast.data_end(), fast.truncated_bytes()), (full.data_end(), 0));
+    let key = |r: &StreamReader| r.iter().map(|(o, h, p)| (o, h.host_rx_ns, p.to_vec())).collect::<Vec<_>>();
+    assert_eq!(key(&fast), key(&full));
+    // Torn tail after data_end is ignored the same way.
+    std::fs::OpenOptions::new().append(true).open(&p).unwrap().write_all(&[1; 7]).unwrap();
+    let fast = StreamReader::open_trusting(&p, full.data_end()).unwrap();
+    assert_eq!((fast.data_end(), fast.truncated_bytes()), (full.data_end(), 7));
+    assert_eq!(key(&fast), key(&full));
+}
+
+#[test]
+fn open_trusting_scans_appended_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = seven_hesai(dir.path());
+    let full = StreamReader::open(&p).unwrap();
+    let offs: Vec<u64> = full.iter().map(|(o, _, _)| o).collect();
+    let fast = StreamReader::open_trusting(&p, offs[3]).unwrap();
+    assert_eq!(fast.data_end(), full.data_end());
+    assert_eq!(fast.iter().count(), 7);
+    // `iter` still starts at the first record, not at the trusted offset.
+    assert_eq!(fast.iter().next().unwrap().0, offs[0]);
+    // Only MAGIC and the file length are validated.
+    assert!(StreamReader::open_trusting(&p, full.data_end() + 1).is_err());
+    assert!(StreamReader::open_trusting(&p, 3).is_err());
+}
+
+#[test]
+fn closed_session_with_stale_trailer_is_rebuilt() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = closed_hesai_session(dir.path());
+    let idx_path = folder.join("hesai.idx");
+    let good = std::fs::read(&idx_path).unwrap();
+    let offs: Vec<u64> = StreamReader::open(&folder.join("hesai.rpk")).unwrap().iter().map(|(o, _, _)| o).collect();
+    // Trailer names an earlier record boundary: the tail scan finds more records, so the index is stale.
+    let mut stale = good.clone();
+    let n = stale.len();
+    stale[n - 8..].copy_from_slice(&offs[5].to_le_bytes());
+    std::fs::write(&idx_path, &stale).unwrap();
+    let s = SessionReader::open(&folder).unwrap();
+    assert_eq!(s.stream("hesai").unwrap().iter().count(), 7);
+    assert_eq!(s.frame_index("hesai").len(), 4);
+    assert_eq!(std::fs::read(&idx_path).unwrap(), good);
+}
+
+/// Needs a big closed session: `~/LidarRecordings/*_soak30` (13 GB). Run with `--ignored`.
+#[test]
+#[ignore]
+fn open_large_session_fast() {
+    let root = Path::new(&std::env::var("HOME").unwrap()).join("LidarRecordings");
+    let dir = std::fs::read_dir(root)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.to_string_lossy().ends_with("_soak30"))
+        .expect("no *_soak30 session");
+    let open = || {
+        let t = std::time::Instant::now();
+        let s = SessionReader::open(&dir).unwrap();
+        (t.elapsed(), s)
+    };
+    let (first, s) = open(); // may scan and write the .idx files
+    drop(s);
+    let (warm, s) = open();
+    eprintln!("soak30 open: first {first:?}, warm {warm:?}");
+    assert!(s.was_closed_cleanly());
+    assert!(warm < std::time::Duration::from_secs(2), "{warm:?}");
 }
