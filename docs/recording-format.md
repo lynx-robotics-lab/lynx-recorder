@@ -1,0 +1,119 @@
+# Recording format (v1)
+
+`session.json` `format` is 1. No sessions have been released yet, so the changes made in the final review
+(the `.idx` trailer, `final_status`, the `host_rx_ns` event field, the `ptp_status` event, Hesai import
+sync 0) stay in v1. They are listed at the end.
+
+All integers are little-endian. "Host ns" means host `CLOCK_REALTIME` in nanoseconds since the Unix epoch.
+
+## Session folder
+
+```
+<root>/<YYYY-MM-DD_HH-MM-SS>_<name>/    UTC start time
+  session.json           metadata; rewritten atomically (tmp file, fdatasync, rename)
+  hesai.rpk              stream files, one per stream in the table below
+  livox_points.rpk
+  livox_imu.rpk
+  <stream>.idx           frame index cache, rebuilt from the .rpk when missing or stale
+  hesai_correction.dat   Hesai angle-correction CSV read from the lidar over PTC at start
+  hesai_lidar_config.json  Hesai CGI lidar_config at start
+  calibration.json       copy of ~/.config/rigcapture/calibration.json, or `null`
+  events.jsonl           one JSON event per line
+```
+
+Streams (`rig_rec::STREAMS`, the single source for names, kinds and ports):
+
+| name | kind | host UDP port | content |
+|---|---|---|---|
+| `hesai` | 0 | 2368 | raw Pandar40P UDP payloads (1262 or 1266 bytes) |
+| `livox_points` | 1 | 56301 | raw Mid-360 point UDP payloads |
+| `livox_imu` | 2 | 56401 | raw Mid-360 IMU UDP payloads |
+
+## `.rpk` stream file
+
+8 bytes of magic `RIGPK001`, then records:
+
+```
+[u64 host_rx_ns][u64 sensor_ts_ns][u8 sync][u8 kind][u16 len][len bytes payload]
+```
+
+- `host_rx_ns`: kernel receive time (SO_TIMESTAMPNS), host ns.
+- `sensor_ts_ns`: the packet's own timestamp (Hesai: UTC fields plus microseconds; Livox: header
+  timestamp). It is 0 when the packet could not be parsed. Such records are still stored raw.
+- `sync`: 0 unknown, 1 unsynced, 2 PTP. Hesai uses the PTP lock state at receive time. Livox maps
+  `time_type` 1 to 2 and anything else to 1 (`rig_proto::livox_sync_code`). Sessions imported from
+  pcap (`stop_reason` `import`) store Hesai with sync 0, because a capture cannot prove the lidar was
+  locked.
+- `kind`: see the stream table.
+
+Records are flushed and fdatasynced every 0.5 s. A crash loses at most the unflushed tail, and the
+reader ignores a torn final record.
+
+## `.idx` frame index
+
+A cache. One 32-byte entry per frame, then an 8-byte trailer:
+
+```
+entry:   [u64 frame_no][u64 offset][u64 sensor_ts_ns][u64 host_rx_ns]   (offset = record start in the .rpk)
+trailer: [u64 data_end]   offset just past the last complete record when the index was built
+```
+
+- Frames: Hesai splits at the 0° azimuth crossing. Livox points use 100 ms periods of sensor time,
+  skipping records with `sensor_ts_ns` 0. Livox IMU makes one entry every 20 records.
+- It is written to a temp file in the same folder, fdatasynced, then renamed.
+- It is trusted only for a closed session (`ended_utc` set), when its length is `32·n + 8` and its
+  trailer equals the stream's current `data_end`. Otherwise it is rebuilt and rewritten. Live sessions
+  never read or write it.
+- A file written before the trailer existed (`32·n` bytes) fails the length check and is rebuilt.
+
+## `session.json`
+
+| field | meaning |
+|---|---|
+| `format` | 1 |
+| `app_version` | rigd version |
+| `name`, `created_utc`, `ended_utc` | `ended_utc` is null until a clean finish (RFC 3339, ms, UTC) |
+| `stop_reason` | null while recording, then `user` (SIGINT/SIGTERM), `duration` (`--duration` reached), `disk_full` (free space at or below the minimum, or ENOSPC), `error` (other write failure or writer panic), or `import` (made by `rig-pcap2rec`) |
+| `clock_source` | `pc_ptp` |
+| `sensors[]` | `id`, `model`, `ip`, `firmware`, `settings`, `streams` (stream names as in the table) |
+| `streams` | `{name: {file, kind, packets, bytes}}`, filled at finish. An unfinished session has `{}`, and readers then discover `*.rpk` files. |
+| `calibration` | contents of `calibration.json` or null |
+| `notes` | free text, including setup or write failures |
+
+`sensors[].settings` holds the driver's snapshot. For the Hesai that is `lidar_config`, `device_info`,
+`correction_csv`, `meta_errors`, and the configure results `config_before`, `config_after` and
+`configure_errors`. For the Livox it is `acks`, `discovery` and `fw_type`. Both may also have
+`rcvbuf_actual`. At finish rigd adds:
+
+- `final_status`: the sensor's status after it stopped, holding `connected`, `packets`, `malformed`,
+  `lost`, `loss_exact` (true when counted from sequence numbers, false when estimated), `sync`,
+  `last_rx_ns`, `rcvbuf_actual`, `stalled_ns`, `last_ptp`, `errors` and `recent_errors`. `sync` is
+  an object: `{"state": "unknown" | "unsynced" | "ptp_synced"}`, or
+  `{"state": "ptp_locked", "offset_ns": N}`. `last_ptp` is `[state, offset_ns | null]` or null.
+
+## `events.jsonl`
+
+Every event has `event` (its type) and `host_rx_ns` (host ns when it was observed). Events about one
+sensor also have `sensor` (`hesai` or `livox`).
+
+| event | fields | when |
+|---|---|---|
+| `dropout_start` | `sensor`, `host_rx_ns` = last packet's receive time (the recording start when `never_received`), `never_received` (only when true) | nothing from the sensor for more than 250 ms. A sensor that never sends counts from the recording start, after a further 1 s grace, with `never_received: true`. Not raised while the sensor is blocked on our own backlog. |
+| `dropout_end` | `sensor`, `host_rx_ns`, `gap_ms`, `open` (only when true) | the next packet arrives, or at stop for an outage still open (`open: true`, `gap_ms` measured to the stop) |
+| `sync_change` | `sensor: "hesai"`, `state`: `unknown`, `unsynced` or `ptp_locked` | the Hesai lock state changes. It is locked when the CGI reports Tracking with \|offset\| < 10 µs held for 5 s. |
+| `sync_change` | `sensor: "livox"`, `state`: `ptp` or `unsynced`, `time_type` (raw header value) | the Livox `time_type` changes, including at the first packet |
+| `ptp_status` | `sensor: "hesai"`, `state` (raw CGI state, e.g. `Tracking`), `offset_ns` (null when the CGI gives none) | every second, whatever the lock state. Both fields are null when there is no reading (CGI unreachable, not polled yet, or a replay source). |
+| `disk_warning` | `free_bytes`, `eta_full_s` | once, when the write rate predicts the disk stop within 30 minutes |
+
+## Changes made in the final review (still v1)
+
+- `.idx` gained the 8-byte `data_end` trailer and atomic writes. Older 32·n-byte files are rebuilt.
+- Events use `host_rx_ns` everywhere. rigd used to write `host_ns`.
+- `ptp_offset` (logged only while locked) became `ptp_status` (every second, any state).
+- Livox `sync_change` gained `state`.
+- `dropout_start` can carry `never_received`.
+- `sensors[].settings.final_status` was added.
+- `SyncState` is serialized as a tagged object.
+- Hesai records imported from pcap use sync 0 (they used to be 2).
+- `sensors[].streams` reports stream (file) names as recorded. The drivers used to report
+  `hesai_point` or `livox_point`.
