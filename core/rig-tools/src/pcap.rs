@@ -79,6 +79,8 @@ pub fn for_each_udp(path: &Path, mut f: impl FnMut(UdpDatagram)) -> io::Result<P
     if u32::from_le_bytes(gh[20..24].try_into().unwrap()) != 1 {
         return Err(bad("pcap linktype is not Ethernet"));
     }
+    // Reject absurd lengths (corrupt header): bounded by the file's snaplen, with a floor for bogus snaplen values.
+    let max_incl = (u32::from_le_bytes(gh[16..20].try_into().unwrap()) as u64).max(262_144);
     let mut st = PcapStats::default();
     let mut buf = Vec::new();
     loop {
@@ -91,7 +93,10 @@ pub fn for_each_udp(path: &Path, mut f: impl FnMut(UdpDatagram)) -> io::Result<P
         let sec = u32::from_le_bytes(rh[0..4].try_into().unwrap()) as u64;
         let frac = u32::from_le_bytes(rh[4..8].try_into().unwrap()) as u64;
         let incl = u32::from_le_bytes(rh[8..12].try_into().unwrap()) as u64;
-        // `take` instead of a pre-sized buffer: a corrupt length can't trigger a huge allocation.
+        if incl > max_incl {
+            return Err(bad("pcap record length exceeds snaplen (corrupt file?)"));
+        }
+        // `incl` is bounded above, so a corrupt length cannot buffer more than max(snaplen, 256 KiB).
         buf.clear();
         if (&mut r).take(incl).read_to_end(&mut buf)? as u64 != incl {
             break;

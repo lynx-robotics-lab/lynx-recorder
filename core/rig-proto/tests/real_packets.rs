@@ -53,6 +53,7 @@ fn real_livox_points_parse() {
     let p = parse_livox(LIVOX_PTS).unwrap();
     assert_eq!((p.data_type, p.time_type), (1, 1));
     assert!(p.dot_num > 0);
+    assert!((DAY_START_NS..DAY_END_NS).contains(&p.sensor_ts_ns), "ts {}", p.sensor_ts_ns);
     let mut pts = Vec::new();
     decode_livox_points(&p, &mut pts);
     assert!(!pts.is_empty());
@@ -64,7 +65,10 @@ fn real_livox_points_parse() {
 
 #[test]
 fn real_livox_imu_parses() {
-    let s = decode_livox_imu(&parse_livox(LIVOX_IMU).unwrap()).unwrap();
+    let p = parse_livox(LIVOX_IMU).unwrap();
+    assert_eq!(p.data_type, 0);
+    assert!((DAY_START_NS..DAY_END_NS).contains(&p.sensor_ts_ns), "ts {}", p.sensor_ts_ns);
+    let s = decode_livox_imu(&p).unwrap();
     let g = (s.acc[0] * s.acc[0] + s.acc[1] * s.acc[1] + s.acc[2] * s.acc[2]).sqrt();
     assert!((0.8..=1.2).contains(&g), "|acc| {g}");
 }

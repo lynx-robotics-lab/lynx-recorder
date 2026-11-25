@@ -124,14 +124,16 @@ fn pcap_edge_cases() {
         (6, 0, eth_udp(false, 5, 0, 6, 0x0800, 1, &[])),       // TCP
         (7, 0, eth_udp(false, 5, 0, 17, 0x86dd, 1, &[])),      // not IPv4
         (8, 0, vec![0; 20]),                                   // truncated frame
+        (9, 0, { let mut f = eth_udp(false, 5, 0, 17, 0x0800, 2368, &[7; 10]); f.truncate(f.len() - 4); f }), // udp_len > captured (snaplen cut)
+        (10, 0, { let mut f = eth_udp(false, 5, 0, 17, 0x0800, 2368, &[5, 6]); f.extend([0; 6]); f }), // Ethernet padding
     ];
     // nanosecond magic: fraction is ns
     std::fs::write(&p, pcap_bytes([0x4d, 0x3c, 0xb2, 0xa1], 1, &recs)).unwrap();
     let mut got = Vec::new();
     let st = for_each_udp(&p, |d| got.push(d)).unwrap();
-    assert_eq!((st.frames, st.udp, st.skipped), (8, 3, 5));
+    assert_eq!((st.frames, st.udp, st.skipped), (10, 4, 6));
     assert_eq!(got[0].ts_ns, 1_000_000_500);
-    assert_eq!(got.iter().map(|d| d.payload.clone()).collect::<Vec<_>>(), vec![vec![9, 9]; 3]);
+    assert_eq!(got.iter().map(|d| d.payload.clone()).collect::<Vec<_>>(), vec![vec![9, 9], vec![9, 9], vec![9, 9], vec![5, 6]]);
     assert_eq!((got[0].src, got[0].src_port, got[0].dst_port), (Ipv4Addr::new(10, 0, 0, 7), 4000, 2368));
 
     // microsecond magic
@@ -145,6 +147,23 @@ fn pcap_edge_cases() {
     // bad magic
     std::fs::write(&p, pcap_bytes([1, 2, 3, 4], 1, &recs[..1])).unwrap();
     assert_eq!(read_pcap(&p).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+}
+
+#[test]
+fn pcap_rejects_oversized_record_len() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("o.pcap");
+    let good = eth_udp(false, 5, 0, 17, 0x0800, 2368, &[1; 10]);
+    let mut b = pcap_bytes([0xd4, 0xc3, 0xb2, 0xa1], 1, &[(1, 0, good.clone())]);
+    b.extend([2, 0, 0, 0, 0, 0, 0, 0]);
+    b.extend(0x7fff_ffffu32.to_le_bytes());
+    b.extend(0x7fff_ffffu32.to_le_bytes());
+    b.extend(vec![0u8; 1000]); // far fewer bytes than the claimed length
+    std::fs::write(&p, &b).unwrap();
+    let mut got = 0;
+    let e = for_each_udp(&p, |_| got += 1).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(got, 1);
 }
 
 #[test]
