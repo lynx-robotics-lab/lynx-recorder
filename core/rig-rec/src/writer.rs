@@ -100,12 +100,15 @@ impl SessionWriter {
         fs::write(p, bytes)
     }
 
+    /// Attempts every stream even after a failure; returns the first error.
     fn flush_all(&mut self) -> io::Result<()> {
+        let mut first = Ok(());
         for (_, s) in self.streams.values_mut() {
-            s.flush_sync()?;
+            let r = s.flush_sync();
+            first = first.and(r);
         }
-        self.events.flush()?;
-        self.events.get_ref().sync_data()
+        let r = self.events.flush().and_then(|_| self.events.get_ref().sync_data());
+        first.and(r)
     }
 
     /// Flush everything if at least 500 ms have passed since the last flush.
@@ -118,7 +121,8 @@ impl SessionWriter {
     }
 
     pub fn finish(mut self, stop_reason: &str, now_utc: DateTime<Utc>) -> io::Result<PathBuf> {
-        self.flush_all()?;
+        // Always write session.json (stop_reason matters most when the flush failed).
+        let flushed = self.flush_all();
         self.session.streams = self
             .streams
             .iter()
@@ -129,7 +133,32 @@ impl SessionWriter {
             .collect();
         self.session.ended_utc = Some(ts(now_utc));
         self.session.stop_reason = Some(stop_reason.to_string());
-        self.write_session()?;
-        Ok(self.dir)
+        let written = self.write_session();
+        flushed.and(written).map(|_| self.dir)
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    #[test]
+    fn finish_writes_session_even_if_flush_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = Utc.with_ymd_and_hms(2026, 11, 25, 14, 30, 2).unwrap();
+        let mut w = SessionWriter::create(dir.path(), "t", t).unwrap();
+        let folder = dir.path().join("2026-11-25_14-30-02_t");
+        // Real failure: /dev/full-backed stream; the buffered append succeeds, the flush gets ENOSPC.
+        let mut bad = StreamWriter::full_for_test();
+        let h = crate::RecHeader { host_rx_ns: 0, sensor_ts_ns: 0, sync: 0, kind: 0, len: 0 };
+        bad.append(h, &[1]).unwrap();
+        w.streams.insert("bad".into(), (0, bad));
+        let e = w.finish("disk_full", t).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(28));
+        let j: serde_json::Value =
+            serde_json::from_slice(&fs::read(folder.join("session.json")).unwrap()).unwrap();
+        assert_eq!(j["stop_reason"], "disk_full");
+        assert!(j["ended_utc"].is_string());
     }
 }

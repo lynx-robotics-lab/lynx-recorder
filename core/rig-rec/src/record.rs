@@ -22,39 +22,67 @@ pub struct StreamWriter {
     w: BufWriter<File>,
     packets: u64,
     bytes: u64,
+    /// Set on the first I/O error; the stream then stops at the last good record.
+    failed: bool,
+}
+
+fn poisoned() -> io::Error {
+    io::Error::other("stream writer failed earlier")
 }
 
 impl StreamWriter {
     /// Fails if `path` already exists.
     pub fn create(path: &Path) -> io::Result<Self> {
         let f = OpenOptions::new().write(true).create_new(true).open(path)?;
-        let mut w = BufWriter::with_capacity(1 << 20, f);
+        Self::from_file(f, 1 << 20)
+    }
+
+    /// Test-only: a stream whose every real write fails with ENOSPC.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn full_for_test() -> Self {
+        let f = OpenOptions::new().write(true).open("/dev/full").unwrap();
+        Self::from_file(f, 1 << 20).unwrap()
+    }
+
+    fn from_file(f: File, cap: usize) -> io::Result<Self> {
+        let mut w = BufWriter::with_capacity(cap, f);
         w.write_all(MAGIC)?;
-        Ok(Self { w, packets: 0, bytes: MAGIC.len() as u64 })
+        Ok(Self { w, packets: 0, bytes: MAGIC.len() as u64, failed: false })
     }
 
     /// Returns the byte offset of the record's header in the file.
     pub fn append(&mut self, h: RecHeader, payload: &[u8]) -> io::Result<u64> {
         let len = u16::try_from(payload.len())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "payload exceeds u16::MAX"))?;
-        let mut hdr = [0u8; 20];
-        hdr[0..8].copy_from_slice(&h.host_rx_ns.to_le_bytes());
-        hdr[8..16].copy_from_slice(&h.sensor_ts_ns.to_le_bytes());
-        hdr[16] = h.sync;
-        hdr[17] = h.kind;
-        hdr[18..20].copy_from_slice(&len.to_le_bytes());
+        if self.failed {
+            return Err(poisoned());
+        }
+        // One buffer, one write_all: a failure can't leave an orphan header between records.
+        let mut rec = Vec::with_capacity(20 + payload.len());
+        rec.extend_from_slice(&h.host_rx_ns.to_le_bytes());
+        rec.extend_from_slice(&h.sensor_ts_ns.to_le_bytes());
+        rec.push(h.sync);
+        rec.push(h.kind);
+        rec.extend_from_slice(&len.to_le_bytes());
+        rec.extend_from_slice(payload);
         let off = self.bytes;
-        self.w.write_all(&hdr)?;
-        self.w.write_all(payload)?;
+        if let Err(e) = self.w.write_all(&rec) {
+            self.failed = true;
+            return Err(e);
+        }
         self.packets += 1;
-        self.bytes += 20 + payload.len() as u64;
+        self.bytes += rec.len() as u64;
         Ok(off)
     }
 
     /// Flush the buffer and `fdatasync` the file.
     pub fn flush_sync(&mut self) -> io::Result<()> {
-        self.w.flush()?;
-        self.w.get_ref().sync_data()
+        if self.failed {
+            return Err(poisoned());
+        }
+        let r = self.w.flush().and_then(|_| self.w.get_ref().sync_data());
+        self.failed = r.is_err();
+        r
     }
 
     pub fn packets(&self) -> u64 {
@@ -64,5 +92,26 @@ impl StreamWriter {
     /// File size including `MAGIC` (buffered bytes included).
     pub fn bytes(&self) -> u64 {
         self.bytes
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn append_after_failure_is_rejected() {
+        let f = OpenOptions::new().write(true).open("/dev/full").unwrap();
+        // tiny buffer: MAGIC stays buffered, the first record forces a real write
+        let mut w = StreamWriter::from_file(f, 16).unwrap();
+        let h = RecHeader { host_rx_ns: 1, sensor_ts_ns: 2, sync: 0, kind: 0, len: 0 };
+        
+        let e = w.append(h, &[1, 2, 3]).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(28)); // ENOSPC
+        assert_eq!((w.packets(), w.bytes()), (0, 8));
+        let e = w.append(h, &[1]).unwrap_err();
+        assert_eq!(e.to_string(), "stream writer failed earlier");
+        assert_eq!(w.flush_sync().unwrap_err().to_string(), "stream writer failed earlier");
+        assert_eq!(w.packets(), 0);
     }
 }
