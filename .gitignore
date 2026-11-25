@@ -1,0 +1,5 @@
+target/
+*.pcap
+fixtures/raw/
+.superpowers/
+__pycache__/
