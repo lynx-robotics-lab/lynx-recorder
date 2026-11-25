@@ -187,6 +187,7 @@ fn livox_start_handshake_local() {
     let acks = m.settings["acks"].as_array().unwrap();
     assert_eq!(acks.len(), 7);
     assert!(acks.iter().all(|a| a["ret_code"] == 0));
+    assert_eq!(m.settings["fw_type"], 1); // carried by the captured query ack
     r.livox.stop();
     assert!(!r.livox.status().connected);
 }

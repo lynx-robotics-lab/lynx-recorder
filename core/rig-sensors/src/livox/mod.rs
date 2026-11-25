@@ -27,6 +27,7 @@ const IMU_RCVBUF: usize = 4 << 20;
 /// Lidar-side ports the SDK announces for each stream (lidar source ports).
 const LIDAR_POINT_PORT: u16 = 56300;
 const LIDAR_IMU_PORT: u16 = 56400;
+// Announced to mirror the SDK, but never bound: the lidar's state-info pushes to this port are ignored.
 const STATE_HOST_PORT: u16 = 56201;
 const LIDAR_STATE_PORT: u16 = 56200;
 const ACK_RETRIES: u32 = 3;
@@ -231,8 +232,8 @@ impl Livox {
                 bail!("lidar rejected {} (ret_code {ret})", req.name);
             }
             let mut r = json!({"name": req.name, "ret_code": ret});
-            if req.cmd_id == CMD_QUERY && ack.data.len() >= 9 && u16::from_le_bytes([ack.data[3], ack.data[4]]) == KEY_FW_TYPE {
-                r["fw_type"] = json!(ack.data[8]);
+            if let Some(v) = (req.cmd_id == CMD_QUERY).then(|| ack_kv(&ack.data, KEY_FW_TYPE)).flatten() {
+                r["fw_type"] = json!(v.first());
             }
             results.push(r);
         }
@@ -352,6 +353,20 @@ impl Drop for Livox {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// Value of `key` in a query ack: ret_code u8, key_num u16, then (key u16, len u16, value)...
+fn ack_kv(data: &[u8], key: u16) -> Option<&[u8]> {
+    let mut rest = data.get(3..)?;
+    for _ in 0..u16::from_le_bytes([data[1], data[2]]) {
+        let len = u16::from_le_bytes([*rest.get(2)?, *rest.get(3)?]) as usize;
+        let value = rest.get(4..4 + len)?;
+        if u16::from_le_bytes([rest[0], rest[1]]) == key {
+            return Some(value);
+        }
+        rest = &rest[4 + len..];
+    }
+    None
 }
 
 /// The `fw_type` the lidar reported in its query ack, if any.
