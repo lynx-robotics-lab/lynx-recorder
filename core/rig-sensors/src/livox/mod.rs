@@ -197,49 +197,91 @@ const SYNC_WINDOW_NS: u64 = 200_000_000;
 /// ... or at once for a single packet whose clock is further than this from the host.
 const SYNC_HARD_NS: u64 = 2 * LIVOX_SYNC_TOLERANCE_NS;
 
-/// Debounces the per-packet sync code into the reported state behind the status and `sync_change`
-/// events. Asymmetric on purpose: never claim PTP longer than needed, so downgrades are fast and
-/// upgrades slow. Per-packet codes in the recording are exact and authoritative; this state can
-/// transiently disagree with them.
+/// One stream's (points or IMU) recent packets.
 #[derive(Default)]
-struct SyncTrack {
-    /// Reported sync code (1/2); `None` before the first packet.
-    state: Option<u8>,
+struct StreamWindow {
     /// `(host_rx_ns, unsynced)` of the packets in the last [`SYNC_WINDOW_NS`], and how many are unsynced.
     window: std::collections::VecDeque<(u64, bool)>,
     bad: usize,
     /// Start of the current run of all-synced packets.
     good_since: Option<u64>,
+    /// Receive time of the latest packet; `None` until the stream has been seen.
+    last: Option<u64>,
 }
 
-impl SyncTrack {
-    /// Feed one packet: its record sync `code`, receive time and `offset_ns` (sensor - host, `None`
-    /// without a sensor timestamp). `Some(new_state)` when the reported state changes; the first
-    /// packet sets it at once.
-    fn observe(&mut self, code: u8, host_rx_ns: u64, offset_ns: Option<i128>) -> Option<u8> {
-        let bad = code != 2;
+impl StreamWindow {
+    fn push(&mut self, host_rx_ns: u64, bad: bool) {
         self.window.push_back((host_rx_ns, bad));
         self.bad += bad as usize;
+        self.good_since = if bad { None } else { self.good_since.or(Some(host_rx_ns)) };
+        self.last = Some(self.last.map_or(host_rx_ns, |l| l.max(host_rx_ns)));
+    }
+
+    /// Drop packets older than the window relative to `now`.
+    fn prune(&mut self, now: u64) {
         while let Some(&(t, b)) = self.window.front() {
-            if host_rx_ns.saturating_sub(t) <= SYNC_WINDOW_NS {
+            if now.saturating_sub(t) <= SYNC_WINDOW_NS {
                 break;
             }
             self.bad -= b as usize;
             self.window.pop_front();
         }
-        self.good_since = if bad { None } else { self.good_since.or(Some(host_rx_ns)) };
+    }
 
+    /// More than half of the window is unsynced.
+    fn mostly_bad(&self) -> bool {
+        self.bad * 2 > self.window.len()
+    }
+
+    /// Seen within the last upgrade period; a silent stream does not hold the other back forever.
+    fn active(&self, now: u64) -> bool {
+        self.last.is_some_and(|l| now.saturating_sub(l) <= SYNC_UPGRADE_NS)
+    }
+
+    fn good_for_upgrade(&self, now: u64) -> bool {
+        self.good_since.is_some_and(|t| now.saturating_sub(t) >= SYNC_UPGRADE_NS)
+    }
+}
+
+/// Debounces the per-packet sync code into the reported state behind the status and `sync_change`
+/// events. Asymmetric on purpose: never claim PTP longer than needed, so downgrades are fast and
+/// upgrades slow. One window per stream (points, IMU), so a busy stream cannot outvote a drifting
+/// one. Per-packet codes in the recording are exact and authoritative; this state can transiently
+/// disagree with them. All time math saturates: packets from the two threads can arrive slightly
+/// out of stamp order, and the clock can step back.
+#[derive(Default)]
+struct SyncTrack {
+    /// Reported sync code (1/2); `None` before the first packet.
+    state: Option<u8>,
+    streams: [StreamWindow; 2],
+}
+
+impl SyncTrack {
+    /// Feed one packet of `stream` (0 points, 1 IMU): its record sync `code`, receive time and
+    /// `offset_ns` (sensor - host, `None` without a sensor timestamp). `Some(new_state)` when the
+    /// reported state changes; the first packet sets it at once.
+    ///
+    /// Downgrade: either stream has more than half its window unsynced, or this packet is more than
+    /// 20 ms off. Upgrade: every active stream has been all-synced for 1 s.
+    fn observe(&mut self, stream: usize, code: u8, host_rx_ns: u64, offset_ns: Option<i128>) -> Option<u8> {
+        self.streams[stream].push(host_rx_ns, code != 2);
+        for w in &mut self.streams {
+            w.prune(host_rx_ns);
+        }
+        let hard = offset_ns.is_some_and(|o| o.unsigned_abs() > SYNC_HARD_NS as u128);
         let next = match self.state {
             None => code,
-            Some(2) if offset_ns.is_some_and(|o| o.unsigned_abs() > SYNC_HARD_NS as u128) || self.bad * 2 > self.window.len() => 1,
-            Some(1) if self.good_since.is_some_and(|t| host_rx_ns - t >= SYNC_UPGRADE_NS) => 2,
+            Some(2) if hard || self.streams.iter().any(StreamWindow::mostly_bad) => 1,
+            Some(1) if self.streams.iter().filter(|w| w.active(host_rx_ns)).all(|w| w.good_for_upgrade(host_rx_ns)) => 2,
             Some(s) => s,
         };
         if self.state == Some(next) {
             return None;
         }
         self.state = Some(next);
-        self.good_since = None;
+        for w in &mut self.streams {
+            w.good_since = None;
+        }
         Some(next)
     }
 }
@@ -492,7 +534,7 @@ fn recv_loop(sock: UdpSocket, tx: Sender<RawPacket>, sh: Arc<Shared>, kind: u8) 
                 sh.lost[(kind == KIND_LIVOX_IMU) as usize].store(loss.lost, Relaxed);
                 let sync = livox_sync_code(p.time_type, p.sensor_ts_ns, host_rx_ns);
                 let offset_ns = (p.sensor_ts_ns != 0).then(|| p.sensor_ts_ns as i128 - host_rx_ns as i128);
-                if let Some(new) = lock(&sh.track).observe(sync, host_rx_ns, offset_ns) {
+                if let Some(new) = lock(&sh.track).observe((kind == KIND_LIVOX_IMU) as usize, sync, host_rx_ns, offset_ns) {
                     sh.sync.store(new as i32, Relaxed);
                     let state = if new == 2 { "ptp" } else { "unsynced" };
                     let offset_ms = offset_ns.map(|o| o as f64 / 1e6); // null without a sensor timestamp
@@ -534,7 +576,7 @@ mod tests {
         for (i, ms) in (from_ms..=to_ms).step_by(step_ms as usize).enumerate() {
             let b = bad(i as u64);
             let (code, off) = if b { (1, 11 * MS as i128) } else { (2, -(12 * MS as i128) / 10) };
-            if let Some(s) = t.observe(code, T0 + ms * MS, Some(off)) {
+            if let Some(s) = t.observe(0, code, T0 + ms * MS, Some(off)) {
                 out.push((ms, s));
             }
         }
@@ -544,8 +586,8 @@ mod tests {
     #[test]
     fn drifted_first_packet_reports_unsynced_at_once() {
         let mut t = SyncTrack::default();
-        assert_eq!(t.observe(1, T0, Some(-43 * MS as i128)), Some(1));
-        assert_eq!(t.observe(1, T0 + MS, Some(-43 * MS as i128)), None);
+        assert_eq!(t.observe(0, 1, T0, Some(-43 * MS as i128)), Some(1));
+        assert_eq!(t.observe(0, 1, T0 + MS, Some(-43 * MS as i128)), None);
     }
 
     #[test]
@@ -593,12 +635,91 @@ mod tests {
     fn hard_downgrade_on_one_packet_beyond_twice_tolerance() {
         let mut t = SyncTrack::default();
         run(&mut t, 0, 1000, 1, |_| false);
-        assert_eq!(t.observe(1, T0 + 1001 * MS, Some(15 * MS as i128)), None); // unsynced but within 20 ms: window rule only
-        assert_eq!(t.observe(2, T0 + 1002 * MS, Some(-(MS as i128))), None);
-        assert_eq!(t.observe(1, T0 + 1003 * MS, Some(-21 * MS as i128)), Some(1));
+        assert_eq!(t.observe(0, 1, T0 + 1001 * MS, Some(15 * MS as i128)), None); // unsynced but within 20 ms: window rule only
+        assert_eq!(t.observe(0, 2, T0 + 1002 * MS, Some(-(MS as i128))), None);
+        assert_eq!(t.observe(0, 1, T0 + 1003 * MS, Some(-21 * MS as i128)), Some(1));
         // A missing sensor timestamp is not "far": the window decides.
         let mut u = SyncTrack::default();
         run(&mut u, 0, 1000, 1, |_| false);
-        assert_eq!(u.observe(1, T0 + 1001 * MS, None), None);
+        assert_eq!(u.observe(0, 1, T0 + 1001 * MS, None), None);
+    }
+
+    #[test]
+    fn out_of_order_stamps_do_not_upgrade() {
+        // Points and IMU threads can reach `observe` slightly out of stamp order (or the clock steps back).
+        let mut t = SyncTrack::default();
+        assert_eq!(t.observe(0, 1, T0, Some(11 * MS as i128)), Some(1));
+        assert_eq!(t.observe(0, 2, T0 + 1000 * MS, Some(0)), None); // good_since = 1000 ms
+        assert_eq!(t.observe(0, 2, T0 + 999 * MS, Some(0)), None); // earlier stamp: no underflow, no upgrade
+        assert_eq!(t.observe(0, 2, T0 + 500 * MS, Some(0)), None); // clock stepped well back
+        assert_eq!(t.state, Some(1));
+        assert_eq!(t.observe(0, 2, T0 + 2000 * MS, Some(0)), Some(2)); // the real 1 s hold still completes
+    }
+
+    /// Feeds `stream` one packet per ms over `[from_ms, to_ms]`, bad = unsynced at +11 ms.
+    fn run_stream(t: &mut SyncTrack, stream: usize, from_ms: u64, to_ms: u64, bad: bool) -> Vec<(u64, u8)> {
+        let (code, off) = if bad { (1, 11 * MS as i128) } else { (2, -(12 * MS as i128) / 10) };
+        (from_ms..=to_ms).filter_map(|ms| t.observe(stream, code, T0 + ms * MS, Some(off)).map(|s| (ms, s))).collect()
+    }
+
+    #[test]
+    fn imu_only_drift_downgrades_despite_busy_points_stream() {
+        let mut t = SyncTrack::default();
+        // Points are 5x as frequent as IMU packets; a packet-weighted single window would stay below 50% bad.
+        for ms in 0..=1000u64 {
+            for _ in 0..5 {
+                t.observe(0, 2, T0 + ms * MS, Some(0));
+            }
+            if ms % 5 == 0 {
+                t.observe(1, 2, T0 + ms * MS, Some(0));
+            }
+        }
+        assert_eq!(t.state, Some(2));
+        let mut down = None;
+        for ms in 1001..=1400u64 {
+            for _ in 0..5 {
+                t.observe(0, 2, T0 + ms * MS, Some(0));
+            }
+            if ms % 5 == 0 {
+                if let Some(s) = t.observe(1, 1, T0 + ms * MS, Some(11 * MS as i128)) {
+                    down.get_or_insert((ms, s));
+                }
+            }
+        }
+        let (ms, s) = down.expect("IMU-only drift must downgrade");
+        assert_eq!(s, 1);
+        assert!(ms <= 1000 + SYNC_WINDOW_NS / MS + 5, "{ms}");
+    }
+
+    #[test]
+    fn upgrade_needs_both_streams_good_for_one_second() {
+        let mut t = SyncTrack::default();
+        run_stream(&mut t, 0, 0, 10, true);
+        run_stream(&mut t, 1, 0, 10, true);
+        assert_eq!(t.state, Some(1));
+        // Points are good for 2 s, IMU keeps flapping bad: no upgrade.
+        for ms in 11..=2000u64 {
+            assert_eq!(t.observe(0, 2, T0 + ms * MS, Some(0)), None);
+            if ms % 100 == 0 {
+                assert_eq!(t.observe(1, 1, T0 + ms * MS, Some(11 * MS as i128)), None);
+            }
+        }
+        // IMU good from 2001 ms: both streams good for 1 s only at 3001 ms.
+        let mut up = None;
+        for ms in 2001..=4000u64 {
+            for stream in [0, 1] {
+                if let Some(s) = t.observe(stream, 2, T0 + ms * MS, Some(0)) {
+                    up.get_or_insert((ms, s));
+                }
+            }
+        }
+        assert_eq!(up, Some((3001, 2)));
+    }
+
+    #[test]
+    fn single_stream_seen_can_upgrade() {
+        let mut t = SyncTrack::default();
+        run_stream(&mut t, 0, 0, 10, true);
+        assert_eq!(run_stream(&mut t, 0, 11, 2000, false), [(1011, 2)]);
     }
 }
