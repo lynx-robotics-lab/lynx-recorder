@@ -256,6 +256,7 @@ fn record(o: &Live, rec: Option<&Opts>, files: &RunFiles) -> Result<i32> {
             w.session.notes = format!("setup failed: {e}");
             let reason = io_stop_reason(&e);
             diag(format_args!("session setup failed: {e}"));
+            files.note("stop_reason", json!(reason));
             let ok = finish(w, reason);
             return Ok(final_exit(reason, ok));
         }
@@ -263,6 +264,7 @@ fn record(o: &Live, rec: Option<&Opts>, files: &RunFiles) -> Result<i32> {
     }
     // The folder SessionWriter::create made (it has no accessor): `<root>/<UTC start>_<name>`.
     let session_dir = rec.map(|r| r.root.join(format!("{}_{}", started.format("%Y-%m-%d_%H-%M-%S"), r.name)));
+    files.note("session_dir", json!(session_dir));
     let meta = json!({
         "pid": std::process::id(),
         "mode": if rec.is_some() { "record" } else { "preview" },
@@ -302,7 +304,12 @@ fn record(o: &Live, rec: Option<&Opts>, files: &RunFiles) -> Result<i32> {
         bytes: &bytes,
     };
     let reason = main_loop(&ctx);
+    let mut stopping = ctx.meta;
     drop(status_tx);
+    files.note("stop_reason", json!(reason));
+    stopping["state"] = json!("stopping");
+    stopping["stop_reason"] = json!(reason);
+    files.write_status(&stopping.to_string());
 
     // Stop order: sensors (join), forward their last events, close the channel, drain it in the writer, finish.
     for s in sensors.iter_mut() {
@@ -343,6 +350,7 @@ fn record(o: &Live, rec: Option<&Opts>, files: &RunFiles) -> Result<i32> {
             io_stop_reason(&e)
         }
     };
+    files.note("stop_reason", json!(reason));
     let ok = finish(w, reason);
     Ok(final_exit(reason, ok))
 }

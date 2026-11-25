@@ -133,19 +133,26 @@ pid and correction files below. Its status lines have `"mode": "preview"`, `byte
 ### Status line and `--status-file`
 
 Every second rigd prints one JSON line on stdout. With `--status-file <path>` it also writes the
-same JSON to `<path>` (written to `<path>.tmp` in the same folder, then renamed, so a reader never
-sees a torn file). The file's `state` field goes through:
+same JSON to `<path>` (written to `<path>.<pid>.tmp` in the same folder, then renamed, so a reader
+never sees a torn file). The file's `state` field goes through:
 
 - `starting`: written right after argument parsing, before the port check, configure and discovery.
   It holds only `state`, `pid` and `mode` until the sensors have started (this can take seconds).
 - `running`: the full status below, every second.
+- `stopping`: written once when a stop begins (signal, `--duration`, disk full, writer error), before
+  the sensors are stopped and the session is finalized. It holds `pid`, `mode`, `session_dir`,
+  `started_utc`, `hesai_correction` and `stop_reason` (the reason so far, as in `session.json`).
 - At exit 0 (normal end, `--duration`, SIGINT/SIGTERM, Ctrl+C during setup) the file is removed.
 - At any other exit code (port busy, sensor failure, disk full, error) it is rewritten as
   `{"state": "failed", "pid", "mode", "exit_code": N, "error": "..."}` and kept for the UI. `error` holds
-  the last few diagnostics joined with `; ` (for exit 2, the port holders).
+  the last few diagnostics joined with `; ` (for exit 2, the port holders), or `exit N` when there
+  were none. When a session had been created, it also has `session_dir`, and `stop_reason` once known
+  (e.g. `disk_full`), so the UI can find the session.
 
-The file is only removed while it still names this pid, so a second rigd sharing the paths cannot
-delete the running one's file. A SIGKILL leaves the file behind, so check that `pid` is alive. The
+The file is only removed while it still names this pid. If at start the status file names another
+rigd that is still running (`/proc/<pid>/comm` is `rigd`), this rigd never writes or removes it: no
+`starting`, no status lines, no `failed`, and no correction file (`hesai_correction` null). It reports
+that on stderr and keeps running or exits on its own; its exit code is the only signal. A SIGKILL leaves the file behind, so check that `pid` is alive. The
 first failure to write the file is reported on stderr; later ones are silent.
 
 | field | meaning |
@@ -162,7 +169,7 @@ first failure to write the file is reported on stderr; later ones are silent.
 | `mode` | `record` or `preview` |
 | `session_dir` | the session folder being written, null in preview |
 | `started_utc` | when sensors were up and the session (or preview) started, RFC 3339 ms UTC |
-| `hesai_correction` | path of `hesai_correction.csv` (below), or null without a Hesai, a status file, or a correction |
+| `hesai_correction` | absolute path of `hesai_correction.csv` (below), or null without a Hesai, a status file of its own, or a correction |
 
 With `--status-file`, once the sensors have started rigd writes the Hesai angle-correction CSV it read
 (over PTC; with `--replay-correction` for a replay) to `hesai_correction.csv` in the status file's

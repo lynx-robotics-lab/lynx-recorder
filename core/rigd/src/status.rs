@@ -1,29 +1,38 @@
 //! `--pid-file` and `--status-file`: files rigd owns while it runs.
-use serde_json::{json, Value};
-use std::cell::Cell;
+use serde_json::{json, Map, Value};
+use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 
+/// `<path>.<pid>.tmp`: per process, so two rigds writing the same path never interleave a temp file.
 fn tmp_of(p: &Path) -> PathBuf {
     let mut s = OsString::from(p.as_os_str());
-    s.push(".tmp");
+    s.push(format!(".{}.tmp", std::process::id()));
     s.into()
 }
 
-/// Write `<path>.tmp` in the same folder, then rename: a reader sees the old or the new file, never a
-/// torn one. No fsync: the content is only meaningful while rigd runs, and an fsync on the recording
+/// Write the temp file in the same folder, then rename: a reader sees the old or the new file, never
+/// a torn one. No fsync: the content is only meaningful while rigd runs, and an fsync on the recording
 /// disk could stall the control loop.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let tmp = tmp_of(path);
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)
+    std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path)).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+/// A live rigd other than us: `/proc/<pid>` exists and its command is rigd (not a reused pid).
+fn other_rigd_alive(pid: u64) -> bool {
+    pid != u64::from(std::process::id()) && std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|c| c.trim() == "rigd")
 }
 
 /// The pid and status files.
 ///
 /// - The status file says `"state": "starting"` from creation until the main loop's first line
-///   (`running`). A failed run ([`RunFiles::fail`]) leaves it at `failed` for the UI to read.
+///   (`running`), then `stopping` once a stop begins. A failed run ([`RunFiles::fail`]) leaves it at
+///   `failed` for the UI to read; any other exit removes it.
+/// - If the status file already belongs to another live rigd, this one never touches it.
 /// - Dropping removes each file only while it still names this process, so a second rigd that fails
 ///   to start or an old one finishing late never deletes the files of the rigd that is running.
 ///   Drop covers every return from `run` and a panic unwinding through it.
@@ -33,12 +42,22 @@ pub struct RunFiles {
     mode: &'static str,
     failed: bool,
     warned: Cell<bool>,
+    /// `session_dir`, `stop_reason`: kept in a `failed` status.
+    info: RefCell<Map<String, Value>>,
 }
 
 impl RunFiles {
-    /// Writes the `starting` status at once.
+    /// Writes the `starting` status at once, unless another live rigd owns the status file.
     pub fn new(pid_file: Option<PathBuf>, status_file: Option<PathBuf>, mode: &'static str) -> Self {
-        let f = Self { pid_file, status_file, mode, failed: false, warned: Cell::new(false) };
+        let owner = |p: &PathBuf| std::fs::read(p).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).and_then(|v| v["pid"].as_u64());
+        let status_file = match status_file {
+            Some(p) if owner(&p).is_some_and(other_rigd_alive) => {
+                crate::record::diag(format_args!("status file {p:?} belongs to a running rigd; not writing it"));
+                None
+            }
+            s => s,
+        };
+        let f = Self { pid_file, status_file, mode, failed: false, warned: Cell::new(false), info: RefCell::default() };
         f.write_status(&json!({"state": "starting", "pid": std::process::id(), "mode": mode}).to_string());
         f
     }
@@ -60,40 +79,50 @@ impl RunFiles {
         }
     }
 
-    /// `hesai_correction.csv` next to the status file; None without `--status-file`.
+    /// Remembers `key` (`session_dir`, `stop_reason`) for a `failed` status.
+    pub fn note(&self, key: &str, v: Value) {
+        self.info.borrow_mut().insert(key.into(), v);
+    }
+
+    /// Absolute path of `hesai_correction.csv` next to the status file; None without a status file of ours.
     pub fn correction_path(&self) -> Option<PathBuf> {
-        self.status_file.as_ref().map(|p| p.with_file_name("hesai_correction.csv"))
+        let p = self.status_file.as_ref()?;
+        let dir = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        Some(std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()).join("hesai_correction.csv"))
     }
 
     /// The run failed with `exit_code`: the status file says so and is kept (the pid file still goes).
+    /// `error` empty becomes `exit <code>`.
     pub fn fail(&mut self, exit_code: i32, error: &str) {
-        let v = json!({"state": "failed", "pid": std::process::id(), "mode": self.mode, "exit_code": exit_code, "error": error});
+        let error = if error.is_empty() { format!("exit {exit_code}") } else { error.to_string() };
+        let mut v = json!({"state": "failed", "pid": std::process::id(), "mode": self.mode, "exit_code": exit_code, "error": error});
+        v.as_object_mut().expect("object").extend(self.info.borrow().clone());
         self.write_status(&v.to_string());
-        self.failed = true;
+        self.failed = self.status_file.is_some();
     }
 }
 
 /// Removes `p` if its content names this process. ponytail: read then remove is not atomic; a rigd
 /// that rewrites the file in between loses it until its next write (1 s for the status file). A lock
 /// file would close that if two rigds ever share the paths on purpose.
-fn remove_if_ours(p: &Path, is_ours: impl Fn(&str) -> bool) -> bool {
-    let ours = std::fs::read_to_string(p).is_ok_and(|s| is_ours(&s));
-    if ours {
+fn remove_if_ours(p: &Path, is_ours: impl Fn(&str) -> bool) {
+    if std::fs::read_to_string(p).is_ok_and(|s| is_ours(&s)) {
         let _ = std::fs::remove_file(p);
     }
-    ours
 }
 
 impl Drop for RunFiles {
     fn drop(&mut self) {
         let pid = std::process::id();
+        // Our own temp files are ours by name: a write cut short (e.g. ENOSPC before the rename).
+        for p in self.pid_file.iter().chain(&self.status_file) {
+            let _ = std::fs::remove_file(tmp_of(p));
+        }
         if let Some(p) = &self.pid_file {
             remove_if_ours(p, |s| s.trim().parse() == Ok(pid));
         }
         if let Some(p) = self.status_file.as_ref().filter(|_| !self.failed) {
-            if remove_if_ours(p, |s| serde_json::from_str::<Value>(s).is_ok_and(|v| v["pid"] == pid)) {
-                let _ = std::fs::remove_file(tmp_of(p));
-            }
+            remove_if_ours(p, |s| serde_json::from_str::<Value>(s).is_ok_and(|v| v["pid"] == pid));
         }
     }
 }
@@ -123,13 +152,17 @@ mod tests {
         f.write_pid().unwrap();
         drop(f);
         assert!(!pid.exists() && !status.exists());
-        // A failure keeps the status, at "failed".
+        // A failure keeps the status, at "failed", with what was noted; empty error becomes "exit N".
         let mut f = files();
         f.write_pid().unwrap();
-        f.fail(2, "port busy");
+        f.note("session_dir", json!("/s"));
+        f.fail(3, "");
         drop(f);
         let v: Value = serde_json::from_slice(&std::fs::read(&status).unwrap()).unwrap();
-        assert_eq!((v["state"].as_str(), v["exit_code"].as_i64(), v["error"].as_str()), (Some("failed"), Some(2), Some("port busy")));
+        assert_eq!((v["state"].as_str(), v["exit_code"].as_i64(), v["error"].as_str()), (Some("failed"), Some(3), Some("exit 3")));
+        assert_eq!(v["session_dir"], "/s");
         assert!(!pid.exists());
+        let left: Vec<_> = std::fs::read_dir(d.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, [OsString::from("status.json")], "no temp files left");
     }
 }

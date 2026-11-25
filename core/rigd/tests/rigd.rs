@@ -603,14 +603,15 @@ fn preview_writes_hesai_correction_file() {
     let mut r = Rigd::spawn(tmp.path(), &[&args[..], &["--replay-correction", CORRECTION]].concat());
     let v = wait_status(&status_file, |v| v["state"] == "running");
     let path = PathBuf::from(v["hesai_correction"].as_str().unwrap_or_else(|| panic!("no hesai_correction: {v}")));
-    assert_eq!(path, tmp.path().join("run/hesai_correction.csv"));
+    assert!(path.is_absolute(), "{path:?}");
+    assert_eq!(path, tmp.path().canonicalize().unwrap().join("run/hesai_correction.csv"));
     assert_eq!(std::fs::read(&path).unwrap(), std::fs::read(CORRECTION).unwrap());
     sigterm(&r.child);
     assert_eq!(r.wait().code(), Some(0), "stderr: {}", r.stderr());
 
     // Without a Hesai the field is null.
     let args = ["preview", "--no-hesai", "--loop", "--status-file", status_file.to_str().unwrap(), "--replay-pcap", pcap.to_str().unwrap()];
-    let mut r = Rigd::spawn(tmp.path(), &args);
+    let mut r = Rigd::spawn(tmp.path(), &[&args[..], &["--replay-correction", CORRECTION]].concat());
     let v = wait_status(&status_file, |v| v["state"] == "running");
     assert!(v.get("hesai_correction").is_some_and(Value::is_null), "{v}");
     sigterm(&r.child);
@@ -634,4 +635,55 @@ fn failed_start_leaves_failed_status() {
     assert!(v["error"].as_str().unwrap().contains("2368"), "{v}");
     assert_eq!(v["pid"].as_u64(), Some(r.child.id() as u64));
     assert!(!pid_file.exists(), "pid file left behind");
+}
+
+/// A disk-full stop after the session started: the failed status still says where the session is.
+#[test]
+fn failed_after_session_keeps_session_dir() {
+    let tmp = tempfile::tempdir().unwrap();
+    let status_file = tmp.path().join("status.json");
+    let mut r = Rigd::replay(tmp.path(), &["--loop", "--min-free-bytes", &u64::MAX.to_string(), "--status-file", status_file.to_str().unwrap()]);
+    assert_eq!(r.wait().code(), Some(3), "stderr: {}", r.stderr());
+    let v = read_status(&status_file).expect("failed status kept");
+    assert_eq!((v["state"].as_str(), v["exit_code"].as_i64(), v["stop_reason"].as_str()), (Some("failed"), Some(3), Some("disk_full")), "{v}");
+    assert_eq!(PathBuf::from(v["session_dir"].as_str().unwrap()), session_dir(&tmp.path().join("root")));
+    assert!(!v["error"].as_str().unwrap().is_empty());
+    let left: Vec<_> = std::fs::read_dir(tmp.path()).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).filter(|n| n.ends_with(".tmp")).collect();
+    assert!(left.is_empty(), "temp files left: {left:?}");
+}
+
+/// The replay paces at 0.2 datagrams/s, so stopping joins a sensor thread asleep for up to 5 s: the
+/// `stopping` state is visible that long.
+#[test]
+fn stopping_state_written() {
+    let tmp = tempfile::tempdir().unwrap();
+    let status_file = tmp.path().join("status.json");
+    let mut r = Rigd::replay(tmp.path(), &["--loop", "--rate", "0.2", "--status-file", status_file.to_str().unwrap()]);
+    wait_status(&status_file, |v| v["state"] == "running");
+    sigterm(&r.child);
+    let v = wait_status(&status_file, |v| v["state"] != "running");
+    assert_eq!((v["state"].as_str(), v["stop_reason"].as_str()), (Some("stopping"), Some("user")), "{v}");
+    assert_eq!(PathBuf::from(v["session_dir"].as_str().unwrap()), session_dir(&tmp.path().join("root")));
+    assert_eq!(r.wait().code(), Some(0), "stderr: {}", r.stderr());
+    assert!(!status_file.exists(), "removed after a clean stop");
+}
+
+/// A second rigd on the same status file, refused for a busy port, leaves the live one's status alone.
+#[test]
+fn second_rigd_does_not_clobber_live_status() {
+    let tmp = tempfile::tempdir().unwrap();
+    let status_file = tmp.path().join("status.json");
+    let mut a = Rigd::replay(tmp.path(), &["--loop", "--status-file", status_file.to_str().unwrap()]);
+    let a_pid = a.child.id() as u64;
+    wait_status(&status_file, |v| v["state"] == "running");
+    let _held = UdpSocket::bind("0.0.0.0:2368"); // busy either way
+    let root_b = tmp.path().join("root_b");
+    let mut b = Rigd::spawn(tmp.path(), &["record", "--no-livox", "--root", root_b.to_str().unwrap(), "--name", "b", "--status-file", status_file.to_str().unwrap()]);
+    assert_eq!(b.wait().code(), Some(2));
+    assert!(b.stderr().contains("belongs to a running rigd"));
+    let v = read_status(&status_file).expect("live status still there");
+    assert_eq!((v["pid"].as_u64(), v["state"].as_str()), (Some(a_pid), Some("running")), "{v}");
+    sigterm(&a.child);
+    assert_eq!(a.wait().code(), Some(0), "stderr: {}", a.stderr());
+    assert!(!status_file.exists());
 }
