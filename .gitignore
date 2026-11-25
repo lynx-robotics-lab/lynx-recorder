@@ -3,3 +3,6 @@ target/
 fixtures/raw/
 .superpowers/
 __pycache__/
+app/.venv/
+*.so
+.pytest_cache/

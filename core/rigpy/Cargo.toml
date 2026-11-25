@@ -1,0 +1,18 @@
+[package]
+name = "rigpy"
+version = "0.1.0"
+edition.workspace = true
+
+[lib]
+name = "rigpy"
+crate-type = ["cdylib"]
+# An extension module has no libpython to link a test harness against; tests live in app/tests.
+test = false
+doctest = false
+
+[dependencies]
+pyo3 = { version = "0.30", features = ["abi3-py310", "extension-module"] }
+numpy = "0.30"
+rig-proto = { path = "../rig-proto" }
+rig-rec = { path = "../rig-rec" }
+serde_json = "1"

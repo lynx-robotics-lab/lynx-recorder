@@ -1,0 +1,39 @@
+"""Shared fixtures: small synthetic sessions built by core/rig-tools/examples/mini_session.rs."""
+import pathlib
+import subprocess
+
+import pytest
+
+CORE = pathlib.Path(__file__).resolve().parents[2] / "core"
+
+
+def _build(out: pathlib.Path, *args: str) -> dict:
+    """Runs the generator; returns {"pcap": Path, "session": Path}."""
+    r = subprocess.run(
+        ["cargo", "run", "-q", "--release", "-p", "rig-tools", "--example", "mini_session", "--", str(out), *args],
+        cwd=CORE, check=True, capture_output=True, text=True,
+    )
+    pcap, session = r.stdout.split()
+    return {"pcap": pathlib.Path(pcap), "session": pathlib.Path(session)}
+
+
+@pytest.fixture(scope="session")
+def mini_session_files(tmp_path_factory) -> dict:
+    return _build(tmp_path_factory.mktemp("mini"))
+
+
+@pytest.fixture(scope="session")
+def mini_session_gap_files(tmp_path_factory) -> dict:
+    return _build(tmp_path_factory.mktemp("mini_gap"), "--gap")
+
+
+@pytest.fixture(scope="session")
+def mini_session(mini_session_files) -> pathlib.Path:
+    """3 s session: Hesai 10 Hz (30 frames, first partial), Livox points and IMU (200 Hz), Livox PTP-synced."""
+    return mini_session_files["session"]
+
+
+@pytest.fixture(scope="session")
+def mini_session_gap(mini_session_gap_files) -> pathlib.Path:
+    """Same, but with no Livox packets (points or IMU) in [0.5 s, 2.5 s) after the start."""
+    return mini_session_gap_files["session"]
