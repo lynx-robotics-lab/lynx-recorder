@@ -1,0 +1,260 @@
+"""Replay screen: library, player (open, step, seek, play), timeline dropouts, calibration store and fallback."""
+import json
+import shutil
+import threading
+import time
+
+import numpy as np
+import pytest
+import rigpy
+from PySide6.QtCore import QPoint, Qt
+from PySide6.QtGui import QColor
+from PySide6.QtTest import QTest
+
+from lynx_recorder import calibration, theme
+from lynx_recorder.main_window import MainWindow
+from lynx_recorder.replay import library, player as P
+from lynx_recorder.settings import Settings
+
+EXTR = {'x': 0.1, 'y': -0.2, 'z': 0.3, 'roll': 0.01, 'pitch': -0.02, 'yaw': 1.37}
+
+
+@pytest.fixture(autouse=True)
+def no_import(monkeypatch, tmp_path):
+    """Never pick up this PC's real hesai_livox/extrinsic.json."""
+    monkeypatch.setattr(calibration, 'HESAI_LIVOX', tmp_path / 'absent' / 'extrinsic.json')
+
+
+def wait_until(qapp, cond, timeout=10.0):
+    end = time.monotonic() + timeout
+    while not cond():
+        assert time.monotonic() < end, 'timed out'
+        qapp.processEvents()
+        time.sleep(0.002)
+
+
+@pytest.fixture
+def win(qapp, xdg, mini_session):
+    s = Settings()
+    s.recordings_root = str(mini_session.parent)
+    w = MainWindow(s)
+    w.go(1)
+    yield w
+    w.replay_player.play(False)
+    w.replay_player.pool.waitForDone()
+    w.close()
+
+
+def screen(w):
+    return w.stack.widget(1)
+
+
+def open_session(qapp, w, path):
+    pl = w.replay_player
+    pl.open(path)
+    wait_until(qapp, lambda: pl.ix is not None and pl.ix.path == path and pl.shown is not None)
+    return pl
+
+
+def shown_h(pl):
+    return pl.last['h']
+
+
+def step(qapp, pl, d, mode):
+    pl.step(d, mode)
+    wait_until(qapp, lambda: pl.shown == pl.wanted)
+    return pl.shown
+
+
+# ---------------------------------------------------------------- library
+def test_library_lists_fixture(qapp, win, mini_session):
+    r = library.describe(mini_session)
+    assert (r['name'], r['badge'], r['streams']) == ('mini', ('IMPORTED', 'fg3'), ['HESAI', 'LIVOX', 'IMU'])
+    assert r['duration'] == '00:02' and r['size'] == '4 MB'
+    lib = screen(win).library
+    wait_until(qapp, lambda: lib.list.count() > 0)
+    assert [x['path'] for x in lib.rows] == [str(mini_session)]
+    lib.search.setText('nothing-like-it')
+    assert lib.list.item(0).isHidden()
+    lib.search.setText('MIN')
+    assert not lib.list.item(0).isHidden()
+
+
+def test_sync_badge():
+    def meta(*states, ended='2026-11-25T10:00:00Z'):
+        return {'ended_utc': ended, 'sensors': [{'settings': {'final_status': {'sync': {'state': s}}}} for s in states]}
+    assert library.sync_badge(meta('ptp_locked', 'ptp_synced')) == ('PTP', 'acc_ink')
+    assert library.sync_badge(meta('unsynced', 'ptp_synced'))[0] == 'PARTIAL SYNC'  # live1
+    assert library.sync_badge(meta('unsynced'))[0] == 'NO SYNC'
+    assert library.sync_badge(meta())[0] == 'NO SYNC'
+    assert library.sync_badge(meta('ptp_synced', ended=None))[0] == 'UNFINISHED'
+    assert library.sync_badge({'stop_reason': 'import'})[0] == 'IMPORTED'
+
+
+def test_library_opens_in_worker(qapp, win, mini_session, monkeypatch):
+    seen = []
+    real = P.Index
+    monkeypatch.setattr(P, 'Index', lambda path: (seen.append(threading.current_thread()), time.sleep(0.2), real(path))[2])
+    lib, pl = screen(win).library, win.replay_player
+    wait_until(qapp, lambda: lib.list.count() > 0)
+    lib.list.itemClicked.emit(lib.list.item(0))
+    assert pl.busy and not lib.list.isEnabled() and lib.busy_lbl.text() == 'OPENING…'  # returned before the open finished
+    wait_until(qapp, lambda: pl.ix is not None)
+    assert seen and seen[0] is not threading.main_thread()
+    assert not pl.busy and lib.list.isEnabled() and lib.busy_lbl.text() == ''
+    wait_until(qapp, lambda: pl.shown is not None)
+    assert lib.list.currentRow() == 0
+
+
+# ---------------------------------------------------------------- player
+def test_open_and_step(qapp, win, mini_session):
+    pl = open_session(qapp, win, mini_session)
+    s = rigpy.Session(mini_session)
+    assert pl.ix.n == s.frame_count('hesai') == 31 and shown_h(pl) == 0
+    assert step(qapp, pl, +1, P.FUSED)[0] == 1
+    assert step(qapp, pl, +1, P.HESAI)[0] == 2
+    assert step(qapp, pl, -1, P.FUSED)[0] == 1
+    h, l0, l1 = pl.shown
+    assert l1 - l0 == 1  # one Livox frame per fused frame on this fixture
+    assert step(qapp, pl, +1, P.LIVOX) == (2, l1, l1 + 1)
+    assert step(qapp, pl, -1, P.LIVOX) == (1, l0, l0 + 1)
+    pl.last_frame()
+    wait_until(qapp, lambda: pl.shown == pl.wanted)
+    assert shown_h(pl) == 30
+    assert step(qapp, pl, +1, P.FUSED)[0] == 30  # clamped
+    pl.first()
+    wait_until(qapp, lambda: pl.shown == pl.wanted)
+    assert shown_h(pl) == 0
+    f = pl.last
+    assert {name for name, *_ in f['layers']} == {'hes', 'liv'} and len(f['packed']) == sum(len(x) for _, x, _, _ in f['layers'])
+    assert f['imu'] is not None and len(f['imu']['t_ns']) > 0
+    sc = screen(win)
+    assert sc.view.readout[0] == '1' and sc.view.readout[1].startswith('FRAME / 31')
+    assert sc.view.readout[1].endswith('UTC')  # imported Hesai records carry sync 0: no PTP claim
+
+
+def test_livox_step_crosses_gap(qapp, win, mini_session_gap):
+    pl = open_session(qapp, win, mini_session_gap)
+    h = 0
+    while pl.shown[2] > pl.shown[1] or h == 0:  # fused-step to the first frame without Livox (the gap)
+        h = step(qapp, pl, +1, P.FUSED)[0]
+    assert h <= 7
+    nxt = step(qapp, pl, +1, P.LIVOX)
+    assert nxt[0] >= 24 and nxt[2] - nxt[1] == 1  # one Livox step jumps over the 2 s gap
+
+
+def test_seek(qapp, win, mini_session):
+    pl = open_session(qapp, win, mini_session)
+    ix = pl.ix
+    pl.seek_host(int(ix.master_host[17]) + 1)
+    wait_until(qapp, lambda: pl.shown == pl.wanted)
+    assert shown_h(pl) == 17
+    tl = screen(win).timeline
+    tl.resize(1000, tl.height())
+    QTest.mouseClick(tl, Qt.LeftButton, pos=QPoint(tl.width() - 20, 30))  # far right = end
+    wait_until(qapp, lambda: pl.shown == pl.wanted)
+    assert shown_h(pl) == 30
+
+
+def test_play_8x_advances(qapp, win, mini_session):
+    pl = open_session(qapp, win, mini_session)
+    seen = []
+    pl.frameShown.connect(lambda f: seen.append(f['h']))
+    screen(win).transport.speed.group.button(6).click()
+    assert P.SPEEDS[pl.speed_i] == 8.0
+    t0 = time.monotonic()
+    screen(win).transport.play.click()
+    assert pl.playing
+    wait_until(qapp, lambda: not pl.playing)
+    dt = time.monotonic() - t0
+    span = (pl.ix.tm[-1] - pl.ix.tm[0]) / 1e9
+    assert shown_h(pl) == 30 and seen == sorted(seen) and len(seen) > 5
+    assert span / 8 * 0.8 < dt < span / 8 + 2  # paced by sensor time, not as fast as decode
+
+
+# ---------------------------------------------------------------- timeline
+def test_timeline_shows_gap(qapp, win, mini_session_gap):
+    pl = open_session(qapp, win, mini_session_gap)
+    (a, b), = pl.ix.dropouts['livox_points']
+    assert abs((b - a) / 1e9 - 2.0) < 0.05
+    assert pl.ix.dropouts['hesai'] == []
+    tl = screen(win).timeline
+    tl.resize(1200, tl.height())
+    img = tl.grab().toImage()
+    x = int(tl.x((a + b) / 2))
+    assert img.pixelColor(x, 32) == QColor(theme.T['warn'])  # the LIVOX lane at the gap
+    assert img.pixelColor(x, 16) != QColor(theme.T['warn'])  # Hesai has no gap
+
+
+def test_timeline_dropout_and_ptp_from_events(tmp_path, mini_session):
+    d = tmp_path / mini_session.name
+    shutil.copytree(mini_session, d)
+    t = rigpy.Session(d).frame_host_times('hesai').astype(np.int64)
+    ev = [{'event': 'ptp_status', 'host_rx_ns': int(t[0]), 'sensor': 'hesai', 'state': None, 'offset_ns': None},
+          {'event': 'ptp_status', 'host_rx_ns': int(t[10]), 'sensor': 'hesai', 'state': 'Tracking', 'offset_ns': 12},
+          {'event': 'dropout_start', 'host_rx_ns': int(t[12]), 'sensor': 'hesai'},
+          {'event': 'dropout_end', 'host_rx_ns': int(t[16]), 'sensor': 'hesai', 'gap_ms': 400},
+          {'event': 'dropout_start', 'host_rx_ns': int(t[25]), 'sensor': 'livox'}]  # still open at the end
+    (d / 'events.jsonl').write_text(''.join(json.dumps(e) + '\n' for e in ev))
+    ix = P.Index(d)
+    assert ix.dropouts['hesai'] == [(int(t[12]), int(t[16]))]
+    assert ix.dropouts['livox_points'] == ix.dropouts['livox_imu'] == [(int(t[25]), ix.t1)]
+    assert [(a, ok) for a, _, ok in ix.ptp] == [(int(t[0]), False), (int(t[10]), True)] and ix.ptp[-1][1] == ix.t1
+
+
+# ---------------------------------------------------------------- calibration
+def test_fusion_without_calibration(qapp, win, mini_session):
+    pl = open_session(qapp, win, mini_session)
+    assert rigpy.Session(mini_session).calibration is None
+    f = pl.last
+    assert f['uncalibrated'] and screen(win).view.tag[1] == 'UNCALIBRATED'
+    raw = np.concatenate([rigpy.Session(mini_session).read_frame('livox_points', j)['xyz'] for j in range(*f['key'][1:])])
+    liv = dict((n, x) for n, x, _, _ in f['layers'])['liv']
+    np.testing.assert_array_equal(liv, raw)  # identity
+    screen(win).transport.cal.group.button(P.LATEST).click()  # no calibration.json, nothing to import
+    wait_until(qapp, lambda: pl.shown == pl.wanted)
+    assert pl.last['uncalibrated']
+    calibration.save_new(EXTR, {'fitness_10cm': 0.5})
+    pl.set_calibration(P.LATEST)
+    wait_until(qapp, lambda: pl.shown == pl.wanted)
+    f = pl.last
+    assert not f['uncalibrated'] and screen(win).view.tag is None
+    liv = dict((n, x) for n, x, _, _ in f['layers'])['liv']
+    np.testing.assert_allclose(liv, rigpy.fuse_transform(raw, EXTR), atol=1e-5)
+
+
+def test_calibration_store(xdg, tmp_path, monkeypatch):
+    assert calibration.load_latest() is None and calibration.history() == []
+    src = tmp_path / 'extrinsic.json'
+    src.write_text(json.dumps({**EXTR, 'fitness_10cm': 0.48, 'rmse': 0.05}))
+    monkeypatch.setattr(calibration, 'HESAI_LIVOX', src)
+    first = calibration.load_latest()  # first run: imported
+    assert {k: first[k] for k in calibration.KEYS} == EXTR and first['note'] == 'imported from hesai_livox'
+    assert first['metrics'] == {'fitness_10cm': 0.48, 'rmse': 0.05}
+    time.sleep(0.002)
+    new = calibration.save_new({**EXTR, 'yaw': 1.4}, {'rmse': 0.04})
+    cfg = xdg / 'lynx-recorder'
+    assert json.loads((cfg / 'calibration.json').read_text()) == new == calibration.load_latest()
+    assert [h['yaw'] for h in calibration.history()] == [1.4, 1.37]
+    assert not list(cfg.rglob('*.tmp'))
+    (cfg / 'calibration.json').write_text('{"x": 1}')  # damaged: treated as uncalibrated, never a crash
+    assert calibration.load_latest() is None
+    assert calibration.valid({**EXTR, 'yaw': None}) is None and calibration.valid(None) is None
+
+
+# ---------------------------------------------------------------- theme rebuild
+def test_rebuild_keeps_session(qapp, win, mini_session):
+    pl = open_session(qapp, win, mini_session)
+    step(qapp, pl, +1, P.FUSED)
+    step(qapp, pl, +1, P.FUSED)
+    win.set_theme('White')
+    sc = screen(win)
+    wait_until(qapp, lambda: pl.shown == pl.wanted and sc.view.readout[0] == '3')
+    assert sc.timeline.ix is pl.ix and len(sc.view.data) > 0
+    sc.view.set_color('liv', '#00839e')  # legend colour change rebuilds the window from inside the view's signal
+    wait_until(qapp, lambda: pl.shown == pl.wanted)
+    sc = screen(win)
+    assert step(qapp, pl, +1, P.FUSED)[0] == 3
+    wait_until(qapp, lambda: sc.view.readout[0] == '4')
+    i = len(pl.last['layers'][0][1])
+    assert tuple(sc.view.data['c'][i, :3]) == (0x00, 0x83, 0x9e)  # Livox points packed in the new colour

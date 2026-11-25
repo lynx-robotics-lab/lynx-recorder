@@ -1,0 +1,69 @@
+"""Livox -> Hesai extrinsic store: `calibration.json` (latest) plus `calibrations/<utc>.json` history.
+
+`calibration.json` is flat (`x, y, z` in metres, `roll, pitch, yaw` in radians, plus `utc`, `note`, `metrics`):
+rigd copies it verbatim into each session, and `rigpy.fuse_transform` reads those six keys directly.
+"""
+import json
+import os
+from datetime import datetime, timezone
+from pathlib import Path
+
+from .settings import config_dir
+
+KEYS = ('x', 'y', 'z', 'roll', 'pitch', 'yaw')
+HESAI_LIVOX = Path('/home/mt-labpc/HESAI lidar/hesai_livox/extrinsic.json')  # the pre-app calibration, imported once
+
+
+def valid(cal):
+    """`cal` if it is a usable extrinsic (all six keys numeric), else None (treated as uncalibrated)."""
+    if isinstance(cal, dict) and all(isinstance(cal.get(k), (int, float)) and not isinstance(cal.get(k), bool) for k in KEYS):
+        return cal
+    return None
+
+
+def _write(path, obj):
+    """Atomic: temp file in the same folder, fsync, rename."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + '.tmp')
+    with open(tmp, 'w') as f:
+        json.dump(obj, f, indent=1)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def save_new(extrinsic, metrics, note=''):
+    """Store a new calibration: history entry first, then `calibration.json`, each written atomically. Returns it."""
+    now = datetime.now(timezone.utc)
+    entry = {k: float(extrinsic[k]) for k in KEYS}
+    entry.update(utc=now.isoformat(timespec='milliseconds').replace('+00:00', 'Z'), note=note, metrics=dict(metrics or {}))
+    _write(config_dir() / 'calibrations' / f"{now.strftime('%Y-%m-%dT%H-%M-%S.%f')}Z.json", entry)
+    _write(config_dir() / 'calibration.json', entry)
+    return entry
+
+
+def load_latest():
+    """The current calibration dict, or None. On first run imports hesai_livox's extrinsic.json if present."""
+    p = config_dir() / 'calibration.json'
+    if not p.exists():
+        if not HESAI_LIVOX.exists():
+            return None
+        src = valid(json.loads(HESAI_LIVOX.read_text()))
+        if src is None:
+            return None
+        return save_new(src, {k: v for k, v in src.items() if k not in KEYS}, 'imported from hesai_livox')
+    try:
+        return valid(json.loads(p.read_text()))
+    except (OSError, ValueError):
+        return None
+
+
+def history():
+    """Every stored calibration, newest first."""
+    out = []
+    for f in sorted((config_dir() / 'calibrations').glob('*.json'), reverse=True):
+        try:
+            out.append(json.loads(f.read_text()))
+        except (OSError, ValueError):
+            continue
+    return out

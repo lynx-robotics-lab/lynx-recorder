@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QFileDialog, QHBoxLay
                                QPushButton, QStackedWidget, QVBoxLayout, QWidget)
 
 from . import __version__, theme
+from .replay.screen import ReplayScreen
 from .theme import T
 from .widgets import H, L, ibtn, panel
 
@@ -22,6 +23,7 @@ def placeholder(name):
 
 # (tab name, factory(main_window) -> QWidget). Each screen task replaces its placeholder.
 TABS = [(n, placeholder(n)) for n in ('Live', 'Replay', 'Calibrate', 'Sync', 'Devices')]
+TABS[1] = ('Replay', ReplayScreen)
 
 
 def free_disk(path):

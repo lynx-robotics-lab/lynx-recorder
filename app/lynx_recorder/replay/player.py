@@ -1,0 +1,331 @@
+"""Replay model: session index (built in a worker), fused frames, stepping, paced playback, decode with prefetch.
+
+Hesai frames are the master clock. Fused frame i = Hesai frame i + the Livox frames whose start lies in
+[start_i - JITTER_NS, start_i + 100 ms - JITTER_NS). Without a usable Hesai stream (absent, or no correction),
+Livox frames are the master and each fused frame is one Livox frame.
+"""
+import time
+from collections import OrderedDict
+from pathlib import Path
+
+import numpy as np
+import rigpy
+from PySide6.QtCore import QObject, QThreadPool, QTimer, Signal
+
+from .. import calibration
+from ..viewport import VERTEX, pack
+
+SPEEDS = (0.1, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0)
+FUSED, HESAI, LIVOX = range(3)  # step modes and view sources (same order as their toggles)
+AS_RECORDED, LATEST = range(2)
+LANES = ('hesai', 'livox_points', 'livox_imu')
+FRAME_NS = 100_000_000
+# Both lidars start a frame within ~1 ms of the same 100 ms boundary, in either order. The literal
+# [start, start + 100 ms) gave 0 or 2 Livox frames for 17 % of soak30's fused frames; shifting the window back
+# by 10 ms gives exactly 1 for all of them (and for live1).
+JITTER_NS = 10_000_000
+GAP_NS = 350_000_000  # frame spacing that means a dropout: rigd's 250 ms threshold plus one 100 ms frame
+IMU_HALF_NS = 5_000_000_000  # IMU strip shows the playhead ±5 s
+CACHE = 4  # decoded frames kept (current, prefetched, and a couple of steps back)
+
+
+def submit(pool, signal, tag, fn, *args):
+    """Run `fn(*args)` on `pool`; emit `(tag, result or exception)` on `signal`, which queues it to the GUI thread."""
+    def job():
+        try:
+            r = fn(*args)
+        except Exception as e:  # handed to the GUI thread, which reports it
+            r = e
+        try:
+            signal.emit((tag, r))
+        except RuntimeError:  # receiver deleted (window rebuilt) while we worked
+            pass
+    pool.start(job)
+
+
+def merge(spans):
+    out = []
+    for a, b in sorted(spans):
+        if out and a <= out[-1][1]:
+            out[-1][1] = max(out[-1][1], b)
+        else:
+            out.append([a, b])
+    return [tuple(s) for s in out]
+
+
+def dropouts(events, host, t_end):
+    """{lane: [(a_ns, b_ns)]} in host time, from `dropout_*` events plus frame spacing over GAP_NS in the index.
+
+    The index part also shows gaps in sessions without events (pcap imports, crashed recordings).
+    """
+    out, start = {k: [] for k in LANES}, {}
+    for e in events:
+        kind = e.get('event')
+        if kind not in ('dropout_start', 'dropout_end') or not isinstance(e.get('host_rx_ns'), int):
+            continue
+        sensor = e.get('sensor')
+        for lane in (('livox_points', 'livox_imu') if sensor == 'livox' else (sensor,)):
+            if lane not in out:
+                continue
+            if kind == 'dropout_start':
+                start.setdefault(lane, e['host_rx_ns'])
+            elif lane in start:
+                out[lane].append((start.pop(lane), e['host_rx_ns']))
+    for lane, a in start.items():
+        out[lane].append((a, t_end))
+    for lane, t in host.items():
+        if lane in out and len(t) > 1:
+            out[lane] += [(int(t[i]) + FRAME_NS, int(t[i + 1])) for i in np.flatnonzero(np.diff(t) > GAP_NS)]
+    return {k: merge(v) for k, v in out.items()}
+
+
+def ptp_band(events, t_end):
+    """[(a_ns, b_ns, ok)] from Hesai `ptp_status` events; ok = Tracking/Locked. Each state holds to the next."""
+    st = [(e['host_rx_ns'], str(e.get('state')).lower() in ('tracking', 'locked')) for e in events
+          if e.get('event') == 'ptp_status' and isinstance(e.get('host_rx_ns'), int)]
+    st.sort()
+    return [(a, b, ok) for (a, ok), (b, _) in zip(st, st[1:] + [(t_end, None)]) if b > a]
+
+
+class Index:
+    """An opened session plus everything the player and timeline need. Built in a worker."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        s = self.session = rigpy.Session(str(path))
+        self.meta, self.streams = s.meta, s.streams
+        self.hesai = 'hesai' in self.streams and s.hesai_correction_ok and s.frame_count('hesai') > 0
+        self.imu = 'livox_imu' in self.streams
+        empty = np.empty(0, np.int64)
+        self.tl = s.frame_times('livox_points').astype(np.int64) if 'livox_points' in self.streams else empty
+        master = 'hesai' if self.hesai else 'livox_points'
+        self.tm = s.frame_times(master).astype(np.int64) if master in self.streams else empty
+        if self.hesai:  # ponytail: searchsorted assumes rising sensor time (true for soak30/live1); a clock jump mispairs
+            self.lo = np.searchsorted(self.tl, self.tm - JITTER_NS)
+            self.hi = np.searchsorted(self.tl, self.tm + FRAME_NS - JITTER_NS)
+        else:
+            self.lo = np.arange(len(self.tm))
+            self.hi = self.lo + 1
+        self.host = {k: s.frame_host_times(k).astype(np.int64) for k in self.streams if k in LANES}
+        self.master_host = self.host.get(master, empty)
+        ts = [t for t in self.host.values() if len(t)]
+        self.t0 = min(int(t[0]) for t in ts) if ts else 0
+        self.t1 = max(int(t[-1]) + FRAME_NS for t in ts) if ts else 1
+        ev = s.events()
+        self.dropouts = dropouts(ev, self.host, self.t1)
+        self.ptp = ptp_band(ev, self.t1)
+        self.calibration = calibration.valid(s.calibration)
+
+    @property
+    def n(self):
+        return len(self.tm)
+
+    def key(self, h):
+        """Fused frame `h` (clamped) as (master index, first Livox index, end Livox index)."""
+        h = min(max(int(h), 0), self.n - 1)
+        return h, int(self.lo[h]), int(self.hi[h])
+
+
+def decode(ix, key, extrinsic, source, colors):
+    """Read and fuse one frame, pack it for the viewport and read the IMU around it. Runs in a worker."""
+    h, l0, l1 = key
+    s, layers, sync = ix.session, [], []
+    if ix.hesai and source != LIVOX:
+        f = s.read_frame('hesai', h)
+        layers.append(('hes', f['xyz'], f['intensity'], None))
+        sync.append(f['sync'])
+    if source != HESAI and l1 > l0:
+        fs = [s.read_frame('livox_points', j) for j in range(l0, l1)]
+        xyz = np.concatenate([f['xyz'] for f in fs])
+        if extrinsic is not None:
+            xyz = rigpy.fuse_transform(np.ascontiguousarray(xyz, np.float32), extrinsic)
+        layers.append(('liv', xyz, np.concatenate([f['intensity'] for f in fs]), None))
+        sync += [f['sync'] for f in fs]
+    t = int(ix.tm[h])
+    sync = np.concatenate(sync) if sync else np.empty(0, np.uint8)
+    return {'key': key, 'h': h, 'n': ix.n, 't_ns': t, 't_host': int(ix.master_host[h]) if len(ix.master_host) else t,
+            'ptp': bool(len(sync)) and bool((sync == 2).all()), 'layers': layers, 'packed': pack(layers, colors),
+            'imu': s.read_imu(max(0, t - IMU_HALF_NS), t + IMU_HALF_NS) if ix.imu else None,
+            'uncalibrated': extrinsic is None and source != HESAI and bool(len(ix.tl))}
+
+
+def error_frame(key, n, err):
+    return {'key': key, 'h': key[0], 'n': n, 't_ns': 0, 't_host': 0, 'ptp': False, 'layers': [],
+            'packed': np.empty(0, VERTEX), 'imu': None, 'uncalibrated': False, 'error': str(err)}
+
+
+class Player(QObject):
+    """Owned by the main window, so an open session survives the theme rebuild of the Replay screen."""
+    opened = Signal(object)  # Index, or the exception that stopped the open
+    busyChanged = Signal(bool)
+    frameShown = Signal(object)  # frame dict from decode()
+    playingChanged = Signal(bool)
+    _indexed = Signal(object)
+    _decoded = Signal(object)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.pool = QThreadPool(self)
+        self.pool.setMaxThreadCount(2)  # the wanted frame plus one prefetch
+        self.ix, self.busy, self.extrinsic = None, False, None
+        self.speed_i, self.step_mode, self.source, self.cal_mode = SPEEDS.index(1.0), FUSED, FUSED, AS_RECORDED
+        self.colors = {}
+        self.wanted = self.shown = None
+        self.last = None  # last frame shown, for a rebuilt screen
+        self.cache, self.inflight, self.gen, self.open_gen = OrderedDict(), set(), 0, 0
+        self.playing, self.anchor = False, (0.0, 0)
+        self.timer = QTimer(self, interval=10, timeout=self._tick)
+        self._indexed.connect(self._on_indexed)
+        self._decoded.connect(self._on_decoded)
+
+    # ---------------------------------------------------------------- open
+    def open(self, path):
+        self.play(False)
+        self.open_gen += 1
+        self.busy = True
+        self.busyChanged.emit(True)
+        submit(self.pool, self._indexed, self.open_gen, Index, path)
+
+    def _on_indexed(self, msg):
+        g, ix = msg
+        if g != self.open_gen:
+            return
+        self.busy = False
+        self.busyChanged.emit(False)
+        if isinstance(ix, Exception):
+            self.opened.emit(ix)
+            return
+        self.ix, self.wanted, self.last = ix, None, None
+        self._load_calibration()
+        self.opened.emit(ix)
+        if ix.n:
+            self.invalidate(ix.key(0))
+
+    # ---------------------------------------------------------------- settings that change decoded frames
+    def _load_calibration(self):
+        self.extrinsic = self.ix.calibration if self.cal_mode == AS_RECORDED else calibration.load_latest()
+
+    def set_calibration(self, mode):
+        self.cal_mode = mode
+        if self.ix:
+            self._load_calibration()
+            self.invalidate()
+
+    def set_source(self, i):
+        self.source = i
+        self.invalidate()
+
+    def set_colors(self, colors):
+        self.colors = dict(colors)
+        self.invalidate()
+
+    def invalidate(self, key=None):
+        """Drop decoded frames (calibration, source or colours changed) and show `key` (default: the current one)."""
+        self.gen += 1
+        self.cache.clear()
+        self.inflight.clear()  # stale results are recognised by their generation and dropped
+        self.shown = None
+        key = key or self.wanted
+        if self.ix and key:
+            self.go(key)
+
+    # ---------------------------------------------------------------- frames
+    def go(self, key):
+        self.wanted = key
+        ck = (self.gen, key)
+        if ck in self.cache:
+            self._show(key)
+        elif ck not in self.inflight and len(self.inflight) < 2:
+            self._decode(key)
+        # else: picked up when a decode finishes; stepping faster than decode skips frames
+
+    def _decode(self, key):
+        ck = (self.gen, key)
+        self.inflight.add(ck)
+        submit(self.pool, self._decoded, ck, decode, self.ix, key, self.extrinsic, self.source, self.colors)
+
+    def _on_decoded(self, msg):
+        ck, res = msg
+        self.inflight.discard(ck)
+        if ck[0] == self.gen:
+            self.cache[ck] = error_frame(ck[1], self.ix.n, res) if isinstance(res, Exception) else res
+            while len(self.cache) > CACHE:
+                self.cache.popitem(last=False)
+        if self.wanted and self.shown != self.wanted:
+            self.go(self.wanted)
+
+    def _show(self, key):
+        ck = (self.gen, key)
+        self.cache.move_to_end(ck)
+        self.shown, self.last = key, self.cache[ck]
+        self.frameShown.emit(self.last)
+        nk = self.ix.key(key[0] + 1)  # one-frame prefetch
+        if (self.gen, nk) not in self.cache and (self.gen, nk) not in self.inflight and len(self.inflight) < 2:
+            self._decode(nk)
+
+    # ---------------------------------------------------------------- navigation (user actions re-anchor playback)
+    def _user_go(self, key):
+        if self.ix and self.ix.n:
+            self.go(key)
+            self._anchor()
+
+    def step(self, d, mode=None):
+        """Step `d` (+1/-1) by `mode` (FUSED/HESAI/LIVOX, default the current step mode)."""
+        ix, mode = self.ix, self.step_mode if mode is None else mode
+        if not (ix and ix.n and self.wanted):
+            return
+        h, l0, l1 = self.wanted
+        if mode == LIVOX and ix.hesai:
+            l = (l1 if l1 > l0 else l0) if d > 0 else l0 - 1
+            if 0 <= l < len(ix.tl):  # snap Hesai to the fused frame whose window holds this Livox frame
+                h = max(0, int(np.searchsorted(ix.tm - JITTER_NS, ix.tl[l], 'right')) - 1)
+                self._user_go((h, l, l + 1))
+        else:  # FUSED and HESAI coincide: Hesai is the master clock
+            self._user_go(ix.key(h + d))
+
+    def first(self):
+        if self.ix:
+            self._user_go(self.ix.key(0))
+
+    def last_frame(self):
+        if self.ix:
+            self._user_go(self.ix.key(self.ix.n - 1))
+
+    def seek_host(self, t_ns):
+        """Jump to the fused frame at host time `t_ns` (timeline clicks)."""
+        if self.ix and self.ix.n:
+            self._user_go(self.ix.key(np.searchsorted(self.ix.master_host, t_ns, 'right') - 1))
+
+    # ---------------------------------------------------------------- playback, paced by sensor time
+    def set_speed(self, i):
+        self.speed_i = i
+        self._anchor()
+
+    def _anchor(self):
+        if self.ix and self.wanted:
+            self.anchor = (time.monotonic(), int(self.ix.tm[self.wanted[0]]))
+
+    def play(self, on=True):
+        on = bool(on and self.ix and self.ix.n)
+        if on and self.wanted and self.wanted[0] >= self.ix.n - 1:
+            self.go(self.ix.key(0))  # play from the end restarts
+        if on:
+            self._anchor()
+            self.timer.start()
+        else:
+            self.timer.stop()
+        if on != self.playing:
+            self.playing = on
+            self.playingChanged.emit(on)
+
+    def _tick(self):
+        if self.wanted is None or self.shown != self.wanted:  # never faster than decode: wait, then jump to where sensor time is now
+            return
+        if self.wanted[0] >= self.ix.n - 1:
+            self.play(False)
+            return
+        wall, t = self.anchor
+        target = t + (time.monotonic() - wall) * SPEEDS[self.speed_i] * 1e9
+        h = int(np.searchsorted(self.ix.tm, target, 'right')) - 1
+        if h > self.wanted[0]:
+            self.go(self.ix.key(h))  # skips frames when decode can't keep up with the speed

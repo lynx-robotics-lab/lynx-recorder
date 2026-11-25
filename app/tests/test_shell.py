@@ -88,6 +88,7 @@ def test_corrupt_point_colour_falls_back(qapp, xdg):
 
 def test_rebuilds_and_menus_do_not_leak(qapp, xdg):
     win = MainWindow(Settings())
+    groups = len(win.findChildren(QButtonGroup))  # tabs plus the screens' toggle rows
     for _ in range(5):
         win.set_theme('White')
         win.set_theme('Black')
@@ -95,7 +96,7 @@ def test_rebuilds_and_menus_do_not_leak(qapp, xdg):
         QTimer.singleShot(0, lambda: QApplication.activePopupWidget().close())
         win.settings_menu(win.mode_btns['Black'])
     qapp.sendPostedEvents(None, QEvent.DeferredDelete)  # flush deleteLater
-    assert len(win.findChildren(QButtonGroup)) == 1
+    assert len(win.findChildren(QButtonGroup)) == groups
     assert len(win.findChildren(QMenu)) == 0
     win.close()
 
@@ -152,9 +153,10 @@ def test_point_colours_are_per_mode(qapp, xdg):
 
 
 def test_all_buttons_styled(qapp, xdg):
-    """Every header/footer/tab button carries a stylesheet role, so none render with the native look."""
+    """Every button carries a stylesheet role, so none render with the native look."""
     win = MainWindow(Settings())
-    assert all(b.objectName() in ('tab', 'ib') for b in win.findChildren(QPushButton))
+    roles = ('tab', 'ib', 'mt', 'primary', 'legend', 'rec')
+    assert all(b.objectName() in roles and f'#{b.objectName()}' in qapp.styleSheet() for b in win.findChildren(QPushButton))
     win.close()
 
 
