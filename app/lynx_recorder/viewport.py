@@ -9,11 +9,11 @@ import math
 
 import numpy as np
 from PySide6.QtCore import QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QLinearGradient, QMatrix4x4, QPainter, QSurfaceFormat, QVector3D
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QLinearGradient, QMatrix4x4, QPainter, QSurfaceFormat, QVector3D
 from PySide6.QtOpenGL import (QOpenGLBuffer, QOpenGLFunctions_3_3_Core, QOpenGLShader, QOpenGLShaderProgram,
                               QOpenGLVertexArrayObject)
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
-from PySide6.QtWidgets import QSizePolicy, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QLabel, QSizePolicy, QVBoxLayout, QWidget
 
 from . import theme
 from .fonts import MONO
@@ -28,7 +28,7 @@ GROUND_Z, HEIGHT_SPAN = -1.6, 4.0  # height ramp: grey at GROUND_Z, full colour 
 RING_RADII = (5, 10, 15, 20, 25)
 FOV = math.degrees(2 * math.atan(0.5))  # the preview's focal length f = viewport height
 # preset: (yaw, pitch, distance); eye = center + dist * (cos p cos y, cos p sin y, sin p), +z up
-PRESETS = {'3D': (math.radians(62), math.radians(30), 22.0), 'Top': (math.radians(-90), math.pi / 2, 23.0),
+PRESETS = {'3D': (math.radians(62), math.radians(30), 28.0), 'Top': (math.radians(-90), math.pi / 2, 23.0),
            'Side': (0.0, 0.0, 22.0)}
 SHORT = {k: s for k, _, s in SENSORS}
 
@@ -61,7 +61,7 @@ def pack(layers, colors):
         a['p'][s] = xyz
         a['c'][s, :3] = colors.get(name, (160, 160, 160)) if rgb is None else rgb
         # sqrt ramp: real Hesai intensities sit mostly below 30, a linear ramp leaves them all grey
-        a['c'][s, 3] = 255 if inten is None else np.sqrt(np.clip(np.asarray(inten, np.float32) / INTENSITY_FULL, 0, 1)) * 255
+        a['c'][s, 3] = 255 if inten is None else np.sqrt(np.clip(np.nan_to_num(np.asarray(inten, np.float32)) / INTENSITY_FULL, 0, 1)) * 255
         o += len(xyz)
     return a
 
@@ -88,13 +88,14 @@ class PointViewport(QOpenGLWidget):
 
     HUD parts are opt-in: `legend` (clickable sensor colours, bottom-left), `counts` (point counts line),
     `controls` (SENSOR / INTENSITY / HEIGHT and 3D / TOP / SIDE toggles), `sources` (an extra first toggle
-    row, e.g. FUSED / HESAI / LIVOX, reported via `sourceChanged`). `set_readout` and `set_tag` set the big
-    bottom-right number and the top-left tag.
+    row, e.g. FUSED / HESAI / LIVOX, reported via `sourceChanged`; `source` / `set_source` pick the checked one).
+    `set_readout` and `set_tag` set the big bottom-right number and the top-left tag. `view_state()` /
+    `set_view_state()` carry camera and colour mode across a window rebuild.
     """
     colorChanged = Signal(str, object)  # (sensor key, '#rrggbb' or None = default); the owner persists it
     sourceChanged = Signal(int)
 
-    def __init__(self, parent=None, preset='3D', legend=True, counts=True, controls=True, sources=None):
+    def __init__(self, parent=None, preset='3D', legend=True, counts=True, controls=True, sources=None, source=0):
         super().__init__(parent)
         self.setFormat(gl_format())
         self.setMinimumSize(360, 240)
@@ -104,11 +105,12 @@ class PointViewport(QOpenGLWidget):
         self.cmode, self.point_size, self.counts = SENSOR, 2.0, counts
         self.readout, self.tag = None, None  # (big, caption, colour token), (label, value, colour token)
         self._drag, self.gl = None, None
+        self.gl_msg = None  # QLabel shown instead of points when OpenGL 3.3 is unavailable
         self.legend = None
         if legend:
             self.legend = Legend(self, self.colors)
             self.legend.colorChanged.connect(self.set_color)
-        self.controls = None
+        self.controls = self.source_toggles = None
         if controls:
             self.controls = QWidget(self)
             self.controls.setAttribute(Qt.WA_TranslucentBackground)
@@ -116,7 +118,8 @@ class PointViewport(QOpenGLWidget):
             v.setContentsMargins(16, 12, 0, 0)
             v.setSpacing(4)
             if sources:
-                v.addWidget(toggles([s.upper() for s in sources], 0, self.sourceChanged.emit))
+                self.source_toggles = toggles([s.upper() for s in sources], source, self.sourceChanged.emit)
+                v.addWidget(self.source_toggles)
             self.cmode_toggles = toggles(['SENSOR', 'INTENSITY', 'HEIGHT'], 0, self.set_color_mode)
             self.preset_toggles = toggles(['3D', 'TOP', 'SIDE'], list(PRESETS).index(preset),
                                           lambda i: self.set_preset(list(PRESETS)[i]))
@@ -134,7 +137,8 @@ class PointViewport(QOpenGLWidget):
         self.layers = list(layers)
         if packed is None:
             packed = pack(self.layers, self.colors)
-        assert packed.dtype == VERTEX and len(packed) == sum(len(x) for _, x, _, _ in self.layers)
+        if packed.dtype != VERTEX or len(packed) != sum(len(x) for _, x, _, _ in self.layers):
+            raise ValueError('packed array does not match layers')
         self.data, self.dirty = packed, True
         self.update()
 
@@ -154,6 +158,19 @@ class PointViewport(QOpenGLWidget):
         if self.controls:
             self.cmode_toggles.group.button(m).setChecked(True)
         self.update()
+
+    def set_source(self, i):
+        """Check source toggle `i` from code (no `sourceChanged`): the owner already knows what it sends."""
+        if self.source_toggles:
+            self.source_toggles.group.button(i).setChecked(True)
+
+    def view_state(self):
+        return {'yaw': self.yaw, 'pitch': self.pitch, 'dist': self.dist, 'center': self.center.copy(),
+                'cmode': self.cmode}
+
+    def set_view_state(self, st):
+        self.yaw, self.pitch, self.dist, self.center = st['yaw'], st['pitch'], st['dist'], np.array(st['center'])
+        self.set_color_mode(st['cmode'])
 
     def set_point_size(self, px):
         self.point_size = float(px)
@@ -215,26 +232,45 @@ class PointViewport(QOpenGLWidget):
         self._drag = None
 
     def wheelEvent(self, e):
-        self.dist = max(1.0, min(500.0, self.dist * (0.9 if e.angleDelta().y() > 0 else 1.1)))
+        y = e.angleDelta().y()
+        if not y:  # horizontal scroll
+            return
+        self.dist = max(1.0, min(500.0, self.dist * 0.9 ** (y / 120)))  # 120 = one notch; touchpads send less
         self.update()
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
         if self.legend:
             self.legend.move(6, self.height() - 30 - self.legend.height())
+        if self.gl_msg:
+            self.gl_msg.setGeometry(self.rect())
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        ctx = self.context()  # no display / no GL at all: Qt never calls initializeGL
+        if ctx is not None and not ctx.isValid():
+            self._gl_failed()
+
+    def _gl_failed(self):
+        """Cover the widget with a plain message instead of a silent blank viewport."""
+        self.gl = None
+        if self.gl_msg is None:
+            self.gl_msg = QLabel('OPENGL 3.3 UNAVAILABLE', self, alignment=Qt.AlignCenter)
+            self.gl_msg.setStyleSheet(f"background: {T['void']}; color: {T['warn']}; font: 11pt '{MONO}';")
+            self.gl_msg.lower()  # legend and toggles stay on top
+        self.gl_msg.setGeometry(self.rect())
+        self.gl_msg.show()
 
     # ---------------------------------------------------------------- GL
     def initializeGL(self):
-        self.gl = QOpenGLFunctions_3_3_Core()
-        self.gl.initializeOpenGLFunctions()
-        self.prog = QOpenGLShaderProgram(self)
-        self.prog.addShaderFromSourceCode(QOpenGLShader.Vertex, VS)
-        self.prog.addShaderFromSourceCode(QOpenGLShader.Fragment, FS)
-        if not self.prog.link():
-            raise RuntimeError(f'point shader: {self.prog.log()}')
+        gl, self.prog = QOpenGLFunctions_3_3_Core(), QOpenGLShaderProgram(self)
+        if not (gl.initializeOpenGLFunctions() and self.prog.addShaderFromSourceCode(QOpenGLShader.Vertex, VS)
+                and self.prog.addShaderFromSourceCode(QOpenGLShader.Fragment, FS) and self.prog.link()):
+            self._gl_failed()  # Qt has already logged the driver / shader messages
+            return
         self.vao, self.vbo, self.cap = self._buffer(np.empty(1, VERTEX))
         self.ring_vao, self.ring_vbo, _ = self._buffer(rings())
-        self.dirty = True
+        self.dirty, self.gl = True, gl  # set last: paintGL draws only once everything above exists
         # no explicit teardown: each viewport gets its own context, which takes its buffers with it when the widget
         # is deleted (GPU memory measured flat over 40 MainWindow-style central-widget swaps)
 
@@ -263,10 +299,10 @@ class PointViewport(QOpenGLWidget):
         if self.dirty:
             self.vbo.bind()
             if self.data.nbytes > self.cap:
-                self.vbo.allocate(self.data.tobytes(), self.data.nbytes)
+                self.vbo.allocate(self.data, self.data.nbytes)
                 self.cap = self.data.nbytes
             elif self.data.nbytes:
-                self.vbo.write(0, self.data.tobytes(), self.data.nbytes)
+                self.vbo.write(0, self.data, self.data.nbytes)
             self.n, self.dirty = len(self.data), False
         bg = QColor(T['void'])
         f.glClearColor(bg.redF(), bg.greenF(), bg.blueF(), 1.0)
@@ -302,12 +338,14 @@ class PointViewport(QOpenGLWidget):
         W, Hh = self.width(), self.height()
         mono = lambda s: QFont(MONO, s)
         top = self.controls.geometry().bottom() + 6 if self.controls else 0  # tag goes under the toggles
-        fade = max(96, top + 24 + (60 if self.tag else 0))
+        hold = top + (60 if self.tag else 0)  # near-opaque behind every toggle row and the tag, then fade out
+        fade = max(96, hold + 40)
         g = QLinearGradient(0, 0, 0, fade)
         c0, c1 = QColor(T['void']), QColor(T['void'])
         c0.setAlpha(235)
         c1.setAlpha(0)
         g.setColorAt(0, c0)
+        g.setColorAt(hold / fade, c0)
         g.setColorAt(1, c1)
         p.fillRect(QRectF(0, 0, W, fade), g)  # keeps HUD text legible over points
         if self.tag:
@@ -318,8 +356,11 @@ class PointViewport(QOpenGLWidget):
             p.setFont(mono(22))
             p.setPen(QColor(T[col]))
             p.drawText(16, top + 54, value)
+        right = W  # counts stop short of the readout so narrow (split) views do not overlap
         if self.readout:
             big, cap, col = self.readout
+            right = W - 18 - max(QFontMetrics(mono(28)).horizontalAdvance(big),
+                                 QFontMetrics(mono(8)).horizontalAdvance(cap)) - 24
             p.setFont(mono(28))
             p.setPen(QColor(T['fg']))
             p.drawText(QRectF(0, Hh - 64, W - 18, 40), Qt.AlignRight, big)
@@ -331,7 +372,7 @@ class PointViewport(QOpenGLWidget):
                 f'   ·   {SHORT.get(name, name.upper())} {len(xyz):,}' for name, xyz, _, _ in self.layers)
             p.setFont(mono(8))
             p.setPen(QColor(T['fg3']))
-            p.drawText(16, Hh - 16, text)
+            p.drawText(16, Hh - 16, QFontMetrics(mono(8)).elidedText(text, Qt.ElideRight, max(0, right - 16)))
         p.end()
 
 

@@ -59,5 +59,6 @@ class Legend(QWidget):
 
     def open(self, b, key, name):
         m = self.menu(key, name)
+        # a pick can rebuild the window and delete this legend (and the menu) inside exec(): never touch m afterwards
+        m.setAttribute(Qt.WA_DeleteOnClose)
         m.exec(b.mapToGlobal(QPoint(0, 0)) - QPoint(0, m.sizeHint().height()))
-        m.deleteLater()

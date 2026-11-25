@@ -196,3 +196,98 @@ def test_legend_white_swatches_and_custom_tick(qapp, xdg):
         v.deleteLater()
     finally:
         theme.use('Black')
+
+
+def test_legend_pick_in_main_window_rebuild_raises_nothing(qapp, xdg, black, monkeypatch):
+    """A swatch pick rebuilds the window (deleting the legend) inside the menu's exec(); nothing may touch it after."""
+    import sys
+
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QApplication
+
+    from lynx_recorder import main_window
+    from lynx_recorder.settings import Settings
+
+    views, errors = [], []
+    monkeypatch.setattr(sys, 'excepthook', lambda *a: errors.append(a))
+
+    def make(win):
+        v = PointViewport()
+        v.colorChanged.connect(win.set_sensor_color)
+        views.append(v)
+        return v
+    monkeypatch.setattr(main_window, 'TABS', [('Live', make)] + main_window.TABS[1:])
+    win = main_window.MainWindow(Settings())
+
+    def pick():
+        m = QApplication.activePopupWidget()
+        [a for a in m.actions() if a.text().startswith('Ice')][0].trigger()
+    QTimer.singleShot(0, pick)
+    views[-1].legend.btns['liv'].click()  # the real open() -> exec() path
+    qapp.processEvents()
+    assert errors == []
+    assert len(views) == 2 and views[-1].colors['liv'] == (0x7f, 0xe3, 0xff)  # saved, and the rebuilt view uses it
+    win.close()
+
+
+def wheel(v, dx, dy):
+    v.wheelEvent(QWheelEvent(QPointF(400, 300), QPointF(400, 300), QPoint(), QPoint(dx, dy), Qt.NoButton,
+                             Qt.NoModifier, Qt.NoScrollPhase, False))
+
+
+def test_wheel_ignores_horizontal_and_scales_by_delta(qapp, black):
+    v = PointViewport()
+    d = v.dist
+    wheel(v, 120, 0)  # sideways trackpad scroll: no zoom
+    assert v.dist == d
+    wheel(v, 0, 12)  # a tenth of a notch zooms a tenth as much
+    assert v.dist == pytest.approx(d * 0.9 ** 0.1)
+    v.deleteLater()
+
+
+def test_bad_packed_array_and_nan_intensity(qapp, black):
+    import warnings
+    v = PointViewport()
+    layers = [('hes', np.zeros((3, 3), np.float32), np.array([np.nan, 50, 100]), None)]
+    with pytest.raises(ValueError):
+        v.set_layers(layers, pack(layers[:0], v.colors))
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')  # NaN must not warn on every live frame
+        assert pack(layers, v.colors)['c'][:, 3].tolist() == [0, 180, 255]
+    v.deleteLater()
+
+
+def test_source_toggle_and_view_state_survive_rebuild(qapp, black):
+    v = PointViewport(sources=['Fused', 'Hesai', 'Livox'], source=1)
+    assert v.source_toggles.group.checkedId() == 1
+    v.set_source(2)
+    assert v.source_toggles.group.checkedId() == 2
+    drag(v, (400, 300), (450, 280))
+    v.set_color_mode(HEIGHT)
+    st = v.view_state()
+    w = PointViewport()
+    w.set_view_state(st)
+    assert (w.yaw, w.pitch, w.dist, w.cmode) == (v.yaw, v.pitch, v.dist, HEIGHT)
+    assert w.cmode_toggles.group.checkedId() == HEIGHT and w.view_matrix() == v.view_matrix()
+    v.deleteLater()
+    w.deleteLater()
+
+
+def test_shader_failure_shows_message_not_tracebacks(qapp, black, monkeypatch):
+    import sys
+
+    from lynx_recorder import viewport
+    errors = []
+    monkeypatch.setattr(sys, 'excepthook', lambda *a: errors.append(a))
+    monkeypatch.setattr(viewport, 'FS', '#version 999\nbroken')
+    v = PointViewport()
+    v.resize(400, 300)
+    v.show()
+    for _ in range(3):
+        qapp.processEvents()
+    v.update()
+    qapp.processEvents()
+    assert errors == [] and v.gl is None
+    assert v.gl_msg is not None and v.gl_msg.isVisible() and v.gl_msg.text() == 'OPENGL 3.3 UNAVAILABLE'
+    v.close()
+    v.deleteLater()
