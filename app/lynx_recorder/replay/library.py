@@ -42,8 +42,13 @@ def describe(folder, now=None):
         meta = json.loads((Path(folder) / 'session.json').read_text())
     except (OSError, ValueError):
         return None
-    if not isinstance(meta, dict):
+    try:
+        return _describe(folder, meta, now)
+    except (ValueError, TypeError, AttributeError):  # one malformed session.json must not empty the whole list
         return None
+
+
+def _describe(folder, meta, now):
     start, end = _utc(meta.get('created_utc')), _utc(meta.get('ended_utc'))
     now = now or datetime.now().astimezone()
     if start:
@@ -57,7 +62,7 @@ def describe(folder, now=None):
     size = sum(int(s.get('bytes') or 0) for s in streams.values() if isinstance(s, dict))
     size_s = f'{size / 1e9:.1f} GB' if size >= 1e9 else f'{size / 1e6:.0f} MB'
     badge = sync_badge(meta)
-    return {'path': str(folder), 'name': meta.get('name') or Path(folder).name, 'date': date,
+    return {'path': str(folder), 'name': str(meta.get('name') or Path(folder).name), 'date': date,
             'duration': _clock((end - start).total_seconds()) if start and end else '—', 'size': size_s,
             'badge': badge, 'streams': [v for k, v in STREAM_LABELS.items() if k in streams],
             'sort': meta.get('created_utc') or ''}
@@ -84,7 +89,7 @@ class Library(QWidget):
         self.search.setPlaceholderText('Search recordings')
         self.search.textChanged.connect(self.filter)
         self.list = QListWidget()
-        self.list.itemClicked.connect(lambda it: self.openRequested.emit(it.data(256)))
+        self.list.itemClicked.connect(self._clicked)
         self.empty = L('NO RECORDINGS FOUND', 'meta')
         self.empty.hide()
         lay = V(H(L('Recordings', 'h'), None, self.busy_lbl, folder), self.search, self.list, self.empty, spacing=12,
@@ -92,6 +97,10 @@ class Library(QWidget):
         self.setLayout(lay)
         self._scanned.connect(self._on_scanned)
         self.rescan()
+
+    def _clicked(self, it):
+        if it.data(256) != self.current:  # the open recording: keep the operator's place
+            self.openRequested.emit(it.data(256))
 
     def rescan(self, root=None):
         self.root = root or self.root

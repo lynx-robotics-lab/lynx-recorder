@@ -13,12 +13,22 @@ def _speed(s):
     return f'{s:g}×'
 
 
+def _dim(b, name, size, fill=None):
+    """Give `b` an fg4 icon when disabled (Qt's own disabled tint lightens it on Black)."""
+    ic = b.icon()
+    ic.addPixmap(icon(name, T['fg4'], size, fill=fill and T['fg4']).pixmap(QSize(size, size), 2.0), QIcon.Disabled)
+    b.setIcon(ic)
+
+
 class Transport(QWidget):
     def __init__(self, step=0, speed=3, cal=0):
         super().__init__()
         self.setObjectName('footer')
         self.first, self.prev = ibtn('skip-back', 'First frame'), ibtn('step-back', 'Previous frame')
         self.next, self.last = ibtn('step-forward', 'Next frame'), ibtn('skip-forward', 'Last frame')
+        for b, name in ((self.first, 'skip-back'), (self.prev, 'step-back'), (self.next, 'step-forward'),
+                        (self.last, 'skip-forward')):
+            _dim(b, name, 18)
         self.play = QPushButton()
         self.play.setObjectName('primary')
         self.play.setIconSize(QSize(16, 16))
@@ -28,9 +38,7 @@ class Transport(QWidget):
         self.speed = toggles([_speed(s) for s in SPEEDS], speed)
         self.cal = toggles(['AS RECORDED', 'LATEST'], cal)
         self.export = ibtn('download', 'Export comes in a later build', color=T['fg4'])
-        ic = self.export.icon()
-        ic.addPixmap(ic.pixmap(QSize(18, 18), 2.0), QIcon.Disabled)  # keep fg4; Qt's own disabled tint lightens it on Black
-        self.export.setIcon(ic)
+        _dim(self.export, 'download', 18)
         self.export.setEnabled(False)
         self.setLayout(H(H(self.first, self.prev, self.play, self.next, self.last, spacing=10), QWidget(),
                          L('STEP', 'meta'), self.step, L('SPEED', 'meta'), self.speed, None,
@@ -39,4 +47,10 @@ class Transport(QWidget):
     def set_playing(self, on):
         name = 'pause' if on else 'play'
         self.play.setIcon(icon(name, T['on_acc'], 16, fill=T['on_acc']))
+        _dim(self.play, name, 16, fill=True)
         self.play.setToolTip('Pause' if on else 'Play')
+
+    def set_active(self, on):
+        """Frame buttons work only with a recording open."""
+        for b in (self.first, self.prev, self.play, self.next, self.last):
+            b.setEnabled(on)

@@ -1,9 +1,11 @@
 """Replay screen: library on the left; viewport, timeline, transport bar and IMU strip on the right (preview2.py)."""
 from datetime import datetime, timezone
 
+import numpy as np
+from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import QHBoxLayout, QVBoxLayout, QWidget
 
-from ..viewport import PointViewport
+from ..viewport import VERTEX, PointViewport
 from ..widgets import div, panel
 from .imu_strip import ImuStrip
 from .library import Library
@@ -58,13 +60,15 @@ class ReplayScreen(QWidget):
         pl.opened.connect(self.on_opened)
         pl.frameShown.connect(self.on_frame)
         pl.playingChanged.connect(tr.set_playing)
+        # shown only while Replay is the visible tab; a focused search box keeps its own keys
+        for key, fn in (('Space', lambda: pl.play(not pl.playing)), ('Left', lambda: pl.step(-1)),
+                        ('Right', lambda: pl.step(+1)), ('Home', pl.first), ('End', pl.last_frame)):
+            QShortcut(QKeySequence(key), self, fn)
 
         tr.set_playing(pl.playing)
-        self.view.set_readout('—', 'NO RECORDING OPEN', 'fg3')
-        if pl.ix:
-            self.on_opened(pl.ix)
-            if pl.last:
-                self.on_frame(pl.last)  # stale colours for a moment; set_colors below re-decodes
+        self.on_opened(pl.ix)  # None: the last open error, if any, else "no recording"
+        if pl.ix and pl.last:
+            self.on_frame(pl.last)  # stale colours for a moment; set_colors below re-decodes
         self.set_busy(pl.busy)
         pl.set_colors(self.view.colors)
 
@@ -74,23 +78,36 @@ class ReplayScreen(QWidget):
             self.view.set_readout('…', 'OPENING RECORDING', 'fg3')
 
     def on_opened(self, ix):
-        if isinstance(ix, Exception):
-            self.view.set_readout('—', f'COULD NOT OPEN: {ix}'.upper()[:80], 'warn')
-            return
-        self.library.select(str(ix.path))
-        self.timeline.set_index(ix)
-        if not ix.n:
+        """A new session (Index), a failed open (exception; `player.error` names it) or nothing (None)."""
+        pl = self.player
+        ok = ix is not None and not isinstance(ix, Exception)
+        self.view.tag = None
+        self.view.set_layers([], np.empty(0, VERTEX))
+        self.imu.set_data(None, 0)
+        self.timeline.set_index(ix if ok else None)
+        self.library.select(str(ix.path) if ok else None)  # after a failure nothing is loaded, so nothing is marked
+        self.transport.set_active(ok and ix.n > 0)
+        if ok and ix.n:
+            self.view.set_readout('…', 'LOADING FRAME', 'fg3')
+        elif ok:
             self.view.set_readout('—', 'NO FRAMES IN THIS RECORDING', 'warn')
+        elif pl.error:
+            self.view.set_tag('COULD NOT OPEN', pl.error[0], 'warn')
+            self.view.set_readout('—', pl.error[1].upper()[:80], 'warn')
+        else:
+            self.view.set_readout('—', 'NO RECORDING OPEN', 'fg3')
 
     def on_frame(self, f):
         self.view.set_layers(f['layers'], f['packed'])
         if f.get('error'):
             self.view.set_tag('DECODE ERROR', f['error'][:40].upper(), 'warn')
+        elif self.player.ix and self.player.ix.no_correction:
+            self.view.set_tag('HESAI', 'NO CORRECTION FILE', 'warn')
         elif f['uncalibrated']:
             self.view.set_tag('FUSION', 'UNCALIBRATED', 'warn')
         else:
             self.view.tag = None
         self.view.set_readout(f"{f['h'] + 1}",
-                              f"FRAME / {f['n']}   ·   {timecode(f['t_ns'])} {'PTP' if f['ptp'] else 'UTC'}", 'fg3')
+                              f"FRAME / {f['n']}   ·   {timecode(f['t_ns'])} {f['clock']}", 'fg3')
         self.timeline.set_playhead(f['t_host'])
         self.imu.set_data(f['imu'], f['t_ns'])

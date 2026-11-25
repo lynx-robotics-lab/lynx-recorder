@@ -13,7 +13,7 @@ from PySide6.QtGui import QPainter
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from PySide6.QtWidgets import QApplication
 
-from . import fonts
+from . import calibration, fonts
 from .main_window import TABS, MainWindow
 from .settings import APP, ORG, Settings
 from .viewport import grab_with_children
@@ -54,6 +54,7 @@ def main(argv=None):
     app.setOrganizationName(ORG)
     app.setApplicationName(APP)
     fonts.load()
+    calibration.load_latest()  # first run: import hesai_livox's extrinsic, so rigd records it from the start
     win = MainWindow(Settings())
     win.show()
     if args.shots:

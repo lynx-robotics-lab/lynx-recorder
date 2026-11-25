@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QFileDialog, QHBoxLay
                                QPushButton, QStackedWidget, QVBoxLayout, QWidget)
 
 from . import __version__, theme
+from .replay.library import Library
 from .replay.screen import ReplayScreen
 from .theme import T
 from .widgets import H, L, ibtn, panel
@@ -152,3 +153,5 @@ class MainWindow(QMainWindow):
         if d:
             self.settings.recordings_root = d
             self.refresh_disk()
+            for lib in self.findChildren(Library):
+                lib.rescan(d)

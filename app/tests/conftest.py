@@ -61,3 +61,11 @@ def xdg(tmp_path, monkeypatch) -> pathlib.Path:
     (tmp_path / "run").mkdir(mode=0o700)
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
     return tmp_path / "config"
+
+
+@pytest.fixture(autouse=True)
+def no_import(monkeypatch, tmp_path):
+    """Never pick up this PC's real hesai_livox/extrinsic.json."""
+    from lynx_recorder import calibration
+
+    monkeypatch.setattr(calibration, "HESAI_LIVOX", tmp_path / "absent" / "extrinsic.json")

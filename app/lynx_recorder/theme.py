@@ -78,6 +78,7 @@ QPushButton {{ background: transparent; border: 1px solid {t['edge']}; border-ra
 QPushButton:hover {{ border-color: {t['fg2']}; }}
 QPushButton:disabled {{ color: {t['fg4']}; border-color: {t['line']}; }}
 QPushButton#primary {{ background: {t['acc_fill']}; color: {t['on_acc']}; border: 1px solid {t['acc_fill']}; font-weight: 600; }}
+QPushButton#primary:disabled {{ background: transparent; border-color: {t['line']}; }}
 QPushButton#rec {{ background: {t['void']}; border: 1px solid {t['edge']}; border-radius: 3px; padding: 13px; font-size: 14px; font-weight: 600; }}
 QPushButton#rec:hover {{ border-color: {t['rec']}; }}
 QPushButton#ib {{ background: transparent; border: none; padding: 3px; }}

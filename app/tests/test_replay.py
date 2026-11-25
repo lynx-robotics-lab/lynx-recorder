@@ -11,18 +11,12 @@ from PySide6.QtCore import QPoint, Qt
 from PySide6.QtGui import QColor
 from PySide6.QtTest import QTest
 
-from lynx_recorder import calibration, theme
+from lynx_recorder import calibration, main_window as main_window_mod, theme
 from lynx_recorder.main_window import MainWindow
 from lynx_recorder.replay import library, player as P
 from lynx_recorder.settings import Settings
 
 EXTR = {'x': 0.1, 'y': -0.2, 'z': 0.3, 'roll': 0.01, 'pitch': -0.02, 'yaw': 1.37}
-
-
-@pytest.fixture(autouse=True)
-def no_import(monkeypatch, tmp_path):
-    """Never pick up this PC's real hesai_livox/extrinsic.json."""
-    monkeypatch.setattr(calibration, 'HESAI_LIVOX', tmp_path / 'absent' / 'extrinsic.json')
 
 
 def wait_until(qapp, cond, timeout=10.0):
@@ -275,3 +269,129 @@ def test_rebuild_keeps_session(qapp, win, mini_session):
     wait_until(qapp, lambda: sc.view.readout[0] == '4')
     i = len(pl.last['layers'][0][1])
     assert tuple(sc.view.data['c'][i, :3]) == (0x00, 0x83, 0x9e)  # Livox points packed in the new colour
+
+
+# ---------------------------------------------------------------- review round 1
+def test_failed_open_clears_session_and_names_folder(qapp, win, mini_session, tmp_path, monkeypatch):
+    root = tmp_path / 'root'
+    good, bad = root / '2026-11-25_12-00-00_good', root / '2026-11-25_12-00-01_bad'
+    shutil.copytree(mini_session, good)
+    shutil.copytree(mini_session, bad)
+    (bad / 'livox_points.rpk').unlink()
+    monkeypatch.setattr(main_window_mod.QFileDialog, 'getExistingDirectory', lambda *a: str(root))
+    win.pick_root()  # the settings menu's folder change rescans the Replay list
+    sc, pl = screen(win), win.replay_player
+    lib = sc.library
+    wait_until(qapp, lambda: lib.list.count() == 2)
+    row = {r['path']: i for i, r in enumerate(lib.rows)}
+    lib.list.itemClicked.emit(lib.list.item(row[str(good)]))
+    wait_until(qapp, lambda: pl.ix is not None and pl.shown is not None)
+    step(qapp, pl, +1, P.FUSED)
+    lib.list.itemClicked.emit(lib.list.item(row[str(good)]))  # the open recording: ignored, place kept
+    assert not pl.busy and pl.shown[0] == 1
+    lib.list.itemClicked.emit(lib.list.item(row[str(bad)]))
+    wait_until(qapp, lambda: not pl.busy)
+    assert pl.ix is None and pl.last is None and lib.list.currentRow() == -1  # nothing loaded, nothing marked
+    assert sc.view.tag == ('COULD NOT OPEN', bad.name, 'warn') and sc.view.readout[2] == 'warn'
+    assert len(sc.view.data) == 0 and sc.timeline.ix is None
+    assert not sc.transport.next.isEnabled() and not sc.transport.play.isEnabled()
+    pl.step(+1), pl.play(True)
+    assert pl.wanted is None and not pl.playing and sc.view.tag[0] == 'COULD NOT OPEN'
+    win.set_theme('White')  # a rebuild keeps the error
+    assert screen(win).view.tag == ('COULD NOT OPEN', bad.name, 'warn')
+    lib = screen(win).library
+    wait_until(qapp, lambda: lib.list.count() == 2)
+    lib.list.itemClicked.emit(lib.list.item(row[str(good)]))
+    wait_until(qapp, lambda: pl.ix is not None and pl.shown is not None)
+    assert pl.error is None and screen(win).transport.next.isEnabled() and lib.list.currentRow() == row[str(good)]
+
+
+def test_no_correction_is_said_and_clock_not_utc(qapp, win, mini_session, tmp_path):
+    d = tmp_path / mini_session.name
+    shutil.copytree(mini_session, d)
+    (d / 'hesai_correction.dat').unlink()
+    pl = open_session(qapp, win, d)
+    assert not pl.ix.hesai and pl.ix.no_correction and pl.ix.n == 30  # Livox is the master
+    sc = screen(win)
+    sc.view.sourceChanged.emit(P.HESAI)
+    wait_until(qapp, lambda: pl.shown == pl.wanted and pl.last['layers'] == [])
+    assert sc.view.tag == ('HESAI', 'NO CORRECTION FILE', 'warn')
+    assert sc.view.readout[1].endswith('SENSOR')  # unsynced Livox time is not UTC
+    sc.view.sourceChanged.emit(P.FUSED)
+
+
+def test_uncalibrated_only_with_livox_points(qapp, win, mini_session_gap):
+    pl = open_session(qapp, win, mini_session_gap)
+    while pl.shown[2] > pl.shown[1]:
+        step(qapp, pl, +1, P.FUSED)
+    assert not pl.last['uncalibrated'] and screen(win).view.tag is None
+
+
+def test_prefetch_follows_step_mode(qapp, win, mini_session):
+    pl = open_session(qapp, win, mini_session)
+    pl.step_mode = P.LIVOX
+    k = step(qapp, pl, +1, P.LIVOX)
+    nk = pl.next_key(k, +1, P.LIVOX)
+    wait_until(qapp, lambda: (pl.gen, nk) in pl.cache)
+    assert nk != pl.ix.key(k[0] + 1) or nk[2] - nk[1] == 1
+
+
+def test_error_frame_keeps_time(qapp, win, mini_session):
+    pl = open_session(qapp, win, mini_session)
+    f = P.error_frame(pl.ix.key(5), pl.ix, ValueError('x'))
+    assert f['t_ns'] == pl.ix.tm[5] and f['t_host'] == pl.ix.master_host[5] and f['clock'] == 'UTC'
+
+
+def test_shortcuts(qapp, win, mini_session):
+    pl = open_session(qapp, win, mini_session)
+    win.show()
+    win.activateWindow()
+    assert QTest.qWaitForWindowActive(win)
+    sc = screen(win)
+    QTest.keyClick(sc, Qt.Key_Right)
+    wait_until(qapp, lambda: pl.shown == pl.wanted)
+    assert pl.shown[0] == 1
+    QTest.keyClick(sc, Qt.Key_End)
+    wait_until(qapp, lambda: pl.shown == pl.wanted)
+    assert pl.shown[0] == 30
+    QTest.keyClick(sc, Qt.Key_Home)
+    wait_until(qapp, lambda: pl.shown == pl.wanted)
+    sc.library.search.setFocus()
+    QTest.keyClick(sc.library.search, Qt.Key_Space)  # typed into the search box, not play
+    assert sc.library.search.text() == ' ' and not pl.playing
+    sc.library.search.clear()
+    sc.transport.play.setFocus()
+    QTest.keyClick(sc.transport.play, Qt.Key_Space)
+    qapp.processEvents()
+    assert pl.playing  # toggled once, not twice
+    pl.play(False)
+    win.go(0)
+    QTest.keyClick(win, Qt.Key_Right)  # another tab: no step
+    qapp.processEvents()
+    assert pl.wanted[0] == 0
+
+
+def test_describe_survives_bad_fields(tmp_path, mini_session):
+    shutil.copytree(mini_session, tmp_path / 'good')
+    for name, patch in (('date', {'created_utc': 'yesterday'}), ('bytes', {'streams': {'hesai': {'bytes': 'lots'}}}),
+                        ('list', None)):
+        d = tmp_path / name
+        d.mkdir()
+        meta = json.loads((mini_session / 'session.json').read_text())
+        (d / 'session.json').write_text(json.dumps([] if patch is None else {**meta, **patch}))
+    nm = tmp_path / 'numname'
+    nm.mkdir()
+    (nm / 'session.json').write_text(json.dumps({**json.loads((mini_session / 'session.json').read_text()), 'name': 7}))
+    assert sorted(r['name'] for r in library.scan(tmp_path)) == ['7', 'mini']
+
+
+def test_calibration_rejects_bad_values(xdg, tmp_path, monkeypatch):
+    for bad in (float('nan'), float('inf'), 10 ** 400):
+        assert calibration.valid({**EXTR, 'yaw': bad}) is None
+    src = tmp_path / 'extrinsic.json'
+    monkeypatch.setattr(calibration, 'HESAI_LIVOX', src)
+    src.write_text('{not json')
+    assert calibration.load_latest() is None
+    src.write_text(json.dumps(EXTR))
+    monkeypatch.setattr(calibration, 'save_new', lambda *a: (_ for _ in ()).throw(PermissionError('read-only')))
+    assert calibration.load_latest() is None  # unwritable config: uncalibrated, not a crash

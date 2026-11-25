@@ -4,6 +4,7 @@
 rigd copies it verbatim into each session, and `rigpy.fuse_transform` reads those six keys directly.
 """
 import json
+import math
 import os
 from datetime import datetime, timezone
 from pathlib import Path
@@ -15,10 +16,13 @@ HESAI_LIVOX = Path('/home/mt-labpc/HESAI lidar/hesai_livox/extrinsic.json')  # t
 
 
 def valid(cal):
-    """`cal` if it is a usable extrinsic (all six keys numeric), else None (treated as uncalibrated)."""
-    if isinstance(cal, dict) and all(isinstance(cal.get(k), (int, float)) and not isinstance(cal.get(k), bool) for k in KEYS):
-        return cal
-    return None
+    """`cal` if it is a usable extrinsic (all six keys finite numbers), else None (treated as uncalibrated)."""
+    def ok(v):
+        try:
+            return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+        except OverflowError:  # a huge JSON int
+            return False
+    return cal if isinstance(cal, dict) and all(ok(cal.get(k)) for k in KEYS) else None
 
 
 def _write(path, obj):
@@ -46,12 +50,11 @@ def load_latest():
     """The current calibration dict, or None. On first run imports hesai_livox's extrinsic.json if present."""
     p = config_dir() / 'calibration.json'
     if not p.exists():
-        if not HESAI_LIVOX.exists():
+        try:  # a damaged source or an unwritable config dir means uncalibrated, never a crash
+            src = valid(json.loads(HESAI_LIVOX.read_text())) if HESAI_LIVOX.exists() else None
+            return src and save_new(src, {k: v for k, v in src.items() if k not in KEYS}, 'imported from hesai_livox')
+        except (OSError, ValueError):
             return None
-        src = valid(json.loads(HESAI_LIVOX.read_text()))
-        if src is None:
-            return None
-        return save_new(src, {k: v for k, v in src.items() if k not in KEYS}, 'imported from hesai_livox')
     try:
         return valid(json.loads(p.read_text()))
     except (OSError, ValueError):

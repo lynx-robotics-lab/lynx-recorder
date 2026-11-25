@@ -95,6 +95,7 @@ class Index:
         s = self.session = rigpy.Session(str(path))
         self.meta, self.streams = s.meta, s.streams
         self.hesai = 'hesai' in self.streams and s.hesai_correction_ok and s.frame_count('hesai') > 0
+        self.no_correction = 'hesai' in self.streams and not s.hesai_correction_ok  # Hesai recorded but not decodable
         self.imu = 'livox_imu' in self.streams
         empty = np.empty(0, np.int64)
         self.tl = s.frame_times('livox_points').astype(np.int64) if 'livox_points' in self.streams else empty
@@ -136,7 +137,7 @@ def decode(ix, key, extrinsic, source, colors):
     """Read and fuse one frame, pack it for the viewport and read the IMU around it. Runs in a worker."""
     h, l0, l1 = key
     s, layers, sync = ix.session, [], []
-    t, t_host = int(ix.tm[h]), int(ix.master_host[h]) if len(ix.master_host) else int(ix.tm[h])
+    t, t_host = frame_times(ix, h)
     if ix.hesai and source != LIVOX:
         f = s.read_frame('hesai', h)
         layers.append(('hes', f['xyz'], f['intensity'], None))
@@ -149,15 +150,27 @@ def decode(ix, key, extrinsic, source, colors):
         layers.append(('liv', xyz, np.concatenate([f['intensity'] for f in fs]), None))
         sync += [f['sync'] for f in fs]
     sync = np.concatenate(sync) if sync else np.empty(0, np.uint8)
-    return {'key': key, 'h': h, 'n': ix.n, 't_ns': t, 't_host': t_host,
-            'ptp': bool(len(sync)) and bool((sync == 2).all()), 'layers': layers, 'packed': pack(layers, colors),
+    ptp = bool(len(sync)) and bool((sync == 2).all())
+    # Hesai packets carry UTC; Livox sensor time without PTP may count from boot, so claim nothing for it
+    return {'key': key, 'h': h, 'n': ix.n, 't_ns': t, 't_host': t_host, 'clock': clock(ix, ptp),
+            'ptp': ptp, 'layers': layers, 'packed': pack(layers, colors),
             'imu': s.read_imu(max(0, t - IMU_HALF_NS), t + IMU_HALF_NS) if ix.imu else None,
-            'uncalibrated': extrinsic is None and source != HESAI and bool(len(ix.tl))}
+            'uncalibrated': extrinsic is None and source != HESAI and l1 > l0}
 
 
-def error_frame(key, n, err):
-    return {'key': key, 'h': key[0], 'n': n, 't_ns': 0, 't_host': 0, 'ptp': False, 'layers': [],
-            'packed': np.empty(0, VERTEX), 'imu': None, 'uncalibrated': False, 'error': str(err)}
+def frame_times(ix, h):
+    """(sensor ns, host ns) of master frame `h`."""
+    return int(ix.tm[h]), int(ix.master_host[h]) if len(ix.master_host) else int(ix.tm[h])
+
+
+def clock(ix, ptp):
+    return 'PTP' if ptp else 'UTC' if ix.hesai else 'SENSOR'
+
+
+def error_frame(key, ix, err):
+    t, t_host = frame_times(ix, key[0])
+    return {'key': key, 'h': key[0], 'n': ix.n, 't_ns': t, 't_host': t_host, 'clock': clock(ix, False), 'ptp': False,
+            'layers': [], 'packed': np.empty(0, VERTEX), 'imu': None, 'uncalibrated': False, 'error': str(err)}
 
 
 class Player(QObject):
@@ -178,6 +191,7 @@ class Player(QObject):
         self.colors = {}
         self.wanted = self.shown = None
         self.last = None  # last frame shown, for a rebuilt screen
+        self.error = None  # (folder name, message) of the last failed open, until the next successful one
         self.cache, self.inflight, self.gen, self.open_gen = OrderedDict(), set(), 0, 0
         self.playing, self.anchor = False, (0.0, 0)
         self.timer = QTimer(self, interval=10, timeout=self._tick)
@@ -190,22 +204,24 @@ class Player(QObject):
         self.open_gen += 1
         self.busy = True
         self.busyChanged.emit(True)
-        submit(self.pool, self._indexed, self.open_gen, Index, path)
+        submit(self.pool, self._indexed, (self.open_gen, path), Index, path)
 
     def _on_indexed(self, msg):
-        g, ix = msg
+        (g, path), ix = msg
         if g != self.open_gen:
             return
         self.busy = False
         self.busyChanged.emit(False)
-        if isinstance(ix, Exception):
-            self.opened.emit(ix)
-            return
-        self.ix, self.wanted, self.last = ix, None, None
-        self._load_calibration()
+        failed = isinstance(ix, Exception)
+        # nothing of the previous session survives, so step/play can't wander through it under an error
+        self.ix, self.wanted, self.last = (None if failed else ix), None, None
+        self.error = (Path(path).name, str(ix)) if failed else None
+        if not failed:
+            self._load_calibration()
+        self.invalidate()  # new generation: decodes still in flight for the old session are dropped
         self.opened.emit(ix)
-        if ix.n:
-            self.invalidate(ix.key(0))
+        if self.ix and self.ix.n:
+            self.go(self.ix.key(0))
 
     # ---------------------------------------------------------------- settings that change decoded frames
     def _load_calibration(self):
@@ -254,7 +270,7 @@ class Player(QObject):
         ck, res = msg
         self.inflight.discard(ck)
         if ck[0] == self.gen:
-            self.cache[ck] = error_frame(ck[1], self.ix.n, res) if isinstance(res, Exception) else res
+            self.cache[ck] = error_frame(ck[1], self.ix, res) if isinstance(res, Exception) else res
             while len(self.cache) > CACHE:
                 self.cache.popitem(last=False)
         if self.wanted and self.shown != self.wanted:
@@ -265,8 +281,8 @@ class Player(QObject):
         self.cache.move_to_end(ck)
         self.shown, self.last = key, self.cache[ck]
         self.frameShown.emit(self.last)
-        nk = self.ix.key(key[0] + 1)  # one-frame prefetch
-        if (self.gen, nk) not in self.cache and (self.gen, nk) not in self.inflight and len(self.inflight) < 2:
+        nk = self.next_key(key, +1, FUSED if self.playing else self.step_mode)  # prefetch what comes next
+        if nk and (self.gen, nk) not in self.cache and (self.gen, nk) not in self.inflight and len(self.inflight) < 2:
             self._decode(nk)
 
     # ---------------------------------------------------------------- navigation (user actions re-anchor playback)
@@ -275,19 +291,23 @@ class Player(QObject):
             self.go(key)
             self._anchor()
 
-    def step(self, d, mode=None):
-        """Step `d` (+1/-1) by `mode` (FUSED/HESAI/LIVOX, default the current step mode)."""
-        ix, mode = self.ix, self.step_mode if mode is None else mode
-        if not (ix and ix.n and self.wanted):
-            return
-        h, l0, l1 = self.wanted
+    def next_key(self, key, d, mode):
+        """The key one step `d` (+1/-1) from `key` by `mode`, or None at the end of the Livox frames."""
+        ix, (h, l0, l1) = self.ix, key
         if mode == LIVOX and ix.hesai:
             l = (l1 if l1 > l0 else l0) if d > 0 else l0 - 1
-            if 0 <= l < len(ix.tl):  # snap Hesai to the fused frame whose window holds this Livox frame
-                h = max(0, int(np.searchsorted(ix.tm - JITTER_NS, ix.tl[l], 'right')) - 1)
-                self._user_go((h, l, l + 1))
-        else:  # FUSED and HESAI coincide: Hesai is the master clock
-            self._user_go(ix.key(h + d))
+            if not 0 <= l < len(ix.tl):
+                return None
+            # snap Hesai to the fused frame whose window holds this Livox frame
+            return max(0, int(np.searchsorted(ix.tm - JITTER_NS, ix.tl[l], 'right')) - 1), l, l + 1
+        return ix.key(h + d)  # FUSED and HESAI coincide: Hesai is the master clock
+
+    def step(self, d, mode=None):
+        """Step `d` (+1/-1) by `mode` (FUSED/HESAI/LIVOX, default the current step mode)."""
+        if self.ix and self.ix.n and self.wanted:
+            k = self.next_key(self.wanted, d, self.step_mode if mode is None else mode)
+            if k:
+                self._user_go(k)
 
     def first(self):
         if self.ix and self.ix.n:
