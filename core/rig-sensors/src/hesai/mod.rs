@@ -26,7 +26,9 @@ const MIN_INTERVALS: usize = 8;
 const MAX_GAP_NS: u64 = 1_000_000_000;
 /// A seq this far or less behind the high-water mark is reordering; further back is a counter restart.
 const REORDER_WINDOW: u32 = 64;
-const LOCK_OFFSET_NS: i64 = 10_000;
+/// Max |offset| for the Hesai to count as PTP-locked. `ptp4l -S` (software timestamping) measured
+/// live: median 1.9 µs, p99 47 µs, max 130 µs, so a tighter bound flaps; 1 ms still excludes a real loss of sync.
+pub const HESAI_PTP_TOLERANCE_NS: i64 = 1_000_000;
 const LOCK_HOLD_NS: u64 = 5_000_000_000;
 
 /// Packet-loss accounting; pure so it can be tested without sockets.
@@ -91,7 +93,10 @@ impl LossCounter {
     }
 }
 
-/// `PtpLocked` once state is "Tracking" with |offset| < 10 µs has held for 5 s.
+/// `PtpLocked` once the CGI state is "Tracking" or "Locked" (case-insensitive prefix) with
+/// |offset| <= [`HESAI_PTP_TOLERANCE_NS`] has held for 5 s. A state with no offset part counts as
+/// good (the state decides, the offset is reported as unknown). Anything else, e.g. "Frozen", an
+/// offset over the tolerance, or an unreachable CGI, downgrades at once.
 #[derive(Default)]
 pub struct PtpLockTracker {
     good_since: Option<u64>,
@@ -104,14 +109,15 @@ impl PtpLockTracker {
             self.good_since = None;
             return SyncState::Unknown;
         };
-        match offset {
-            Some(o) if state == "Tracking" && o.abs() < LOCK_OFFSET_NS => {
-                let since = *self.good_since.get_or_insert(t_ns);
-                if t_ns.saturating_sub(since) >= LOCK_HOLD_NS {
-                    return SyncState::PtpLocked { offset_ns: o };
-                }
+        let s = state.to_ascii_lowercase();
+        let state_ok = s.starts_with("tracking") || s.starts_with("locked");
+        if state_ok && offset.is_none_or(|o| o.abs() <= HESAI_PTP_TOLERANCE_NS) {
+            let since = *self.good_since.get_or_insert(t_ns);
+            if t_ns.saturating_sub(since) >= LOCK_HOLD_NS {
+                return SyncState::PtpLocked { offset_ns: offset };
             }
-            _ => self.good_since = None,
+        } else {
+            self.good_since = None;
         }
         SyncState::Unsynced
     }

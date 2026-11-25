@@ -24,7 +24,7 @@ pub struct RawPacket {
 pub enum SyncState {
     Unknown,
     Unsynced,
-    PtpLocked { offset_ns: i64 },
+    PtpLocked { offset_ns: Option<i64> },
     PtpSynced,
 }
 
@@ -136,6 +136,6 @@ mod tests {
         let j = |s: SyncState| serde_json::to_value(s).unwrap();
         assert_eq!(j(SyncState::Unknown), serde_json::json!({"state": "unknown"}));
         assert_eq!(j(SyncState::PtpSynced), serde_json::json!({"state": "ptp_synced"}));
-        assert_eq!(j(SyncState::PtpLocked { offset_ns: -5 }), serde_json::json!({"state": "ptp_locked", "offset_ns": -5}));
+        assert_eq!(j(SyncState::PtpLocked { offset_ns: Some(-5) }), serde_json::json!({"state": "ptp_locked", "offset_ns": -5}));
     }
 }

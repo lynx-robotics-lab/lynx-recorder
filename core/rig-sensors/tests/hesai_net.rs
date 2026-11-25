@@ -1,5 +1,5 @@
 use rig_sensors::{
-    bind_udp, get_correction, recv_stamped, Hesai, HesaiCgi, LossCounter, PtcClient, PtpLockTracker, RawPacket, Sensor,
+    bind_udp, get_correction, recv_stamped, Hesai, HesaiCgi, LossCounter, PtcClient, PtpLockTracker, HESAI_PTP_TOLERANCE_NS, RawPacket, Sensor,
     SyncState,
 };
 use std::io::{Read, Write};
@@ -113,6 +113,12 @@ fn cgi_parses_ptp_status() {
     let other = CONFIG_JSON.replace("Tracking (offset: 2360 ns)", "Listening");
     let (base, _) = fake_http(move |_| other.clone());
     assert_eq!(HesaiCgi::new(base).ptp_status().unwrap(), ("Listening".to_string(), None));
+    // "Locked" seen live; format unverified, so both the bare and the "(offset: N ns)" forms parse.
+    for (raw, want) in [("Locked", ("Locked", None)), ("Locked (offset: 1500 ns)", ("Locked", Some(1500)))] {
+        let l = CONFIG_JSON.replace("Tracking (offset: 2360 ns)", raw);
+        let (base, _) = fake_http(move |_| l.clone());
+        assert_eq!(HesaiCgi::new(base).ptp_status().unwrap(), (want.0.to_string(), want.1));
+    }
 }
 
 #[test]
@@ -172,16 +178,48 @@ fn ptp_lock_requires_5s() {
     for i in 0..5 {
         assert_eq!(t.update(i * s, Some(("Tracking", Some(2360)))), SyncState::Unsynced, "t={i}");
     }
-    assert_eq!(t.update(5 * s, Some(("Tracking", Some(-2360)))), SyncState::PtpLocked { offset_ns: -2360 });
-    // offset too large resets the window
-    assert_eq!(t.update(6 * s, Some(("Tracking", Some(10_000)))), SyncState::Unsynced);
-    assert_eq!(t.update(7 * s, Some(("Tracking", Some(100)))), SyncState::Unsynced);
-    assert_eq!(t.update(11 * s, Some(("Tracking", Some(100)))), SyncState::Unsynced);
-    assert_eq!(t.update(12 * s, Some(("Tracking", Some(100)))), SyncState::PtpLocked { offset_ns: 100 });
-    // wrong state, missing offset, unreachable
-    assert_eq!(t.update(13 * s, Some(("Listening", None))), SyncState::Unsynced);
-    assert_eq!(t.update(14 * s, Some(("Tracking", None))), SyncState::Unsynced);
+    assert_eq!(t.update(5 * s, Some(("Tracking", Some(-2360)))), SyncState::PtpLocked { offset_ns: Some(-2360) });
+    // 47 µs (about the p99 of ptp4l -S) stays locked
+    assert_eq!(t.update(6 * s, Some(("Tracking", Some(47_000)))), SyncState::PtpLocked { offset_ns: Some(47_000) });
+    // over 1 ms downgrades at once and restarts the 5 s hold
+    assert_eq!(t.update(7 * s, Some(("Tracking", Some(1_200_000)))), SyncState::Unsynced);
+    assert_eq!(t.update(8 * s, Some(("Tracking", Some(100)))), SyncState::Unsynced);
+    assert_eq!(t.update(12 * s, Some(("Tracking", Some(100)))), SyncState::Unsynced);
+    assert_eq!(t.update(13 * s, Some(("Tracking", Some(100)))), SyncState::PtpLocked { offset_ns: Some(100) });
+    // the tolerance itself is inclusive
+    assert_eq!(t.update(14 * s, Some(("Tracking", Some(HESAI_PTP_TOLERANCE_NS)))), SyncState::PtpLocked { offset_ns: Some(HESAI_PTP_TOLERANCE_NS) });
+    assert_eq!(t.update(15 * s, Some(("Tracking", Some(-HESAI_PTP_TOLERANCE_NS - 1)))), SyncState::Unsynced);
+}
+
+#[test]
+fn ptp_lock_accepts_locked_state_and_missing_offset() {
+    let s = 1_000_000_000u64;
+    // "Locked" (any case, with or without an offset part) counts like "Tracking"; the state decides without an offset.
+    for (state, offset) in [("Locked", Some(3_000)), ("locked", Some(3_000)), ("LOCKED", None), ("Tracking", None)] {
+        let mut t = PtpLockTracker::default();
+        assert_eq!(t.update(0, Some((state, offset))), SyncState::Unsynced, "{state}");
+        assert_eq!(t.update(4 * s, Some((state, offset))), SyncState::Unsynced, "{state}");
+        assert_eq!(t.update(5 * s, Some((state, offset))), SyncState::PtpLocked { offset_ns: offset }, "{state}");
+    }
+}
+
+#[test]
+fn ptp_lock_downgrades_on_other_states_and_unreachable_cgi() {
+    let s = 1_000_000_000u64;
+    let mut t = PtpLockTracker::default();
+    t.update(0, Some(("Tracking", Some(100))));
+    assert_eq!(t.update(5 * s, Some(("Tracking", Some(100)))), SyncState::PtpLocked { offset_ns: Some(100) });
+    // "Frozen" is what the Hesai reports once the master is gone: unsynced at once, even with a small offset
+    assert_eq!(t.update(6 * s, Some(("Frozen", Some(100)))), SyncState::Unsynced);
+    assert_eq!(t.update(7 * s, Some(("Frozen", None))), SyncState::Unsynced);
+    assert_eq!(t.update(8 * s, Some(("Listening", None))), SyncState::Unsynced);
+    // recovery needs a fresh 5 s
+    assert_eq!(t.update(9 * s, Some(("Locked", Some(100)))), SyncState::Unsynced);
+    assert_eq!(t.update(13 * s, Some(("Locked", Some(100)))), SyncState::Unsynced);
+    assert_eq!(t.update(14 * s, Some(("Locked", Some(100)))), SyncState::PtpLocked { offset_ns: Some(100) });
+    // unreachable CGI is unknown, not unsynced, and also restarts the hold
     assert_eq!(t.update(15 * s, None), SyncState::Unknown);
+    assert_eq!(t.update(16 * s, Some(("Locked", Some(100)))), SyncState::Unsynced);
 }
 
 #[test]

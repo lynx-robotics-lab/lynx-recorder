@@ -40,7 +40,7 @@ Streams (`rig_rec::STREAMS`, the single source for names, kinds and ports):
 - `host_rx_ns`: kernel receive time (SO_TIMESTAMPNS), host ns.
 - `sensor_ts_ns`: the packet's own timestamp (Hesai: UTC fields plus microseconds; Livox: header
   timestamp). It is 0 when the packet could not be parsed. Such records are still stored raw.
-- `sync`: 0 unknown, 1 unsynced, 2 PTP. Hesai uses the PTP lock state at receive time. A Livox
+- `sync`: 0 unknown, 1 unsynced, 2 PTP. Hesai uses the PTP lock state at receive time (see the `sync_change` row below: `Tracking`/`Locked` within 1 ms, held 5 s). A Livox
   packet is 2 only if `time_type` is 1 AND `|sensor_ts_ns - host_rx_ns| <= 10 ms`
   (`rig_proto::livox_sync_code`, `LIVOX_SYNC_TOLERANCE_NS`); otherwise 1. A Mid-360 in PTP holdover
   keeps reporting `time_type` 1 while its clock drifts (about -43 ms seen live, against about
@@ -97,7 +97,7 @@ trailer: [u64 data_end]   offset just past the last complete record when the ind
   `lost`, `loss_exact` (true when counted from sequence numbers, false when estimated), `sync`,
   `last_rx_ns`, `rcvbuf_actual`, `stalled_ns`, `last_ptp`, `errors` and `recent_errors`. `sync` is
   an object: `{"state": "unknown" | "unsynced" | "ptp_synced"}`, or
-  `{"state": "ptp_locked", "offset_ns": N}`. `last_ptp` is `[state, offset_ns | null]` or null.
+  `{"state": "ptp_locked", "offset_ns": N}` (`N` is null when the CGI gave no offset). `last_ptp` is `[state, offset_ns | null]` or null.
 
 ## `events.jsonl`
 
@@ -108,7 +108,7 @@ sensor also have `sensor` (`hesai` or `livox`).
 |---|---|---|
 | `dropout_start` | `sensor`, `host_rx_ns` = last packet's receive time (the recording start when `never_received`), `never_received` (only when true) | nothing from the sensor for more than 250 ms. A sensor that never sends counts from the recording start, after a further 1 s grace, with `never_received: true`. Not raised while the sensor is blocked on our own backlog. |
 | `dropout_end` | `sensor`, `host_rx_ns`, `gap_ms`, `open` (only when true) | the next packet arrives, or at stop for an outage still open (`open: true`, `gap_ms` measured to the stop) |
-| `sync_change` | `sensor: "hesai"`, `state`: `unknown`, `unsynced` or `ptp_locked` | the Hesai lock state changes. It is locked when the CGI reports Tracking with \|offset\| < 10 µs held for 5 s. |
+| `sync_change` | `sensor: "hesai"`, `state`: `unknown`, `unsynced` or `ptp_locked` | the Hesai lock state changes. It is locked when the CGI reports `Tracking` or `Locked` (case-insensitive prefix) with \|offset\| <= 1 ms (`HESAI_PTP_TOLERANCE_NS`) held for 5 s. A state with no offset part counts as good and the state decides. Any other state (e.g. `Frozen`, seen when the master is gone), an offset over 1 ms, or an unreachable CGI (`unknown`) downgrades at once. 1 ms because `ptp4l -S` software timestamping gave offsets with median 1.9 µs, p99 47 µs and max 130 µs live. |
 | `sync_change` | `sensor: "livox"`, `state`: `ptp` or `unsynced`, `time_type` (raw header value of the packet that triggered it), `offset_ms` (sensor minus host, float, same packet; null when the packet has no sensor timestamp) | the reported Livox sync state changes. The first packet reports the initial state at once. The debounce is asymmetric, so PTP is never claimed longer than needed. Downgrade (`ptp` to `unsynced`): as soon as unsynced packets (per-packet sync 1) are more than 50% of a sliding 200 ms window, or at once for a single packet more than 20 ms (2x tolerance) from the host. Upgrade (`unsynced` to `ptp`): every packet synced for 1 s. The status `sync` follows the same state. Per-packet record codes stay authoritative; this state can lag or briefly disagree with them. |
 | `ptp_status` | `sensor: "hesai"`, `state` (raw CGI state, e.g. `Tracking`), `offset_ns` (null when the CGI gives none) | every second, whatever the lock state. Both fields are null when there is no reading (CGI unreachable, not polled yet, or a replay source). |
 | `disk_warning` | `free_bytes`, `eta_full_s` | once, when the write rate predicts the disk stop within 30 minutes |
