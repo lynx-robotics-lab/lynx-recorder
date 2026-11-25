@@ -16,15 +16,16 @@ from PySide6.QtWidgets import QApplication
 from . import fonts
 from .main_window import TABS, MainWindow
 from .settings import APP, ORG, Settings
+from .viewport import grab_with_children
 
 
 def grab(win):
-    """Screenshot of `win`, including any visible QOpenGLWidget content."""
+    """Screenshot of `win`, including any visible QOpenGLWidget content and the widgets on top of it."""
     pm = win.grab()
     p = QPainter(pm)
     for gl in win.findChildren(QOpenGLWidget):
         if gl.isVisible():
-            p.drawImage(gl.mapTo(win, QPoint(0, 0)), gl.grabFramebuffer())
+            p.drawImage(gl.mapTo(win, QPoint(0, 0)), grab_with_children(gl))
     p.end()
     return pm
 
