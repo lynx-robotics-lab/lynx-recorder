@@ -1,0 +1,65 @@
+"""`python -m lynx_recorder [--shots DIR]`.
+
+--shots renders every tab in both modes to DIR/<mode>_<n>_<tab>.png and exits. GL viewports are
+pasted in from grabFramebuffer(), because window.grab() leaves them blank under the offscreen
+platform. GL needs an X display (DISPLAY, or xvfb-run in CI).
+"""
+import argparse
+import sys
+from pathlib import Path
+
+from PySide6.QtCore import QPoint
+from PySide6.QtGui import QPainter
+from PySide6.QtOpenGLWidgets import QOpenGLWidget
+from PySide6.QtWidgets import QApplication
+
+from . import fonts
+from .main_window import TABS, MainWindow
+from .settings import APP, ORG, Settings
+
+
+def grab(win):
+    """Screenshot of `win`, including any visible QOpenGLWidget content."""
+    pm = win.grab()
+    p = QPainter(pm)
+    for gl in win.findChildren(QOpenGLWidget):
+        if gl.isVisible():
+            p.drawImage(gl.mapTo(win, QPoint(0, 0)), gl.grabFramebuffer())
+    p.end()
+    return pm
+
+
+def shots(app, win, out):
+    out.mkdir(parents=True, exist_ok=True)
+    first = win.mode
+    for mode in ('Black', 'White'):
+        win.build(mode)
+        for i, (name, _) in enumerate(TABS):
+            win.go(i)
+            for _ in range(3):
+                app.processEvents()
+            f = out / f'{mode.lower()}_{i + 1}_{name.lower()}.png'
+            grab(win).save(str(f))
+            print(f)
+    win.build(first)  # leave the user's saved theme as it was
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog='lynx-recorder')
+    ap.add_argument('--shots', type=Path, metavar='DIR', help='render every tab in both modes to PNG and exit')
+    args, qt_args = ap.parse_known_args(argv)
+    app = QApplication([sys.argv[0], *qt_args])
+    app.setOrganizationName(ORG)
+    app.setApplicationName(APP)
+    fonts.load()
+    win = MainWindow(Settings())
+    win.show()
+    if args.shots:
+        shots(app, win, args.shots)
+        win.close()
+        return 0
+    return app.exec()
+
+
+if __name__ == '__main__':
+    sys.exit(main())

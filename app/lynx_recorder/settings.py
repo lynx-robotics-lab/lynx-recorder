@@ -1,0 +1,59 @@
+"""User settings: `$XDG_CONFIG_HOME/lynx-recorder/settings.ini` (QSettings, INI format)."""
+import os
+from pathlib import Path
+
+from PySide6.QtCore import QSettings, QStandardPaths
+
+ORG, APP = 'Lynx Robotics Lab', 'Lynx Recorder'
+REPO = Path(__file__).resolve().parents[2]
+DEFAULTS = {
+    'theme': 'Black',
+    'recordings_root': str(Path.home() / 'LidarRecordings'),
+    'sensors/hesai_ip': '192.168.1.201',
+    'sensors/livox_ip': '192.168.1.3',
+    'sensors/host_ip': '192.168.1.100',
+}
+
+
+def config_dir() -> Path:
+    """`~/.config/lynx-recorder` (honours XDG_CONFIG_HOME)."""
+    return Path(QStandardPaths.writableLocation(QStandardPaths.GenericConfigLocation)) / 'lynx-recorder'
+
+
+class Settings:
+    def __init__(self):
+        self.q = QSettings(str(config_dir() / 'settings.ini'), QSettings.IniFormat)
+
+    def _get(self, key):
+        return str(self.q.value(key, DEFAULTS.get(key)))
+
+    def _set(self, key, value):
+        self.q.setValue(key, value)
+        self.q.sync()
+
+    theme = property(lambda s: 'White' if s._get('theme') == 'White' else 'Black', lambda s, v: s._set('theme', v))
+    recordings_root = property(lambda s: s._get('recordings_root'), lambda s, v: s._set('recordings_root', str(v)))
+    hesai_ip = property(lambda s: s._get('sensors/hesai_ip'), lambda s, v: s._set('sensors/hesai_ip', v))
+    livox_ip = property(lambda s: s._get('sensors/livox_ip'), lambda s, v: s._set('sensors/livox_ip', v))
+    host_ip = property(lambda s: s._get('sensors/host_ip'), lambda s, v: s._set('sensors/host_ip', v))
+
+    @property
+    def rigd_path(self):
+        """Saved path, else `$LYNX_RIGD`, else the repo's release build."""
+        return self.q.value('rigd_path') or os.environ.get('LYNX_RIGD') or str(REPO / 'core/target/release/rigd')
+
+    @rigd_path.setter
+    def rigd_path(self, v):
+        self._set('rigd_path', str(v))
+
+    def point_color(self, mode, key):
+        """User-chosen '#rrggbb' for sensor `key` ('hes'/'liv') in `mode`, or None for the theme default."""
+        return self.q.value(f'points/{mode}/{key}') or None
+
+    def set_point_color(self, mode, key, hexc):
+        """Save a point colour; None resets to the theme default."""
+        if hexc is None:
+            self.q.remove(f'points/{mode}/{key}')
+            self.q.sync()
+        else:
+            self._set(f'points/{mode}/{key}', hexc)

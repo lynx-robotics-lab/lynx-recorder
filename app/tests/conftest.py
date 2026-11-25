@@ -37,3 +37,27 @@ def mini_session(mini_session_files) -> pathlib.Path:
 def mini_session_gap(mini_session_gap_files) -> pathlib.Path:
     """Same, but with no Livox packets (points or IMU) in [0.5 s, 2.5 s) after the start."""
     return mini_session_gap_files["session"]
+
+
+@pytest.fixture(scope="session")
+def qapp():
+    """One offscreen QApplication for the whole run, with the bundled fonts loaded."""
+    import os
+
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    from PySide6.QtWidgets import QApplication
+
+    from lynx_recorder import fonts
+
+    app = QApplication.instance() or QApplication([])
+    fonts.load()
+    return app
+
+
+@pytest.fixture
+def xdg(tmp_path, monkeypatch) -> pathlib.Path:
+    """Scope QSettings and runtime files to a temp dir; returns the config home."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    (tmp_path / "run").mkdir(mode=0o700)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+    return tmp_path / "config"
