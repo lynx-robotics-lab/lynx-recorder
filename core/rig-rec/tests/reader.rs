@@ -1,0 +1,187 @@
+use chrono::{TimeZone, Utc};
+use rig_rec::{load_or_build_index, RecHeader, SessionReader, SessionWriter, StreamReader, StreamWriter};
+use std::path::Path;
+
+fn hdr(i: u64, kind: u8) -> RecHeader {
+    RecHeader { host_rx_ns: 1000 + i, sensor_ts_ns: 5000 + i * 7, sync: (i % 3) as u8, kind, len: 0 }
+}
+
+/// 1262-byte Hesai packet whose block 0 has azimuth `az` (centi-degrees).
+fn hesai_pkt(az: u16) -> Vec<u8> {
+    let mut b = vec![0u8; 1262];
+    for i in 0..10 {
+        b[i * 124..i * 124 + 2].copy_from_slice(&0xFFEEu16.to_le_bytes());
+    }
+    b[2..4].copy_from_slice(&az.to_le_bytes());
+    b[1240 + 14] = 0x39;
+    b[1240 + 16..1240 + 22].copy_from_slice(&[126, 11, 25, 10, 45, 19]);
+    b
+}
+
+/// Writes `payloads` as kind-`kind` records into `<dir>/<name>.rpk`; returns the path.
+fn write_stream(dir: &Path, name: &str, kind: u8, payloads: &[Vec<u8>]) -> std::path::PathBuf {
+    let p = dir.join(format!("{name}.rpk"));
+    let mut w = StreamWriter::create(&p).unwrap();
+    for (i, pl) in payloads.iter().enumerate() {
+        w.append(hdr(i as u64, kind), pl).unwrap();
+    }
+    w.flush_sync().unwrap();
+    p
+}
+
+#[test]
+fn reader_roundtrip() {
+    let dir = tempfile::tempdir().unwrap();
+    let payloads: Vec<Vec<u8>> = (0..1000u32).map(|i| vec![i as u8; (i % 50) as usize]).collect();
+    let p = write_stream(dir.path(), "a", 1, &payloads);
+    let r = StreamReader::open(&p).unwrap();
+    assert_eq!(r.truncated_bytes(), 0);
+    let got: Vec<_> = r.iter().collect();
+    assert_eq!(got.len(), 1000);
+    let mut off = 8u64;
+    for (i, (o, h, pl)) in got.iter().enumerate() {
+        let e = hdr(i as u64, 1);
+        assert_eq!(*o, off);
+        assert_eq!((h.host_rx_ns, h.sensor_ts_ns, h.sync, h.kind), (e.host_rx_ns, e.sensor_ts_ns, e.sync, e.kind));
+        assert_eq!(h.len as usize, payloads[i].len());
+        assert_eq!(*pl, &payloads[i][..]);
+        let (h2, pl2) = r.read_at(*o).unwrap();
+        assert_eq!((h2.host_rx_ns, pl2), (h.host_rx_ns, *pl));
+        off += 20 + pl.len() as u64;
+    }
+    assert!(r.read_at(off).is_none());
+}
+
+#[test]
+fn reader_recovers_torn_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    // 999 records with payloads, then one record with an empty payload (header only, 20 bytes).
+    let mut payloads: Vec<Vec<u8>> = (0..999u32).map(|i| vec![i as u8; 30]).collect();
+    payloads.push(vec![]);
+    let p = write_stream(dir.path(), "a", 1, &payloads);
+    let len = std::fs::metadata(&p).unwrap().len();
+    std::fs::OpenOptions::new().write(true).open(&p).unwrap().set_len(len - 7).unwrap();
+    let r = StreamReader::open(&p).unwrap();
+    assert_eq!(r.iter().count(), 999);
+    assert_eq!(r.truncated_bytes(), 13); // 20-byte header minus the 7 chopped bytes
+}
+
+#[test]
+fn reader_recovers_torn_payload() {
+    let dir = tempfile::tempdir().unwrap();
+    let payloads: Vec<Vec<u8>> = (0..10u8).map(|i| vec![i; 100]).collect();
+    let p = write_stream(dir.path(), "a", 1, &payloads);
+    let len = std::fs::metadata(&p).unwrap().len();
+    std::fs::OpenOptions::new().write(true).open(&p).unwrap().set_len(len - 5).unwrap();
+    let r = StreamReader::open(&p).unwrap();
+    let got: Vec<_> = r.iter().collect();
+    assert_eq!(got.len(), 9);
+    assert_eq!(got[8].2, &payloads[8][..]);
+    assert_eq!(r.truncated_bytes(), 115); // header 20 + 95 payload bytes present
+}
+
+#[test]
+fn reader_rejects_bad_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let short = dir.path().join("s.rpk");
+    std::fs::write(&short, b"RIGPK").unwrap();
+    assert_eq!(StreamReader::open(&short).err().unwrap().kind(), std::io::ErrorKind::InvalidData);
+    let bad = dir.path().join("b.rpk");
+    std::fs::write(&bad, b"NOTMAGIC and more").unwrap();
+    assert_eq!(StreamReader::open(&bad).err().unwrap().kind(), std::io::ErrorKind::InvalidData);
+    let empty = dir.path().join("e.rpk");
+    std::fs::write(&empty, b"RIGPK001").unwrap();
+    let r = StreamReader::open(&empty).unwrap();
+    assert_eq!((r.iter().count(), r.truncated_bytes()), (0, 0));
+}
+
+#[test]
+fn index_rebuilt_when_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    // Block-0 azimuths with split 0: wraps (az decreases) at records 2, 4 and 6 -> 3 wraps.
+    // Entries: the first record (frame 0) plus one per wrap = 4 entries at records 0, 2, 4, 6.
+    let azs = [35000u16, 35800, 200, 35000, 300, 34000, 100];
+    let payloads: Vec<Vec<u8>> = azs.iter().map(|&a| hesai_pkt(a)).collect();
+    let p = write_stream(dir.path(), "hesai", 0, &payloads);
+    let r = StreamReader::open(&p).unwrap();
+    let offs: Vec<u64> = r.iter().map(|(o, _, _)| o).collect();
+
+    let check = |idx: &[rig_rec::IndexEntry]| {
+        assert_eq!(idx.iter().map(|e| e.frame_no).collect::<Vec<_>>(), [0, 1, 2, 3]);
+        assert_eq!(idx.iter().map(|e| e.offset).collect::<Vec<_>>(), [offs[0], offs[2], offs[4], offs[6]]);
+        assert_eq!(idx[1].host_rx_ns, 1002);
+    };
+    // No .idx on disk.
+    let idx_path = dir.path().join("hesai.idx");
+    assert!(!idx_path.exists());
+    check(&load_or_build_index(&p, 0).unwrap());
+    // Written back: 4 * 32 bytes.
+    assert_eq!(std::fs::metadata(&idx_path).unwrap().len(), 128);
+    // Stale .idx (offset beyond the data) is rebuilt and rewritten.
+    let mut stale = vec![0u8; 32];
+    stale[8..16].copy_from_slice(&(1u64 << 40).to_le_bytes());
+    std::fs::write(&idx_path, &stale).unwrap();
+    check(&load_or_build_index(&p, 0).unwrap());
+    assert_eq!(std::fs::metadata(&idx_path).unwrap().len(), 128);
+    // Length not a multiple of 32 is rebuilt too.
+    std::fs::write(&idx_path, [0u8; 33]).unwrap();
+    check(&load_or_build_index(&p, 0).unwrap());
+    // A valid .idx is used as is.
+    check(&load_or_build_index(&p, 0).unwrap());
+}
+
+#[test]
+fn index_imu_and_livox() {
+    let dir = tempfile::tempdir().unwrap();
+    let imu = write_stream(dir.path(), "livox_imu", 2, &vec![vec![0u8; 4]; 45]);
+    let idx = load_or_build_index(&imu, 2).unwrap();
+    assert_eq!(idx.iter().map(|e| e.frame_no).collect::<Vec<_>>(), [0, 1, 2]);
+    let r = StreamReader::open(&imu).unwrap();
+    let offs: Vec<u64> = r.iter().map(|(o, _, _)| o).collect();
+    assert_eq!(idx.iter().map(|e| e.offset).collect::<Vec<_>>(), [offs[0], offs[20], offs[40]]);
+    // Livox: sensor_ts 5000 + 7*i ns; 100 ms periods never change within 20 records -> 1 entry.
+    let pts = write_stream(dir.path(), "livox_points", 1, &vec![vec![0u8; 4]; 20]);
+    assert_eq!(load_or_build_index(&pts, 1).unwrap().len(), 1);
+}
+
+fn session_json(ended: bool, streams: &str) -> String {
+    let ended = if ended { r#""2026-11-25T14:31:00.000Z""# } else { "null" };
+    format!(
+        r#"{{"format":1,"app_version":"0","name":"t","created_utc":"2026-11-25T14:30:02.000Z","ended_utc":{ended},
+        "stop_reason":null,"clock_source":"pc_ptp","sensors":[],"streams":{streams},"calibration":null,"notes":""}}"#
+    )
+}
+
+#[test]
+fn unclean_session_detected() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("session.json"), session_json(false, "{}")).unwrap();
+    write_stream(dir.path(), "hesai", 0, &[hesai_pkt(100), hesai_pkt(200)]);
+    write_stream(dir.path(), "livox_imu", 2, &[]);
+    let s = SessionReader::open(dir.path()).unwrap();
+    assert!(!s.was_closed_cleanly());
+    // Streams discovered from *.rpk; kind from the first record or from the name.
+    assert_eq!(s.stream("hesai").unwrap().iter().count(), 2);
+    assert_eq!(s.index("hesai").len(), 1);
+    assert!(s.stream("livox_imu").is_some());
+    assert!(s.index("livox_imu").is_empty());
+    assert!(s.stream("nope").is_none());
+    assert!(s.index("nope").is_empty());
+}
+
+#[test]
+fn clean_session_roundtrip() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = Utc.with_ymd_and_hms(2026, 11, 25, 14, 30, 2).unwrap();
+    let mut w = SessionWriter::create(dir.path(), "t", t).unwrap();
+    let sw = w.stream("livox_imu", 2).unwrap();
+    for i in 0..25 {
+        sw.append(hdr(i, 2), &[1, 2, 3]).unwrap();
+    }
+    let folder = w.finish("user", t).unwrap();
+    let s = SessionReader::open(&folder).unwrap();
+    assert!(s.was_closed_cleanly());
+    assert_eq!(s.session().streams["livox_imu"].packets, 25);
+    assert_eq!(s.stream("livox_imu").unwrap().iter().count(), 25);
+    assert_eq!(s.index("livox_imu").len(), 2);
+}
