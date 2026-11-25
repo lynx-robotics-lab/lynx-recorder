@@ -1,0 +1,98 @@
+//! Dump a stream's decoded frames as `.npy` files, same field names as `tools/fixture/dump_ros.py`.
+use rig_proto::{decode_hesai, decode_livox_points, parse_hesai, parse_livox, HesaiCorrection, Point};
+use rig_rec::SessionReader;
+use rig_tools::npy::{write_f32, write_i64, write_u64};
+use std::path::Path;
+
+fn load_correction(path: &str) -> Result<HesaiCorrection, String> {
+    let b = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    // PTC response: 0x47 0x74 header, 8 bytes in total, then the CSV.
+    let body = if b.starts_with(&[0x47, 0x74]) { &b[8.min(b.len())..] } else { &b[..] };
+    let s = std::str::from_utf8(body).map_err(|e| format!("{path}: {e}"))?;
+    HesaiCorrection::from_csv(s).map_err(|e| format!("{path}: {e}"))
+}
+
+fn run(a: &[String]) -> Result<(), String> {
+    let (dir, stream, out) = (Path::new(&a[0]), a[1].as_str(), Path::new(&a[2]));
+    let mut corr = None;
+    let (mut from, mut to) = (0u64, u64::MAX);
+    let mut it = a[3..].iter();
+    while let Some(flag) = it.next() {
+        let v = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
+        let ns = || v.parse::<u64>().map_err(|e| format!("{flag}: {e}"));
+        match flag.as_str() {
+            "--correction" => corr = Some(load_correction(v)?),
+            "--from-ns" => from = ns()?,
+            "--to-ns" => to = ns()?,
+            _ => return Err(format!("unknown option {flag}")),
+        }
+    }
+    if stream == "hesai" && corr.is_none() {
+        return Err("hesai stream needs --correction".into());
+    }
+    let r = SessionReader::open(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let sr = r.stream(stream).ok_or_else(|| format!("no stream {stream:?}"))?;
+    let index = r.index(stream);
+    std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
+
+    // Frame i = records from index[i].offset up to index[i+1].offset; the last runs to the end.
+    // Only frames with from <= sensor_ts_ns <= to are dumped (a full capture does not fit in RAM).
+    let (mut x, mut y, mut z, mut inten) = (vec![], vec![], vec![], vec![]);
+    let (mut offsets, mut stamps) = (vec![0i64], vec![]);
+    let mut pts: Vec<Point> = Vec::new();
+    let mut flush = |pts: &mut Vec<Point>, stamp: Option<u64>| {
+        let Some(st) = stamp else { return };
+        for p in pts.drain(..) {
+            x.push(p.x);
+            y.push(p.y);
+            z.push(p.z);
+            inten.push(p.intensity);
+        }
+        offsets.push(x.len() as i64);
+        stamps.push(st);
+    };
+    let mut next = 0; // index of the next frame start
+    let mut keep: Option<u64> = None; // stamp of the current frame if it is dumped
+    for (off, _, payload) in sr.iter() {
+        if let Some(e) = index.get(next).filter(|e| e.offset == off) {
+            flush(&mut pts, keep);
+            keep = (from..=to).contains(&e.sensor_ts_ns).then_some(e.sensor_ts_ns);
+            next += 1;
+        }
+        if keep.is_none() {
+            continue; // before the first frame, or outside the window
+        }
+        if let Some(c) = &corr {
+            if let Ok(p) = parse_hesai(payload) {
+                decode_hesai(&p, c, &mut pts);
+            }
+        } else if let Ok(p) = parse_livox(payload) {
+            decode_livox_points(&p, &mut pts);
+        }
+    }
+    flush(&mut pts, keep);
+    if next != index.len() {
+        return Err(format!("index has {} frames but only {next} offsets matched records", index.len()));
+    }
+    let w = |n: &str| out.join(format!("{n}.npy"));
+    let io = |e: std::io::Error| e.to_string();
+    write_u64(&w("stamp_ns"), &stamps).map_err(io)?;
+    write_i64(&w("offsets"), &offsets).map_err(io)?;
+    for (n, v) in [("x", &x), ("y", &y), ("z", &z), ("intensity", &inten)] {
+        write_f32(&w(n), v).map_err(io)?;
+    }
+    println!("{stream}: {} of {} frames, {} points -> {}", stamps.len(), index.len(), x.len(), out.display());
+    Ok(())
+}
+
+fn main() {
+    let a: Vec<String> = std::env::args().skip(1).collect();
+    if a.len() < 3 {
+        eprintln!("usage: rig-dump <session_dir> <stream> <out_dir> [--correction <csv|ptc.bin>] [--from-ns N] [--to-ns N]");
+        std::process::exit(2);
+    }
+    if let Err(e) = run(&a) {
+        eprintln!("rig-dump: {e}");
+        std::process::exit(1);
+    }
+}
