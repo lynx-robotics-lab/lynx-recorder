@@ -37,7 +37,7 @@ fn hesai_parses_fields() {
 #[test]
 fn hesai_time_is_utc_epoch_ns() {
     let p = parse_hesai(&synth_packet(None)).unwrap();
-    assert_eq!(p.sensor_ts_ns, 1795603519_123456000);
+    assert_eq!(p.sensor_ts_ns, 1_795_603_519_123_456_000);
 }
 
 #[test]

@@ -28,6 +28,16 @@ pub struct ImuSample {
     pub acc: [f32; 3],
 }
 
+/// Record sync code for a packet's `time_type`: 1 (PTP) -> 2 (PTP), anything else -> 1 (unsynced).
+/// Codes: 0 unknown, 1 unsynced, 2 PTP.
+pub fn livox_sync_code(time_type: u8) -> u8 {
+    if time_type == 1 {
+        2
+    } else {
+        1
+    }
+}
+
 /// Bytes per point for a point data type, `None` for IMU/unknown.
 fn stride(data_type: u8) -> Option<usize> {
     match data_type {

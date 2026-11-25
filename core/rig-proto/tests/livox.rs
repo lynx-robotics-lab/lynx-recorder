@@ -109,7 +109,7 @@ fn livox_low_format_skips_zero_and_appends() {
     assert_eq!(out.len(), 2);
     let q = out[1];
     assert!((q.x - 1.0).abs() < 1e-6 && (q.y + 2.0).abs() < 1e-6 && (q.z - 0.3).abs() < 1e-6);
-    assert_eq!((q.tag, q.intensity, q.t_ns), (2, 7.0, TS + 1 * (100 * 100 / 2)));
+    assert_eq!((q.tag, q.intensity, q.t_ns), (2, 7.0, TS + (100 * 100 / 2)));
 }
 
 #[test]
@@ -119,4 +119,9 @@ fn livox_zero_dot_num_is_empty() {
     let mut out = Vec::new();
     decode_livox_points(&p, &mut out);
     assert!(out.is_empty());
+}
+
+#[test]
+fn livox_sync_code_maps_time_type() {
+    assert_eq!([0, 1, 2, 9].map(rig_proto::livox_sync_code), [1, 2, 1, 1]);
 }
