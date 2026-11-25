@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["rig-proto", "rig-rec", "rig-tools"]
+members = ["rig-proto", "rig-rec", "rig-tools", "rig-sensors"]
 
 [workspace.package]
 edition = "2021"

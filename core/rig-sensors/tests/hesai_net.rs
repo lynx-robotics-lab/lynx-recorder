@@ -1,0 +1,273 @@
+use rig_sensors::{
+    bind_udp, get_correction, recv_stamped, Hesai, HesaiCgi, LossCounter, PtcClient, PtpLockTracker, RawPacket, Sensor,
+    SyncState,
+};
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, TcpListener, UdpSocket};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const PTC_FIXTURE: &[u8] = include_bytes!("data/hesai_correction_ptc.bin");
+const CONFIG_JSON: &str = include_str!("data/hesai_lidar_config.json");
+const PKT_1262: &[u8] = include_bytes!("../../rig-proto/tests/data/hesai_real_1262.bin");
+const PKT_1266: &[u8] = include_bytes!("../../rig-proto/tests/data/hesai_real_1266.bin");
+const T: Duration = Duration::from_secs(5);
+
+/// Fake PTC server: reads one request per loop, asserts nothing about the payload, replies `resp`.
+fn fake_ptc(resp: Vec<u8>) -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let mut s = s.unwrap();
+            let resp = resp.clone();
+            std::thread::spawn(move || {
+                let mut h = [0u8; 8];
+                while s.read_exact(&mut h).is_ok() {
+                    assert_eq!(h[..2], [0x47, 0x74]);
+                    assert_eq!(h[2], 0x05);
+                    let n = u32::from_be_bytes([h[4], h[5], h[6], h[7]]) as usize;
+                    let mut p = vec![0u8; n];
+                    s.read_exact(&mut p).unwrap();
+                    s.write_all(&resp).unwrap();
+                }
+            });
+        }
+    });
+    port
+}
+
+/// Fake HTTP server: records request paths, answers with `f(path)`. Returns (base_url, log).
+fn fake_http(f: impl Fn(&str) -> String + Send + Sync + 'static) -> (String, Arc<Mutex<Vec<String>>>) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let (log2, f) = (log.clone(), Arc::new(f));
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let (mut s, log, f) = (s.unwrap(), log2.clone(), f.clone());
+            std::thread::spawn(move || {
+                let mut req = Vec::new();
+                let mut b = [0u8; 1];
+                while !req.ends_with(b"\r\n\r\n") {
+                    if s.read_exact(&mut b).is_err() {
+                        return;
+                    }
+                    req.push(b[0]);
+                }
+                let req = String::from_utf8_lossy(&req).into_owned();
+                let path = req.split_whitespace().nth(1).unwrap().to_string();
+                let body = f(&path);
+                log.lock().unwrap().push(path);
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+            });
+        }
+    });
+    (base, log)
+}
+
+fn free_udp_port() -> u16 {
+    UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+fn now_ns() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos() as u64
+}
+
+fn wait_for(mut cond: impl FnMut() -> bool) {
+    let end = std::time::Instant::now() + Duration::from_secs(10);
+    while !cond() {
+        assert!(std::time::Instant::now() < end, "timed out");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn ptc_roundtrip() {
+    let port = fake_ptc(PTC_FIXTURE.to_vec());
+    let mut c = PtcClient::connect(Ipv4Addr::LOCALHOST, port, T).unwrap();
+    let corr = get_correction(&mut c).unwrap();
+    assert_eq!(corr.elevation_deg[0], 14.999);
+    assert_eq!(corr.azimuth_deg[0], -1.042);
+}
+
+#[test]
+fn ptc_error_code() {
+    let port = fake_ptc(vec![0x47, 0x74, 0x05, 3, 0, 0, 0, 0]);
+    let mut c = PtcClient::connect(Ipv4Addr::LOCALHOST, port, T).unwrap();
+    assert!(get_correction(&mut c).is_err());
+}
+
+#[test]
+fn cgi_parses_ptp_status() {
+    let (base, _) = fake_http(|_| CONFIG_JSON.to_string());
+    assert_eq!(HesaiCgi::new(base).ptp_status().unwrap(), ("Tracking".to_string(), Some(2360)));
+    let neg = CONFIG_JSON.replace("offset: 2360 ns", "offset: -237250 ns");
+    let (base, _) = fake_http(move |_| neg.clone());
+    assert_eq!(HesaiCgi::new(base).ptp_status().unwrap(), ("Tracking".to_string(), Some(-237250)));
+    let other = CONFIG_JSON.replace("Tracking (offset: 2360 ns)", "Listening");
+    let (base, _) = fake_http(move |_| other.clone());
+    assert_eq!(HesaiCgi::new(base).ptp_status().unwrap(), ("Listening".to_string(), None));
+}
+
+#[test]
+fn cgi_set_commands() {
+    let ok = r#"{"Head":{"ErrorCode":"0","Message":"Success"}}"#;
+    let (base, log) = fake_http(move |_| ok.to_string());
+    let cgi = HesaiCgi::new(base);
+    cgi.set_clock_source_ptp().unwrap();
+    cgi.set_sync_angle(true, 0).unwrap();
+    cgi.set_udp_sequence(true).unwrap();
+    cgi.set_udp_sequence(false).unwrap();
+    assert_eq!(
+        *log.lock().unwrap(),
+        [
+            "/pandar.cgi?action=set&object=lidar&key=clock_source&value=1",
+            "/pandar.cgi?action=set&object=lidar_sync&key=sync_angle&value=%7B%22sync%22%3A1%2C%22syncAngle%22%3A0%7D",
+            "/pandar.cgi?action=set&object=lidar&key=udp_sequence&value=1",
+            "/pandar.cgi?action=set&object=lidar&key=udp_sequence&value=0",
+        ]
+    );
+    let (base, _) = fake_http(|_| r#"{"Head":{"ErrorCode":"2","Message":"bad"}}"#.to_string());
+    assert!(HesaiCgi::new(base).set_sync_angle(true, 0).is_err());
+}
+
+#[test]
+fn udp_bind_no_reuse() {
+    let (s, actual) = bind_udp(0, 1 << 20).unwrap();
+    assert!(actual > 0);
+    let port = s.local_addr().unwrap().port();
+    assert!(bind_udp(port, 1 << 20).is_err());
+}
+
+#[test]
+fn recv_stamped_time_close() {
+    let (s, _) = bind_udp(0, 1 << 20).unwrap();
+    s.set_read_timeout(Some(T)).unwrap();
+    let port = s.local_addr().unwrap().port();
+    UdpSocket::bind("127.0.0.1:0").unwrap().send_to(b"hello", ("127.0.0.1", port)).unwrap();
+    let mut buf = [0u8; 64];
+    let (n, ts) = recv_stamped(&s, &mut buf).unwrap();
+    assert_eq!(&buf[..n], b"hello");
+    assert!(now_ns().abs_diff(ts) < 50_000_000);
+}
+
+#[test]
+fn recv_stamped_times_out_as_would_block() {
+    let (s, _) = bind_udp(0, 1 << 20).unwrap();
+    s.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+    let e = recv_stamped(&s, &mut [0u8; 8]).unwrap_err();
+    assert!(matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut));
+}
+
+#[test]
+fn ptp_lock_requires_5s() {
+    let s = 1_000_000_000u64;
+    let mut t = PtpLockTracker::default();
+    for i in 0..5 {
+        assert_eq!(t.update(i * s, Some(("Tracking", Some(2360)))), SyncState::Unsynced, "t={i}");
+    }
+    assert_eq!(t.update(5 * s, Some(("Tracking", Some(-2360)))), SyncState::PtpLocked { offset_ns: -2360 });
+    // offset too large resets the window
+    assert_eq!(t.update(6 * s, Some(("Tracking", Some(10_000)))), SyncState::Unsynced);
+    assert_eq!(t.update(7 * s, Some(("Tracking", Some(100)))), SyncState::Unsynced);
+    assert_eq!(t.update(11 * s, Some(("Tracking", Some(100)))), SyncState::Unsynced);
+    assert_eq!(t.update(12 * s, Some(("Tracking", Some(100)))), SyncState::PtpLocked { offset_ns: 100 });
+    // wrong state, missing offset, unreachable
+    assert_eq!(t.update(13 * s, Some(("Listening", None))), SyncState::Unsynced);
+    assert_eq!(t.update(14 * s, Some(("Tracking", None))), SyncState::Unsynced);
+    assert_eq!(t.update(15 * s, None), SyncState::Unknown);
+}
+
+#[test]
+fn loss_estimated_from_gaps() {
+    let dt = 277_777u64;
+    let mut l = LossCounter::default();
+    for i in 0..100 {
+        l.observe(None, 1_000_000_000 + i * dt);
+    }
+    assert_eq!(l.lost, 0);
+    l.observe(None, 1_000_000_000 + 99 * dt + 5 * dt);
+    assert_eq!(l.lost, 4);
+    assert!(!l.exact);
+}
+
+#[test]
+fn loss_exact_with_seq_wrapping() {
+    let mut l = LossCounter::default();
+    for s in [u32::MAX - 1, u32::MAX, 2] {
+        l.observe(Some(s), 0);
+    }
+    assert_eq!((l.lost, l.exact), (2, true));
+}
+
+fn start_hesai(cgi_base: String, ptc_port: u16) -> (Hesai, crossbeam_channel::Receiver<RawPacket>, u16) {
+    let port = free_udp_port();
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let mut h = Hesai::new(Ipv4Addr::LOCALHOST, port, ptc_port, cgi_base);
+    h.start(tx).unwrap();
+    (h, rx, port)
+}
+
+fn with_seq(seq: u32) -> Vec<u8> {
+    let mut p = PKT_1266.to_vec();
+    let n = p.len();
+    p[n - 4..].copy_from_slice(&seq.to_le_bytes());
+    p
+}
+
+#[test]
+fn hesai_seq_loss_counts() {
+    // CGI unreachable (closed port): sync stays Unknown, data path must still work.
+    let (mut h, rx, port) = start_hesai("http://127.0.0.1:1".into(), 1);
+    let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+    for seq in [1, 2, 5] {
+        tx.send_to(&with_seq(seq), ("127.0.0.1", port)).unwrap();
+    }
+    for _ in 0..3 {
+        rx.recv_timeout(T).unwrap();
+    }
+    let st = h.status();
+    assert_eq!((st.packets, st.lost, st.loss_exact, st.malformed), (3, 2, true, 0));
+    h.stop();
+}
+
+#[test]
+fn hesai_malformed_still_forwarded() {
+    let (mut h, rx, port) = start_hesai("http://127.0.0.1:1".into(), 1);
+    UdpSocket::bind("127.0.0.1:0").unwrap().send_to(&[1, 2, 3], ("127.0.0.1", port)).unwrap();
+    let p = rx.recv_timeout(T).unwrap();
+    assert_eq!((p.payload, p.sensor_ts_ns, p.sync, p.kind), (vec![1, 2, 3], 0, 0, 0));
+    assert_eq!(h.status().malformed, 1);
+    h.stop();
+}
+
+#[test]
+fn hesai_end_to_end_local() {
+    let ptc = fake_ptc(PTC_FIXTURE.to_vec());
+    let (base, _) = fake_http(|_| CONFIG_JSON.to_string());
+    let (mut h, rx, port) = start_hesai(base, ptc);
+    let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+    tx.send_to(PKT_1262, ("127.0.0.1", port)).unwrap();
+    tx.send_to(PKT_1266, ("127.0.0.1", port)).unwrap();
+    let a = rx.recv_timeout(T).unwrap();
+    let b = rx.recv_timeout(T).unwrap();
+    assert_eq!((a.kind, a.payload.len(), b.kind, b.payload.len()), (0, 1262, 0, 1266));
+    assert!(a.sensor_ts_ns != 0 && b.sensor_ts_ns != 0);
+    assert!(now_ns().abs_diff(a.host_rx_ns) < 5_000_000_000);
+    wait_for(|| h.status().connected);
+    let st = h.status();
+    assert_eq!((st.packets, st.malformed), (2, 0));
+    assert!(st.last_rx_ns >= a.host_rx_ns);
+    // meta carries the CGI config and PTC correction
+    let m = h.meta();
+    assert_eq!((m.id.as_str(), m.ip.as_str()), ("hesai", "127.0.0.1"));
+    assert_eq!(m.settings["lidar_config"]["Body"]["ClockSource"], "1");
+    assert!(m.settings["correction_csv"].as_str().unwrap().starts_with("Laser id,"));
+    h.stop();
+}
