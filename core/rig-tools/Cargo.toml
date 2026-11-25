@@ -1,0 +1,12 @@
+[package]
+name = "rig-tools"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+rig-proto = { path = "../rig-proto" }
+rig-rec = { path = "../rig-rec" }
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+tempfile = "3"
