@@ -71,7 +71,8 @@ impl SessionWriter {
         Ok(w)
     }
 
-    fn write_session(&self) -> io::Result<()> {
+    /// Rewrite `session.json` now (atomic), e.g. after filling `sensors` so a crashed session keeps them.
+    pub fn write_session(&self) -> io::Result<()> {
         let json = serde_json::to_vec_pretty(&self.session).map_err(io::Error::other)?;
         write_atomic(&self.dir.join("session.json"), &json)
     }

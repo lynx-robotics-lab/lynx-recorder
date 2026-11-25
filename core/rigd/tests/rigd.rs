@@ -1,0 +1,235 @@
+use rig_rec::SessionReader;
+use rig_tools::pcap::{write_pcap, UdpDatagram};
+use rigd::ports::port_owners;
+use serde_json::Value;
+use std::io::{BufRead, BufReader};
+use std::net::{Ipv4Addr, UdpSocket};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{channel, Receiver};
+use std::time::{Duration, Instant};
+
+const RIGD: &str = env!("CARGO_BIN_EXE_rigd");
+const DATA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../rig-proto/tests/data");
+const CORRECTION: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../rig-proto/tests/data/p40_correction_ptc.csv");
+const T0: u64 = 1_795_603_519_000_000_000;
+const TIMEOUT: Duration = Duration::from_secs(60);
+
+fn fixture(name: &str) -> Vec<u8> {
+    std::fs::read(Path::new(DATA).join(name)).unwrap()
+}
+
+/// 200 Hesai, 100 Livox point and 20 IMU datagrams of real lidar data, interleaved, timestamps increasing.
+fn mini_pcap(dir: &Path) -> PathBuf {
+    let (h1, h2, pts, imu) =
+        (fixture("hesai_real_1262.bin"), fixture("hesai_real_1266.bin"), fixture("livox_real_points.bin"), fixture("livox_real_imu.bin"));
+    let mut v = Vec::new();
+    let mut push = |port: u16, payload: &[u8]| {
+        let ts_ns = T0 + v.len() as u64 * 100_000;
+        let src = Ipv4Addr::new(192, 168, 1, if port == 2368 { 201 } else { 3 });
+        v.push(UdpDatagram { ts_ns, src, src_port: 10000, dst_port: port, payload: payload.to_vec() });
+    };
+    for i in 0..200 {
+        push(2368, if i % 2 == 0 { &h1 } else { &h2 });
+        if i % 2 == 0 {
+            push(56301, &pts);
+        }
+        if i % 10 == 0 {
+            push(56401, &imu);
+        }
+    }
+    let p = dir.join("mini.pcap");
+    write_pcap(&p, &v).unwrap();
+    p
+}
+
+/// Kills and reaps the child on drop, so a failed assert never orphans a looping recorder.
+struct Rigd {
+    child: Child,
+    lines: Receiver<String>,
+}
+
+impl Drop for Rigd {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Rigd {
+    fn spawn(home: &Path, args: &[&str]) -> Self {
+        let mut child = Command::new(RIGD)
+            .args(args)
+            .env("HOME", home)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (tx, lines) = channel();
+        let out = child.stdout.take().unwrap();
+        std::thread::spawn(move || {
+            for l in BufReader::new(out).lines().map_while(Result::ok) {
+                let _ = tx.send(l);
+            }
+        });
+        Self { child, lines }
+    }
+
+    fn replay(tmp: &Path, extra: &[&str]) -> Self {
+        let pcap = mini_pcap(tmp);
+        let root = tmp.join("root");
+        let mut args = vec!["record", "--root", root.to_str().unwrap(), "--name", "t", "--replay-pcap", pcap.to_str().unwrap()];
+        args.extend(["--replay-correction", CORRECTION]);
+        args.extend(extra);
+        Self::spawn(tmp, &args)
+    }
+
+    /// Waits for a status line reporting written bytes; returns it.
+    fn wait_for_data(&self) -> Value {
+        let deadline = Instant::now() + TIMEOUT;
+        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+            let Ok(l) = self.lines.recv_timeout(left) else { break };
+            let v: Value = serde_json::from_str(&l).unwrap_or_else(|e| panic!("status line {l:?}: {e}"));
+            if v["bytes"].as_u64().unwrap_or(0) > 0 && v["hesai"]["packets"].as_u64().unwrap_or(0) > 0 {
+                return v;
+            }
+        }
+        panic!("no status line with data within {TIMEOUT:?}");
+    }
+
+    fn wait(&mut self) -> ExitStatus {
+        let deadline = Instant::now() + TIMEOUT;
+        while Instant::now() < deadline {
+            if let Some(s) = self.child.try_wait().unwrap() {
+                return s;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("rigd did not exit within {TIMEOUT:?}");
+    }
+
+    fn stderr(&mut self) -> String {
+        let mut s = String::new();
+        std::io::Read::read_to_string(self.child.stderr.as_mut().unwrap(), &mut s).unwrap();
+        s
+    }
+}
+
+fn session_dir(root: &Path) -> PathBuf {
+    let dirs: Vec<PathBuf> = std::fs::read_dir(root).unwrap().map(|e| e.unwrap().path()).collect();
+    assert_eq!(dirs.len(), 1, "expected one session folder in {root:?}: {dirs:?}");
+    dirs[0].clone()
+}
+
+fn session_json(dir: &Path) -> Value {
+    serde_json::from_slice(&std::fs::read(dir.join("session.json")).unwrap()).unwrap()
+}
+
+#[test]
+fn port_owner_detected() {
+    let s = UdpSocket::bind("0.0.0.0:0").unwrap();
+    let port = s.local_addr().unwrap().port();
+    let owners = port_owners(port);
+    assert!(owners.iter().any(|(pid, _)| *pid == std::process::id()), "{owners:?}");
+}
+
+#[test]
+fn refuses_busy_port() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    // If something else already holds 2368 the port is still busy, but the holder is not us.
+    let held = UdpSocket::bind("0.0.0.0:2368");
+    let mut r = Rigd::spawn(tmp.path(), &["record", "--no-livox", "--root", root.to_str().unwrap(), "--name", "t"]);
+    let status = r.wait();
+    let err = r.stderr();
+    assert_eq!(status.code(), Some(2), "stderr: {err}");
+    if held.is_ok() {
+        assert!(err.contains(&std::process::id().to_string()), "stderr does not name our pid: {err}");
+    }
+    assert!(!root.exists() || std::fs::read_dir(&root).unwrap().next().is_none(), "session folder created");
+}
+
+#[test]
+fn disk_full_stops_cleanly() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut r = Rigd::replay(tmp.path(), &["--loop", "--min-free-bytes", &u64::MAX.to_string()]);
+    let status = r.wait();
+    assert_eq!(status.code(), Some(3), "stderr: {}", r.stderr());
+    let j = session_json(&session_dir(&tmp.path().join("root")));
+    assert_eq!(j["stop_reason"], "disk_full");
+    assert!(j["ended_utc"].is_string());
+}
+
+#[test]
+fn crash_keeps_data() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut r = Rigd::replay(tmp.path(), &["--loop"]);
+    r.wait_for_data();
+    std::thread::sleep(Duration::from_secs(1)); // past at least one 500 ms flush
+    r.child.kill().unwrap(); // SIGKILL
+    r.child.wait().unwrap();
+    let dir = session_dir(&tmp.path().join("root"));
+    let s = SessionReader::open(&dir).unwrap();
+    assert!(!s.was_closed_cleanly());
+    assert!(s.stream("hesai").unwrap().iter().count() > 0);
+    // Metadata was saved at start, before the crash.
+    assert_eq!(s.session().sensors.len(), 2);
+}
+
+#[test]
+fn clean_stop_on_sigterm() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut r = Rigd::replay(tmp.path(), &["--loop"]);
+    r.wait_for_data();
+    std::thread::sleep(Duration::from_millis(500));
+    let pid = r.child.id().to_string();
+    assert!(Command::new("kill").args(["-TERM", &pid]).status().unwrap().success());
+    let status = r.wait();
+    assert_eq!(status.code(), Some(0), "stderr: {}", r.stderr());
+    let dir = session_dir(&tmp.path().join("root"));
+    let s = SessionReader::open(&dir).unwrap();
+    assert!(s.was_closed_cleanly());
+    assert_eq!(s.session().stop_reason.as_deref(), Some("user"));
+    assert_eq!(s.session().streams.len(), 3);
+    for (name, m) in &s.session().streams {
+        assert_eq!(m.packets, s.stream(name).unwrap().iter().count() as u64, "{name}");
+        assert!(m.packets > 0, "{name}");
+    }
+    assert_eq!(std::fs::read(dir.join("hesai_correction.dat")).unwrap(), std::fs::read(CORRECTION).unwrap());
+    let cal: Value = serde_json::from_slice(&std::fs::read(dir.join("calibration.json")).unwrap()).unwrap();
+    assert!(cal.is_null());
+    for l in std::fs::read_to_string(dir.join("events.jsonl")).unwrap().lines() {
+        serde_json::from_str::<Value>(l).unwrap();
+    }
+}
+
+#[test]
+fn status_lines_are_json() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut r = Rigd::replay(tmp.path(), &["--duration", "3"]);
+    let status = r.wait();
+    assert_eq!(status.code(), Some(0), "stderr: {}", r.stderr());
+    let lines: Vec<String> = std::iter::from_fn(|| r.lines.recv_timeout(TIMEOUT).ok()).collect();
+    let parsed: Vec<Value> = lines.iter().filter_map(|l| serde_json::from_str(l).ok()).collect();
+    assert!(!parsed.is_empty(), "no JSON status lines: {lines:?}");
+    for k in ["t", "hesai", "livox", "bytes", "free_bytes", "eta_full_s", "stalled"] {
+        assert!(parsed.iter().all(|v| v.get(k).is_some()), "missing {k}: {lines:?}");
+    }
+    let j = session_json(&session_dir(&tmp.path().join("root")));
+    assert_eq!(j["stop_reason"], "duration");
+}
+
+/// Manual: needs both lidars powered and the host at 192.168.1.100.
+#[test]
+#[ignore]
+fn live_record_10s() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let mut r = Rigd::spawn(tmp.path(), &["record", "--root", root.to_str().unwrap(), "--name", "live", "--duration", "10"]);
+    let status = r.wait();
+    assert_eq!(status.code(), Some(0), "stderr: {}", r.stderr());
+    let s = SessionReader::open(&session_dir(&root)).unwrap();
+    for n in ["hesai", "livox_points", "livox_imu"] {
+        assert!(s.session().streams[n].packets > 0, "{n}");
+    }
+}

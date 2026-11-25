@@ -10,6 +10,16 @@ use std::time::Instant;
 /// (stream name, kind, UDP destination port); index into `Summary` arrays.
 pub const STREAMS: [(&str, u8, u16); 3] = [("hesai", 0, 2368), ("livox_points", 1, 56301), ("livox_imu", 2, 56401)];
 
+/// `(sensor_ts_ns, sync)` of a datagram for `STREAMS[i]`, `None` if undecodable. Hesai in a capture is
+/// assumed PTP-synced (2); Livox reports its own `time_type`. Shared with `rigd`'s pcap replay.
+pub fn parse_stamp(i: usize, payload: &[u8]) -> Option<(u64, u8)> {
+    if i == 0 {
+        parse_hesai(payload).ok().map(|p| (p.sensor_ts_ns, 2))
+    } else {
+        parse_livox(payload).ok().map(|p| (p.sensor_ts_ns, if p.time_type == 1 { 2 } else { 1 }))
+    }
+}
+
 pub struct Summary {
     pub dir: PathBuf,
     pub packets: [u64; 3],
@@ -35,12 +45,7 @@ impl State {
 
     fn record(&mut self, i: usize, host_rx_ns: u64, payload: &[u8]) -> io::Result<()> {
         let (name, kind, _) = STREAMS[i];
-        let parsed = if i == 0 {
-            parse_hesai(payload).ok().map(|p| (p.sensor_ts_ns, 2))
-        } else {
-            parse_livox(payload).ok().map(|p| (p.sensor_ts_ns, if p.time_type == 1 { 2 } else { 1 }))
-        };
-        let (sensor_ts_ns, sync) = parsed.unwrap_or_else(|| {
+        let (sensor_ts_ns, sync) = parse_stamp(i, payload).unwrap_or_else(|| {
             self.malformed[i] += 1;
             (0, 0)
         });

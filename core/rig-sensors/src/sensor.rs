@@ -1,5 +1,5 @@
 use rig_rec::SensorMeta;
-use crossbeam_channel::{SendTimeoutError, Sender};
+use crossbeam_channel::{SendTimeoutError, Sender, TrySendError};
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
@@ -49,7 +49,13 @@ pub trait Sensor: Send {
 
 /// Send `pkt`, blocking on a full channel (never drop recorded data), adding the wait to `stalled_ns`
 /// and still noticing `stop`. Returns false when the receive thread should exit (stopped or consumer gone).
-pub(crate) fn send_blocking(tx: &Sender<RawPacket>, mut pkt: RawPacket, stop: &AtomicBool, stalled_ns: &AtomicU64) -> bool {
+pub fn send_blocking(tx: &Sender<RawPacket>, pkt: RawPacket, stop: &AtomicBool, stalled_ns: &AtomicU64) -> bool {
+    // Fast path untimed, so `stalled_ns` counts only time actually blocked on a full channel.
+    let mut pkt = match tx.try_send(pkt) {
+        Ok(()) => return true,
+        Err(TrySendError::Disconnected(_)) => return false,
+        Err(TrySendError::Full(p)) => p,
+    };
     loop {
         let t = Instant::now();
         let r = tx.send_timeout(pkt, Duration::from_millis(200));
