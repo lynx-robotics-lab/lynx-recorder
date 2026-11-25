@@ -185,3 +185,49 @@ fn clean_session_roundtrip() {
     assert_eq!(s.stream("livox_imu").unwrap().iter().count(), 25);
     assert_eq!(s.index("livox_imu").len(), 2);
 }
+
+#[test]
+fn unfinished_session_with_empty_rpk_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("session.json"), session_json(false, "{}")).unwrap();
+    write_stream(dir.path(), "hesai", 0, &[hesai_pkt(100), hesai_pkt(200)]);
+    std::fs::write(dir.path().join("zero.rpk"), b"").unwrap();
+    std::fs::write(dir.path().join("three.rpk"), b"RIG").unwrap();
+    let s = SessionReader::open(dir.path()).unwrap();
+    assert_eq!(s.stream("hesai").unwrap().iter().count(), 2);
+    for n in ["zero", "three"] {
+        assert_eq!(s.stream(n).unwrap().iter().count(), 0);
+        assert!(s.index(n).is_empty());
+    }
+}
+
+#[test]
+fn create_writes_magic_immediately() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("a.rpk");
+    let _w = StreamWriter::create(&p).unwrap(); // not flushed or dropped
+    assert_eq!(std::fs::read(&p).unwrap(), b"RIGPK001");
+}
+
+#[test]
+fn unfinished_session_never_trusts_idx() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("session.json"), session_json(false, "{}")).unwrap();
+    // 3 wraps -> 4 entries (see index_rebuilt_when_missing).
+    let azs = [35000u16, 35800, 200, 35000, 300, 34000, 100];
+    let payloads: Vec<Vec<u8>> = azs.iter().map(|&a| hesai_pkt(a)).collect();
+    let p = write_stream(dir.path(), "hesai", 0, &payloads);
+    // Partial .idx as an earlier open of the live session would have left: only the first entry.
+    let full = load_or_build_index(&p, 0).unwrap();
+    let idx_path = dir.path().join("hesai.idx");
+    let partial = std::fs::read(&idx_path).unwrap()[..32].to_vec();
+    std::fs::write(&idx_path, &partial).unwrap();
+    let s = SessionReader::open(dir.path()).unwrap();
+    assert_eq!(s.index("hesai"), &full[..]);
+    assert_eq!(full.len(), 4);
+    assert_eq!(std::fs::read(&idx_path).unwrap(), partial); // not rewritten
+    // And without any .idx, none is created.
+    std::fs::remove_file(&idx_path).unwrap();
+    SessionReader::open(dir.path()).unwrap();
+    assert!(!idx_path.exists());
+}

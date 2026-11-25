@@ -34,7 +34,10 @@ impl StreamWriter {
     /// Fails if `path` already exists.
     pub fn create(path: &Path) -> io::Result<Self> {
         let f = OpenOptions::new().write(true).create_new(true).open(path)?;
-        Self::from_file(f, 1 << 20)
+        let mut w = Self::from_file(f, 1 << 20)?;
+        // Durable header at once: a crash must not leave a 0-byte .rpk behind.
+        w.flush_sync()?;
+        Ok(w)
     }
 
     /// Test-only: a stream whose every real write fails with ENOSPC.

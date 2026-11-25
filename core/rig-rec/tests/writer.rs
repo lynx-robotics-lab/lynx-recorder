@@ -91,7 +91,7 @@ fn tick_flushes_every_500ms() {
     w.event(serde_json::json!({"x": 1})).unwrap();
     let now = Instant::now();
     let size = || std::fs::metadata(folder.join("livox.rpk")).unwrap().len();
-    assert_eq!(size(), 0); // still buffered
+    assert_eq!(size(), 8); // MAGIC is durable at create; the record is still buffered
     w.tick(now + Duration::from_millis(600)).unwrap();
     assert_eq!(size(), 8 + 30);
     assert!(std::fs::metadata(folder.join("events.jsonl")).unwrap().len() > 0);

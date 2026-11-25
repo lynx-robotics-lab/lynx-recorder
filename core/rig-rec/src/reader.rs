@@ -1,4 +1,4 @@
-use crate::index::{load_or_build_index, IndexEntry};
+use crate::index::{load_or_build_index_for, IndexEntry};
 use crate::record::{RecHeader, MAGIC};
 use crate::session::Session;
 use memmap2::Mmap;
@@ -42,7 +42,7 @@ impl StreamReader {
         // SAFETY: read-only map; a concurrent writer only appends, and we never read past `end`
         // computed here. Truncation by another process while mapped is out of scope.
         let map = unsafe { Mmap::map(&f)? };
-        if &map[..MAGIC.len()] != MAGIC {
+        if map.get(..MAGIC.len()) != Some(&MAGIC[..]) {
             return Err(invalid("bad magic"));
         }
         let mut end = MAGIC.len();
@@ -50,6 +50,11 @@ impl StreamReader {
             end += HDR + h.len as usize;
         }
         Ok(Self { map, end })
+    }
+
+    /// A stream with no records and no data, for unreadable (crash-truncated) files.
+    fn empty() -> io::Result<Self> {
+        Ok(Self { map: memmap2::MmapMut::map_anon(0)?.make_read_only()?, end: 0 })
     }
 
     /// Records in file order as `(offset, header, payload)`.
@@ -71,7 +76,7 @@ impl StreamReader {
 
     /// Bytes after the last complete record.
     pub fn truncated_bytes(&self) -> u64 {
-        (self.map.len() - self.end) as u64
+        self.map.len().saturating_sub(self.end) as u64
     }
 
     /// Offset just past the last complete record.
@@ -124,11 +129,17 @@ impl SessionReader {
         }
         let mut streams = BTreeMap::new();
         for (name, path, kind) in found {
-            let r = StreamReader::open(&path)?;
+            let r = match StreamReader::open(&path) {
+                Ok(r) => r,
+                // Discovered file cut short by a crash (e.g. 0 bytes): treat as empty.
+                Err(e) if kind.is_none() && e.kind() == io::ErrorKind::InvalidData => StreamReader::empty()?,
+                Err(e) => return Err(e),
+            };
             let kind = kind
                 .or_else(|| r.iter().next().map(|(_, h, _)| h.kind))
                 .unwrap_or_else(|| default_kind(&name));
-            let idx = load_or_build_index(&path, kind)?;
+            // A live session's .idx would go stale as the recorder appends: only trust it once closed.
+            let idx = load_or_build_index_for(&r, &path, kind, session.ended_utc.is_some())?;
             streams.insert(name, (r, idx));
         }
         Ok(Self { session, streams })

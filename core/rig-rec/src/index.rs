@@ -57,7 +57,20 @@ fn encode(idx: &[IndexEntry]) -> Vec<u8> {
 /// Loads `<stream>.idx`, rebuilding (and rewriting, best effort) it when missing or stale:
 /// length not a multiple of 32, or last offset at or beyond the end of the last complete record.
 pub fn load_or_build_index(stream_path: &Path, kind: u8) -> io::Result<Vec<IndexEntry>> {
-    let stream = StreamReader::open(stream_path)?;
+    load_or_build_index_for(&StreamReader::open(stream_path)?, stream_path, kind, true)
+}
+
+/// Same, using an already-open reader so offsets match its snapshot. With `may_cache` false the
+/// `.idx` is neither read nor written (live sessions: a partial index would look fresh later).
+pub(crate) fn load_or_build_index_for(
+    stream: &StreamReader,
+    stream_path: &Path,
+    kind: u8,
+    may_cache: bool,
+) -> io::Result<Vec<IndexEntry>> {
+    if !may_cache {
+        return Ok(build_index(stream, kind));
+    }
     let idx_path = stream_path.with_extension("idx");
     if let Ok(b) = fs::read(&idx_path) {
         if b.len() % ENTRY == 0 {
