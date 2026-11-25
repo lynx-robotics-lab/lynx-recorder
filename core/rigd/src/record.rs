@@ -108,21 +108,15 @@ pub fn preview(l: Live) -> i32 {
 }
 
 fn run_live(l: &Live, rec: Option<&Opts>) -> i32 {
-    let files = match RunFiles::new(l.pid_file.as_deref(), l.status_file.as_deref()) {
-        Ok(f) => f,
-        Err(e) => {
-            diag(format_args!("pid file {:?}: {e}", l.pid_file));
-            return EXIT_OTHER;
-        }
-    };
-    let code = match record(l, rec) {
+    let files = RunFiles { pid_file: l.pid_file.clone(), status_file: l.status_file.clone() };
+    let code = match record(l, rec, &files) {
         Ok(code) => code,
         Err(e) => {
             diag(format_args!("{e:#}"));
             EXIT_OTHER
         }
     };
-    drop(files); // removes the pid and status files on every path out
+    drop(files); // removes our pid and status files on every path out
     code
 }
 
@@ -138,7 +132,7 @@ fn data_port(kind: u8) -> u16 {
 }
 
 /// `rec` None is preview: no session, nothing written but the status file.
-fn record(o: &Live, rec: Option<&Opts>) -> Result<i32> {
+fn record(o: &Live, rec: Option<&Opts>, files: &RunFiles) -> Result<i32> {
     if o.no_hesai && o.no_livox {
         bail!("--no-hesai and --no-livox: no sensor to run");
     }
@@ -214,6 +208,8 @@ fn record(o: &Live, rec: Option<&Opts>) -> Result<i32> {
         }
     }
 
+    // After the port check: a rigd refused for a busy port must not take over the running one's pid file.
+    files.write_pid().with_context(|| format!("pid file {:?}", o.pid_file))?;
     if stop.load(Relaxed) {
         diag("interrupted during setup; nothing started");
         return Ok(EXIT_OK);

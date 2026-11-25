@@ -539,5 +539,20 @@ fn bogus_host_ip_exits_4_before_discovery() {
     assert!(t.elapsed() < Duration::from_secs(2), "took {:?}: discovery ran", t.elapsed()); // discovery alone waits 2 s
     assert!(err.contains("10.255.255.1") && !err.contains("discovery"), "stderr: {err}");
     assert!(!root.exists(), "session folder created");
-    assert!(!pid_file.exists(), "pid file left behind on an early exit");
+    assert!(!pid_file.exists(), "pid file written before the setup checks passed");
+}
+
+/// The pid file is written once setup passed, and removed when a sensor then fails to start.
+#[test]
+fn pid_file_removed_on_start_failure() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pid_file = tmp.path().join("rigd.pid");
+    let root = tmp.path().join("root");
+    let args = ["record", "--root", root.to_str().unwrap(), "--name", "t", "--pid-file", pid_file.to_str().unwrap()];
+    let mut r = Rigd::spawn(tmp.path(), &[&args[..], &["--replay-pcap", "/nonexistent.pcap"]].concat());
+    let status = r.wait();
+    let err = r.stderr();
+    assert_eq!(status.code(), Some(4), "stderr: {err}");
+    assert!(err.contains("start failed"), "stderr: {err}");
+    assert!(!pid_file.exists(), "pid file left behind");
 }
