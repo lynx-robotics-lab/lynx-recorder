@@ -124,33 +124,54 @@ These belong to a running `rigd`, not to the session folder.
 ### `rigd preview`
 
 `rigd preview` takes the sensor flags of `rigd record` but not `--root`, `--name` or
-`--min-free-bytes`. It does the same port check, Hesai configure, Livox discovery and start, has the
-same status, tap, exit codes and signal handling, but creates no session and writes nothing to disk
-except the status and pid files. Its status lines have `"mode": "preview"`, `bytes` 0,
+`--min-free-bytes`. It does the same port check, Livox discovery and start, and configures the Hesai
+(PTP clock, sync angle, UDP sequence) unless `--no-configure` is passed. It has the same status, tap,
+exit codes and signal handling, but creates no session and writes nothing to disk except the status,
+pid and correction files below. Its status lines have `"mode": "preview"`, `bytes` 0,
 `session_dir`, `free_bytes` and `eta_full_s` null, and it never stops as `disk_full`.
 
 ### Status line and `--status-file`
 
 Every second rigd prints one JSON line on stdout. With `--status-file <path>` it also writes the
 same JSON to `<path>` (written to `<path>.tmp` in the same folder, then renamed, so a reader never
-sees a torn file). The file is removed when rigd exits by any path that runs its code (normal end,
-signal, error, early exit). A SIGKILL leaves it behind, so check `pid` too.
+sees a torn file). The file's `state` field goes through:
+
+- `starting`: written right after argument parsing, before the port check, configure and discovery.
+  It holds only `state`, `pid` and `mode` until the sensors have started (this can take seconds).
+- `running`: the full status below, every second.
+- At exit 0 (normal end, `--duration`, SIGINT/SIGTERM, Ctrl+C during setup) the file is removed.
+- At any other exit code (port busy, sensor failure, disk full, error) it is rewritten as
+  `{"state": "failed", "pid", "mode", "exit_code": N, "error": "..."}` and kept for the UI. `error` holds
+  the last few diagnostics joined with `; ` (for exit 2, the port holders).
+
+The file is only removed while it still names this pid, so a second rigd sharing the paths cannot
+delete the running one's file. A SIGKILL leaves the file behind, so check that `pid` is alive. The
+first failure to write the file is reported on stderr; later ones are silent.
 
 | field | meaning |
 |---|---|
 | `t` | host time, seconds (float) |
 | `hesai`, `livox` | the sensor's status (fields as in `final_status`), null when the sensor is off |
+| `state` | `running` (see above for `starting` and `failed`) |
 | `bytes` | bytes written to the session so far (0 in preview) |
-| `free_bytes`, `eta_full_s` | free space on the recordings root, and seconds until the disk stop at the current rate (null when not writing, and in preview) |
+| `free_bytes` | free bytes on the recordings root's filesystem (0 if it cannot be read, which stops the recording as `disk_full`); null in preview |
+| `eta_full_s` | seconds until the disk stop at the write rate of the last 10 s; null in preview, and while nothing was written in that window |
 | `stalled` | a sensor was blocked on the writer since the previous line, or the writer's queue is 90% full |
 | `tap_dropped` | packets the tap dropped since start (0 without `--tap`) |
 | `pid` | rigd's process id |
 | `mode` | `record` or `preview` |
 | `session_dir` | the session folder being written, null in preview |
 | `started_utc` | when sensors were up and the session (or preview) started, RFC 3339 ms UTC |
+| `hesai_correction` | path of `hesai_correction.csv` (below), or null without a Hesai, a status file, or a correction |
 
-`--pid-file <path>` gets rigd's pid and a newline at start (same tmp-then-rename write) and is removed
-at exit like the status file.
+With `--status-file`, once the sensors have started rigd writes the Hesai angle-correction CSV it read
+(over PTC; with `--replay-correction` for a replay) to `hesai_correction.csv` in the status file's
+folder (tmp then rename), so a live viewer can decode the tap. Record mode writes it too, besides the
+session's `hesai_correction.dat`. It is left in place at exit and overwritten by the next run.
+
+`--pid-file <path>` gets rigd's pid and a newline (same tmp-then-rename write) once the port check
+and Livox discovery have passed, just before the sensors start. A rigd refused for a busy port never
+writes it. It is removed at exit whatever the exit code, only while it still holds this pid.
 
 ### `--tap <path>`
 
@@ -169,6 +190,11 @@ Recording never waits on the tap. Packets go to a dedicated sender thread throug
 queue, by a non-blocking send. A full queue, or any send error on the non-blocking socket (EAGAIN
 when the reader is behind, ENOENT or ECONNREFUSED when nobody is bound), drops the packet and counts
 it in `tap_dropped`.
+
+The socket's effective buffer is small: about 93 datagrams in flight, bounded by the sender's
+default `SO_SNDBUF` (212992 bytes, about 2.3 kB per queued datagram), not by the 8192 queue. That is
+a few tens of milliseconds of Hesai plus Livox traffic. The reader must drain the socket in a dedicated tight loop
+(no decoding or GUI work on that thread), or `tap_dropped` grows.
 
 ## Changes made in the final review (still v1)
 

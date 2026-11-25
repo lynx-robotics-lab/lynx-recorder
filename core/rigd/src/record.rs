@@ -19,7 +19,7 @@ use std::net::{Ipv4Addr, UdpSocket};
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -94,6 +94,9 @@ pub struct Live {
     /// Hesai correction CSV reported by the replayed sensor.
     #[arg(long, hide = true)]
     pub replay_correction: Option<PathBuf>,
+    /// Test hook: seconds to wait before starting the replay sensors (holds the `starting` state).
+    #[arg(long, hide = true, default_value_t = 0.0)]
+    pub replay_start_delay: f64,
 }
 
 /// `rigd record`.
@@ -108,7 +111,7 @@ pub fn preview(l: Live) -> i32 {
 }
 
 fn run_live(l: &Live, rec: Option<&Opts>) -> i32 {
-    let files = RunFiles { pid_file: l.pid_file.clone(), status_file: l.status_file.clone() };
+    let mut files = RunFiles::new(l.pid_file.clone(), l.status_file.clone(), if rec.is_some() { "record" } else { "preview" });
     let code = match record(l, rec, &files) {
         Ok(code) => code,
         Err(e) => {
@@ -116,14 +119,28 @@ fn run_live(l: &Live, rec: Option<&Opts>) -> i32 {
             EXIT_OTHER
         }
     };
-    drop(files); // removes our pid and status files on every path out
+    if code != EXIT_OK {
+        let recent = RECENT_DIAGS.lock().unwrap_or_else(|e| e.into_inner());
+        files.fail(code, &recent.iter().cloned().collect::<Vec<_>>().join("; "));
+    }
+    drop(files); // removes our pid file, and our status file unless the run failed
     code
 }
 
+const RECENT_DIAG_LINES: usize = 8;
+/// The latest diagnostics: the `error` of a failed status.
+static RECENT_DIAGS: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+
 /// Every rigd diagnostic goes here. A closed or broken stderr must never stop a recording, so write
 /// errors are ignored (`eprintln!` would panic).
-fn diag(msg: impl Display) {
+pub(crate) fn diag(msg: impl Display) {
+    let msg = msg.to_string();
     let _ = writeln!(io::stderr().lock(), "rigd: {msg}");
+    let mut r = RECENT_DIAGS.lock().unwrap_or_else(|e| e.into_inner());
+    if r.len() == RECENT_DIAG_LINES {
+        r.pop_front();
+    }
+    r.push_back(msg);
 }
 
 /// UDP port the data of record `kind` arrives on.
@@ -160,6 +177,7 @@ fn record(o: &Live, rec: Option<&Opts>, files: &RunFiles) -> Result<i32> {
         if !o.no_livox {
             sensors.push(Box::new(ReplaySensor::new("livox", pcap.clone(), o.replay_loop, o.replay_rate, None)));
         }
+        std::thread::sleep(Duration::from_secs_f64(o.replay_start_delay.max(0.0)));
     } else {
         // The Livox is told to stream to --host-ip: if no interface has it, nothing would ever arrive.
         if !o.no_livox {
@@ -226,6 +244,7 @@ fn record(o: &Live, rec: Option<&Opts>, files: &RunFiles) -> Result<i32> {
         diag("interrupted during startup; nothing recorded");
         return Ok(EXIT_OK);
     }
+    let hesai_correction = write_correction(files, &sensors);
 
     let started = Utc::now();
     let mut session = None;
@@ -249,6 +268,8 @@ fn record(o: &Live, rec: Option<&Opts>, files: &RunFiles) -> Result<i32> {
         "mode": if rec.is_some() { "record" } else { "preview" },
         "session_dir": session_dir,
         "started_utc": started.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        "state": "running",
+        "hesai_correction": hesai_correction,
     });
 
     let bytes = Arc::new(AtomicU64::new(0));
@@ -267,6 +288,7 @@ fn record(o: &Live, rec: Option<&Opts>, files: &RunFiles) -> Result<i32> {
     });
     let ctx = Loop {
         o,
+        files,
         rec,
         meta,
         tap_dropped: &tap_dropped,
@@ -323,6 +345,21 @@ fn record(o: &Live, rec: Option<&Opts>, files: &RunFiles) -> Result<i32> {
     };
     let ok = finish(w, reason);
     Ok(final_exit(reason, ok))
+}
+
+/// With `--status-file`: the started Hesai's correction CSV to `hesai_correction.csv` beside it, for a
+/// live viewer. Returns its path, None without a Hesai, a status file or a correction.
+fn write_correction(files: &RunFiles, sensors: &[Box<dyn Sensor>]) -> Option<PathBuf> {
+    let path = files.correction_path()?;
+    let meta = sensors.iter().find(|s| s.id() == "hesai")?.meta();
+    let csv = meta.settings["correction_csv"].as_str()?;
+    match write_atomic(&path, csv.as_bytes()) {
+        Ok(()) => Some(path),
+        Err(e) => {
+            diag(format_args!("hesai correction {path:?}: {e}"));
+            None
+        }
+    }
 }
 
 /// After a write error `finish` fails too (poisoned stream) but has still written `session.json`:
@@ -582,6 +619,7 @@ struct Track {
 /// What the control loop works on.
 struct Loop<'a> {
     o: &'a Live,
+    files: &'a RunFiles,
     /// None in preview: no disk figures, no disk stop.
     rec: Option<&'a Opts>,
     /// `pid`, `mode`, `session_dir`, `started_utc`: merged into every status line.
@@ -599,7 +637,7 @@ struct Loop<'a> {
 
 /// Runs until a stop condition; returns the stop reason. Writer failure returns "error" (refined by the caller).
 fn main_loop(c: &Loop) -> &'static str {
-    let Loop { o, rec, ref meta, tap_dropped, sensors, stop, writer, tx, ev, status, livox_events, bytes } = *c;
+    let Loop { o, files, rec, ref meta, tap_dropped, sensors, stop, writer, tx, ev, status, livox_events, bytes } = *c;
     let t0 = Instant::now();
     let start_ns = now_ns();
     let mut next_sec = t0;
@@ -684,11 +722,9 @@ fn main_loop(c: &Loop) -> &'static str {
             });
             line.as_object_mut().expect("object").extend(meta.as_object().expect("object").clone());
             let line = line.to_string();
-            if let Some(p) = &o.status_file {
-                // ponytail: written from this loop (a small file; no fsync), so it can't outlive the removal at exit.
-                // A status file on a hung network mount would stall the loop; keep it on a local or runtime dir.
-                let _ = write_atomic(p, line.as_bytes());
-            }
+            // ponytail: written from this loop (a small file; no fsync), so it can't outlive the removal at exit.
+            // A status file on a hung network mount would stall the loop; keep it on a local or runtime dir.
+            files.write_status(&line);
             let _ = status.try_send(line); // full = printer stuck: drop the line
             for (s, st) in sensors.iter().zip(&statuses).filter(|(s, _)| s.id() == "hesai") {
                 event(ptp_event(s.id(), st, now_ns));

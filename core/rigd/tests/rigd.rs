@@ -521,8 +521,9 @@ fn status_file_written_and_removed() {
     assert_eq!(PathBuf::from(v["session_dir"].as_str().unwrap()), session_dir(&tmp.path().join("root")));
     sigterm(&r.child);
     assert_eq!(r.wait().code(), Some(0));
-    let left: Vec<_> = std::fs::read_dir(tmp.path().join("run")).unwrap().map(|e| e.unwrap().path()).collect();
-    assert!(left.is_empty(), "left behind: {left:?}");
+    // Only the correction file stays (the next run overwrites it; the status file points to it).
+    let left: Vec<_> = std::fs::read_dir(tmp.path().join("run")).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(left, [std::ffi::OsString::from("hesai_correction.csv")], "left behind: {left:?}");
 }
 
 #[test]
@@ -554,5 +555,83 @@ fn pid_file_removed_on_start_failure() {
     let err = r.stderr();
     assert_eq!(status.code(), Some(4), "stderr: {err}");
     assert!(err.contains("start failed"), "stderr: {err}");
+    assert!(!pid_file.exists(), "pid file left behind");
+}
+
+fn read_status(p: &Path) -> Option<Value> {
+    let b = std::fs::read(p).ok()?;
+    Some(serde_json::from_slice(&b).unwrap_or_else(|e| panic!("torn status file: {e}")))
+}
+
+/// Polls the status file until `cond` holds; returns that status.
+fn wait_status(p: &Path, cond: impl Fn(&Value) -> bool) -> Value {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if let Some(v) = read_status(p).filter(&cond) {
+            return v;
+        }
+        assert!(Instant::now() < deadline, "status condition never met; last: {:?}", read_status(p));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn status_file_reports_starting_then_running() {
+    let tmp = tempfile::tempdir().unwrap();
+    let status_file = tmp.path().join("status.json");
+    let mut r = Rigd::replay(tmp.path(), &["--loop", "--replay-start-delay", "1.5", "--status-file", status_file.to_str().unwrap()]);
+    let pid = r.child.id() as u64;
+    let v = wait_status(&status_file, |_| true);
+    assert_eq!((v["state"].as_str(), v["pid"].as_u64(), v["mode"].as_str()), (Some("starting"), Some(pid), Some("record")), "{v}");
+    let v = wait_status(&status_file, |v| v["state"] != "starting");
+    assert_eq!((v["state"].as_str(), v["pid"].as_u64()), (Some("running"), Some(pid)), "{v}");
+    assert!(v["hesai"].is_object() && v["session_dir"].is_string(), "{v}");
+    sigterm(&r.child);
+    assert_eq!(r.wait().code(), Some(0), "stderr: {}", r.stderr());
+    assert!(!status_file.exists(), "status file left after a clean exit");
+}
+
+/// Uses the hidden `--replay-correction`: the replayed Hesai reports that CSV as its `correction_csv`,
+/// as the live driver does with the one fetched over PTC.
+#[test]
+fn preview_writes_hesai_correction_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pcap = mini_pcap(tmp.path());
+    std::fs::create_dir(tmp.path().join("run")).unwrap();
+    let status_file = tmp.path().join("run/status.json");
+    let args = ["preview", "--loop", "--status-file", status_file.to_str().unwrap(), "--replay-pcap", pcap.to_str().unwrap()];
+    let mut r = Rigd::spawn(tmp.path(), &[&args[..], &["--replay-correction", CORRECTION]].concat());
+    let v = wait_status(&status_file, |v| v["state"] == "running");
+    let path = PathBuf::from(v["hesai_correction"].as_str().unwrap_or_else(|| panic!("no hesai_correction: {v}")));
+    assert_eq!(path, tmp.path().join("run/hesai_correction.csv"));
+    assert_eq!(std::fs::read(&path).unwrap(), std::fs::read(CORRECTION).unwrap());
+    sigterm(&r.child);
+    assert_eq!(r.wait().code(), Some(0), "stderr: {}", r.stderr());
+
+    // Without a Hesai the field is null.
+    let args = ["preview", "--no-hesai", "--loop", "--status-file", status_file.to_str().unwrap(), "--replay-pcap", pcap.to_str().unwrap()];
+    let mut r = Rigd::spawn(tmp.path(), &args);
+    let v = wait_status(&status_file, |v| v["state"] == "running");
+    assert!(v.get("hesai_correction").is_some_and(Value::is_null), "{v}");
+    sigterm(&r.child);
+    assert_eq!(r.wait().code(), Some(0), "stderr: {}", r.stderr());
+}
+
+#[test]
+fn failed_start_leaves_failed_status() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (status_file, pid_file) = (tmp.path().join("status.json"), tmp.path().join("rigd.pid"));
+    let root = tmp.path().join("root");
+    // If something else already holds 2368 the port is busy all the same.
+    let _held = UdpSocket::bind("0.0.0.0:2368");
+    let args = ["record", "--no-livox", "--root", root.to_str().unwrap(), "--name", "t", "--status-file", status_file.to_str().unwrap()];
+    let mut r = Rigd::spawn(tmp.path(), &[&args[..], &["--pid-file", pid_file.to_str().unwrap()]].concat());
+    let status = r.wait();
+    let err = r.stderr();
+    assert_eq!(status.code(), Some(2), "stderr: {err}");
+    let v = read_status(&status_file).expect("failed status kept");
+    assert_eq!((v["state"].as_str(), v["exit_code"].as_i64(), v["mode"].as_str()), (Some("failed"), Some(2), Some("record")), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("2368"), "{v}");
+    assert_eq!(v["pid"].as_u64(), Some(r.child.id() as u64));
     assert!(!pid_file.exists(), "pid file left behind");
 }
