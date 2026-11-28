@@ -1,0 +1,106 @@
+"""Devices screen: IP validation, settings round-trip, tiles with and without rigd, the configure dialog."""
+import json
+
+from PySide6.QtWidgets import QDialog, QLabel, QPushButton
+
+from lynx_recorder.devices import screen as D
+from lynx_recorder.main_window import MainWindow
+from lynx_recorder.settings import Settings
+
+
+def test_ip_validation():
+    assert D.valid_ip(' 192.168.1.201 ') == '192.168.1.201'
+    for bad in ('', '1.2.3', '1.2.3.4.5', '256.1.1.1', 'a.b.c.d', '::1', '1.2.3.4/24', '01.2.3.4'):
+        assert D.valid_ip(bad) is None, bad
+    assert D.check_ips('192.168.1.201', '192.168.1.3', '192.168.1.100') == (('192.168.1.201', '192.168.1.3', '192.168.1.100'), None)
+    assert 'Livox' in D.check_ips('192.168.1.201', 'x', '192.168.1.100')[1]
+    assert 'differ' in D.check_ips('192.168.1.3', '192.168.1.3', '192.168.1.100')[1]
+
+
+def view(state='idle', mode=None, raw=None, session_dir=None, pid=None):
+    return {'state': state, 'mode': mode, 'raw': raw or {}, 'message': '', 'detail': '', 'pid': pid, 'session_dir': session_dir}
+
+
+def texts(tile):
+    return [l.text() for l in tile.findChildren(QLabel)]
+
+
+def build(qapp, xdg):
+    win = MainWindow(Settings())
+    return win, win.stack.widget(4)
+
+
+def test_idle_shows_configured_ips_and_not_connected(qapp, xdg):
+    win, scr = build(qapp, xdg)
+    s = Settings()
+    s.hesai_ip, s.livox_ip, s.host_ip = '10.0.0.2', '10.0.0.3', '10.0.0.1'
+    win.settings = scr.settings = s
+    scr.on_view(view())
+    h, l = (texts(scr.tiles[k]) for k in ('hesai', 'livox'))
+    assert 'NOT CONNECTED' in h and '10.0.0.2' in h and 'UDP 2368' in h and 'PTC 9347' in h
+    assert 'NOT CONNECTED' in l and '10.0.0.3' in l and '10.0.0.1' in l and 'UDP 56301' in l and 'UDP 56401' in l
+    assert h.count('—') == 3 and l.count('—') == 2  # spin, firmware, clock / serial, fw type: nothing known, nothing invented
+    add = next(b for b in scr.findChildren(QPushButton) if 'Add sensor' in b.text())
+    assert not add.isEnabled() and add.toolTip() == 'More sensor types come in later builds'
+    for mode in ('Black', 'White'):
+        win.build(mode)
+        assert win.grab().width() > 0
+    win.close()
+
+
+def test_recording_shows_meta_from_its_session(qapp, xdg, tmp_path):
+    sd = tmp_path / 'sess'
+    sd.mkdir()
+    (sd / 'session.json').write_text(json.dumps({'sensors': [
+        {'id': 'hesai', 'firmware': '4.51', 'settings': {'config_after': {'Body': {'SpinSpeed': '2', 'ClockSource': '1'}}}},
+        {'id': 'livox', 'firmware': None, 'settings': {'fw_type': 1, 'discovery': {'serial': '47MDN6D0030771'}}}]}))
+    win, scr = build(qapp, xdg)
+    raw = {'hesai': {'connected': True}, 'livox': {'connected': False}}
+    scr.on_view(view('running', 'record', raw, str(sd), 7))
+    h, l = (texts(scr.tiles[k]) for k in ('hesai', 'livox'))
+    assert '● CONNECTED' in h and '4.51' in h and '600 RPM' in h and 'PTP' in h
+    assert 'NO DATA' in l and '47MDN6D0030771' in l and '1' in l
+    scr.on_view(view('running', 'preview', raw, None, 8))  # a preview writes no session: the old values must go
+    assert '4.51' not in texts(scr.tiles['hesai']) and '47MDN6D0030771' not in texts(scr.tiles['livox'])
+    scr.on_view(view())
+    assert 'NOT CONNECTED' in texts(scr.tiles['hesai'])
+    win.close()
+
+
+def test_save_round_trips_and_restarts_only_a_preview(qapp, xdg, monkeypatch):
+    win, scr = build(qapp, xdg)
+    calls = []
+    monkeypatch.setattr(scr.rigd, 'restart_preview', lambda: calls.append(1))
+    ips = ('10.1.1.2', '10.1.1.3', '10.1.1.1')
+    monkeypatch.setattr(scr.rigd, 'view', lambda: view('running', 'record', pid=5))
+    scr.save(ips, restart=True)
+    assert not calls  # a recording is never restarted
+    assert (Settings().hesai_ip, Settings().livox_ip, Settings().host_ip) == ips  # a fresh Settings reads it back from disk
+    assert win.ips_pending_pid == 5 and 'RESTARTS' in scr.pending.text()
+    monkeypatch.setattr(scr.rigd, 'view', lambda: view('running', 'preview', pid=6))
+    scr.save(ips, restart=True)
+    assert calls == [1]
+    monkeypatch.setattr(scr.rigd, 'view', lambda: view())
+    scr.on_view(view())
+    assert scr.pending.text() == ''
+    assert 'ip' in str(texts(scr.tiles['hesai'])).lower() and '10.1.1.2' in texts(scr.tiles['hesai'])
+    win.close()
+
+
+def test_dialog(qapp, xdg):
+    s = Settings()
+    d = D.IpDialog(None, s, can_restart=False)
+    assert not hasattr(d, 'now') and d.edits['hesai'].text() == '192.168.1.201'
+    assert d.save.isEnabled() and d.values()[0] == ('192.168.1.201', '192.168.1.3', '192.168.1.100')
+    d.edits['livox'].setText('999.1.1.1')
+    assert not d.save.isEnabled() and 'Livox' in d.err.text()
+    d.edits['livox'].setText('192.168.1.4')
+    assert d.save.isEnabled() and d.err.text() == ''
+    assert any(D.NOTE in l.text() for l in d.findChildren(QLabel)) and any(D.APPLY in l.text() for l in d.findChildren(QLabel))
+    d = D.IpDialog(None, s, can_restart=True)
+    assert d.now.text() == 'Restart preview now' and d.now.isEnabled()
+    d.edits['host'].setText('nope')
+    assert not d.now.isEnabled()
+    d.edits['host'].setText('192.168.1.100')
+    d.now.click()
+    assert d.restart and d.result() == QDialog.Accepted

@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QFileDialog, QHBoxLay
 
 from . import __version__, theme
 from .calib.screen import CalibScreen
+from .devices.screen import DevicesScreen
 from .live.rigd_client import RigdClient
 from .live.screen import LiveScreen
 from .live.tap import Tap
@@ -33,6 +34,7 @@ TABS[0] = ('Live', LiveScreen)
 TABS[1] = ('Replay', ReplayScreen)
 TABS[2] = ('Calibrate', CalibScreen)
 TABS[3] = ('Sync', SyncScreen)
+TABS[4] = ('Devices', DevicesScreen)
 
 
 def free_disk(path):

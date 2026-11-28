@@ -134,6 +134,12 @@ class RigdClient(QObject):
             self.pending = ('preview', None) if back_to_preview and self.mode == 'record' else None
             self._signal_stop()
 
+    def restart_preview(self):
+        """Stop a running preview and start it again (new addresses); a recording is never touched."""
+        if self.pid is not None and self.mode == 'preview':
+            self.stop(False)
+            self.pending = ('preview', None)
+
     def stop_sync(self, timeout=STOP_WAIT_S):
         """Stop and wait for the exit (app quit). True if rigd is gone."""
         self.stop(False)
