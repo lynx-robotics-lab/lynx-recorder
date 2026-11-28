@@ -5,6 +5,7 @@ from PySide6.QtGui import QPolygonF
 from PySide6.QtWidgets import QButtonGroup, QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 
 from .icons import icon
+from .theme import T
 
 _LAYOUTS = (QHBoxLayout, QVBoxLayout, QGridLayout)
 
@@ -109,6 +110,17 @@ def ibtn(name, tip='', size=18, color=None):
     b.setIcon(icon(name, color, size))
     b.setIconSize(QSize(size, size))
     b.setToolTip(tip)
+    return b
+
+
+def fbtn(name, text, tip, color=None):
+    """Footer button: icon plus short mono label (role `fb`)."""
+    b = QPushButton(' ' + text)
+    b.setObjectName('fb')
+    b.setIcon(icon(name, color or T['fg3'], 14))
+    b.setIconSize(QSize(14, 14))
+    b.setToolTip(tip)
+    b.setCursor(Qt.PointingHandCursor)
     return b
 
 

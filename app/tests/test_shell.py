@@ -101,12 +101,39 @@ def test_rebuilds_and_menus_do_not_leak(qapp, xdg):
     win.close()
 
 
-def test_footer_buttons_switch_tabs(qapp, xdg):
+def fview(state='idle', mode=None):
+    return {'state': state, 'mode': mode, 'raw': {}, 'message': '', 'detail': '', 'pid': None, 'session_dir': None}
+
+
+def test_footer_open_recordings_folder(qapp, xdg, monkeypatch):
+    from PySide6.QtGui import QDesktopServices
+    opened = []
+    monkeypatch.setattr(QDesktopServices, 'openUrl', lambda u: opened.append(u.toLocalFile()) or True)
     win = MainWindow(Settings())
-    ft = {b.toolTip(): b for b in win.findChildren(QPushButton) if b.toolTip()}
-    for tip, i in (('Open recording', 1), ('Sensors', 4), ('Record', 0)):
-        ft[tip].click()
-        assert win.stack.currentIndex() == i
+    assert 'OPEN RECORDINGS' in win.open_btn.text() and win.open_btn.toolTip() and not win.open_btn.icon().isNull()
+    win.open_btn.click()
+    assert opened == [win.settings.recordings_root]
+    win.close()
+
+
+def test_footer_record_follows_rigd(qapp, xdg, monkeypatch):
+    win = MainWindow(Settings())
+    b, calls = win.rec_btn, []
+    monkeypatch.setattr(win.stack.widget(0), 'toggle_record', lambda: calls.append(1))
+    win.refresh_footer(fview())
+    assert not b.isEnabled() and 'preview' in b.toolTip() and not b.property('rec')
+    win.refresh_footer(fview('running', 'preview'))
+    assert b.isEnabled() and b.text().strip() == 'RECORD' and not b.property('rec')
+    b.click()
+    win.refresh_footer(fview('running', 'record'))
+    assert b.isEnabled() and 'STOP' in b.text() and b.property('rec') is True
+    b.click()
+    assert calls == [1, 1]
+    win.refresh_footer(fview('stopping', 'record'))
+    assert not b.isEnabled()
+    for mode in ('Black', 'White'):
+        win.build(mode)  # a rebuild keeps the button honest
+        assert win.rec_btn.property('rec') is False and not win.rec_btn.isEnabled()
     win.close()
 
 
@@ -155,7 +182,7 @@ def test_point_colours_are_per_mode(qapp, xdg):
 def test_all_buttons_styled(qapp, xdg):
     """Every button carries a stylesheet role, so none render with the native look."""
     win = MainWindow(Settings())
-    roles = ('tab', 'ib', 'mt', 'primary', 'legend', 'rec', 'outline')
+    roles = ('tab', 'ib', 'mt', 'primary', 'legend', 'rec', 'outline', 'fb')
     assert all(b.objectName() in roles and f'#{b.objectName()}' in qapp.styleSheet() for b in win.findChildren(QPushButton))
     win.close()
 

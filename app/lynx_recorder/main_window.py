@@ -3,9 +3,8 @@ import os
 import shutil
 from pathlib import Path
 
-from PySide6.QtCore import QTimer
-
-from PySide6.QtGui import QColor, QPixmap
+from PySide6.QtCore import QTimer, QUrl
+from PySide6.QtGui import QColor, QDesktopServices, QPixmap
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QFileDialog, QHBoxLayout, QLabel, QMainWindow, QMenu,
                                QMessageBox, QPushButton, QStackedWidget, QVBoxLayout, QWidget)
 
@@ -20,7 +19,8 @@ from .replay.screen import ReplayScreen
 from .system.helper import Ptp
 from .sync.screen import SyncScreen
 from .theme import T
-from .widgets import H, L, ibtn, panel
+from .icons import icon
+from .widgets import H, L, fbtn, ibtn, panel
 
 
 def placeholder(name):
@@ -64,6 +64,7 @@ class MainWindow(QMainWindow):
         self.ptp = Ptp(settings)  # starts ptp4l when nothing runs it; closeEvent stops it again (design.md section 9)
         self.ptp.open()
         self.build(settings.theme)
+        self.rigd.changed.connect(self.refresh_footer)
         # ponytail: disk_usage runs on the GUI thread; a hung network mount would stall it. Move to a
         # worker if recordings ever live on NFS/SMB. U4 may also feed this from rigd status.
         self.disk_timer = QTimer(self, interval=5000, timeout=self.refresh_disk)
@@ -129,15 +130,34 @@ class MainWindow(QMainWindow):
         ft.setObjectName('footer')
         ft.setFixedHeight(40)
         self.rates = L('HESAI — HZ   |   LIVOX — HZ   |   IMU — HZ   |   — PACKETS LOST', 'meta')
-        fbtns = [ibtn('folder', 'Open recording', 16), ibtn('radio', 'Sensors', 16), ibtn('circle-dot', 'Record', 16)]
-        for b, i in zip(fbtns, (1, 4, 0)):  # Replay, Devices, Live
-            b.clicked.connect(lambda _=False, i=i: self.go(i))
-        ft.setLayout(H(*fbtns, QWidget(), self.rates, None, L(f'LYNX RECORDER   ·   V{__version__}', 'meta'),
-                       spacing=12, margins=(18, 0, 20, 0)))
+        self.open_btn = fbtn('folder-open', 'OPEN RECORDINGS', 'Open the recordings folder in the file manager')
+        self.open_btn.clicked.connect(self.open_recordings)
+        self.rec_btn = fbtn('circle-dot', 'RECORD', '')
+        self.rec_btn.clicked.connect(lambda: self.stack.widget(0).toggle_record())  # the Live screen owns the name and rigd call
+        ft.setLayout(H(self.open_btn, self.rec_btn, QWidget(), self.rates, None, L(f'LYNX RECORDER   ·   V{__version__}', 'meta'),
+                       spacing=12, margins=(10, 0, 20, 0)))
         outer.addWidget(ft)
         self.group.idClicked.connect(self.go)
         self.go(self.cur)
+        self.refresh_footer(self.rigd.view())
         self.rigd.changed.emit(self.rigd.view())  # header status and footer rates, which the Live screen owns
+
+    def open_recordings(self):
+        """The recordings folder in the file manager (created if missing, so the click always shows something)."""
+        root = Path(self.settings.recordings_root)
+        root.mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(root)))
+
+    def refresh_footer(self, v):
+        """The Record button follows rigd: usable while previewing or recording, red and 'STOP' while recording."""
+        rec = v['mode'] == 'record'
+        b = self.rec_btn
+        b.setEnabled(v['state'] == 'running' and v['mode'] in ('preview', 'record'))
+        b.setText(' STOP RECORDING' if rec else ' RECORD')
+        b.setToolTip('Stop the recording' if rec else 'Start recording' if b.isEnabled() else 'Start the live preview first (Live tab)')
+        b.setProperty('rec', rec)
+        b.setIcon(icon('circle-dot', T['rec'] if rec else T['fg3'] if b.isEnabled() else T['fg4'], 14, fill=T['rec'] if rec else None))
+        b.setStyle(b.style())  # re-polish: the rec property changed
 
     def go(self, i):
         if i != 1 and getattr(self, 'replay_player', None):  # leaving Replay pauses it (a rebuild doesn't)

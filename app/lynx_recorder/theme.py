@@ -88,6 +88,11 @@ QPushButton#mt {{ background: transparent; border: none; border-bottom: 1px soli
 QPushButton#mt:hover {{ color: {t['fg']}; }}
 QPushButton#mt:checked {{ color: {t['fg']}; border-bottom: 1px solid {t['acc_line']}; }}
 QPushButton#mt:disabled {{ color: {t['fg4']}; }}
+QPushButton#fb {{ background: transparent; border: none; border-radius: 2px; padding: 4px 8px; font-family: '{MONO}'; font-size: 11px;
+                 letter-spacing: .8px; color: {t['fg3']}; }}
+QPushButton#fb:hover {{ color: {t['fg']}; background: {t['raised']}; }}
+QPushButton#fb:disabled {{ color: {t['fg4']}; background: transparent; }}
+QPushButton#fb[rec="true"] {{ color: {t['rec']}; }}
 QLineEdit {{ background: {t['void']}; border: 1px solid {t['edge']}; border-radius: 3px; padding: 7px 10px; }}
 QLineEdit:focus {{ border-color: {t['acc_line']}; }}
 QDoubleSpinBox {{ background: {t['void']}; border: 1px solid {t['edge']}; border-radius: 3px; padding: 4px 6px;
