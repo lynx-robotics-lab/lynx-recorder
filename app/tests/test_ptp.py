@@ -145,6 +145,7 @@ def failing_checks(monkeypatch):
     monkeypatch.setattr(sc, 'http_reachable', lambda ip, timeout=1.0: False)
     monkeypatch.setattr(sc, 'ping', lambda ip: False)
     monkeypatch.setattr(sc, 'read_rmem_max', lambda path=None: 212992)
+    monkeypatch.setattr(sc, 'read_wmem_max', lambda path=None: 212992)
     n = []
     real = sc.probe
     monkeypatch.setattr(sc, 'probe', lambda *a: n.append(1) or real(*a))
@@ -161,8 +162,8 @@ def test_fix_buttons_call_the_helper_and_recheck(qapp, xdg, fake, monkeypatch):
 
     def buttons():  # the live rows only (replaced rows wait for deleteLater)
         return [b for i in range(scr.checks.count()) for b in scr.checks.itemAt(i).widget().findChildren(QPushButton) if b.text() == 'Fix']
-    assert len(buttons()) == 3  # address, ptp, receive buffer (the lidars have no fix)
-    want = ['net ensure enpT 192.168.1.100/24', 'ptp start enpT', 'sysctl rmem 134217728']
+    assert len(buttons()) == 4  # address, ptp, receive and tap send buffer (the lidars have no fix)
+    want = ['net ensure enpT 192.168.1.100/24', 'ptp start enpT', 'sysctl rmem 134217728', 'sysctl wmem 4194304']
     for i, w in enumerate(want):
         n = len(probes)
         buttons()[i].click()  # (the faked checks keep failing, so every Fix stays)
@@ -170,7 +171,7 @@ def test_fix_buttons_call_the_helper_and_recheck(qapp, xdg, fake, monkeypatch):
         wait_until(lambda: w in fake.calls(skip_status=True) and not scr.hist.fixing)
         wait_until(lambda: len(probes) > n and not scr.busy)  # the checks ran again
         assert fake.calls(skip_status=True)[-1] == w
-        assert len(buttons()) == 3  # the (faked) checks still fail: every button is back
+        assert len(buttons()) == 4  # the (faked) checks still fail: every button is back
     assert win.ptp.started  # the ptp Fix started it, so closing stops it
     win.close()
     assert fake.calls()[-1] == 'ptp stop enpT'
@@ -202,8 +203,8 @@ def test_helper_missing_keeps_copy_and_says_how_to_install(qapp, xdg, monkeypatc
     wait_until(lambda: scr.res is not None)
     live = [scr.checks.itemAt(i).widget() for i in range(scr.checks.count())]  # (replaced rows wait for deleteLater)
     assert not [b for w in live for b in w.findChildren(QPushButton) if b.text() == 'Fix']
-    assert len([b for w in live for b in w.findChildren(QPushButton) if b.text() == 'Copy']) == 5  # address, ptp, rcvbuf, both lidars
+    assert len([b for w in live for b in w.findChildren(QPushButton) if b.text() == 'Copy']) == 6  # address, ptp, rcvbuf, sndbuf, both lidars
     texts = [lab.text() for w in live for lab in w.findChildren(S.QLabel)]
-    assert texts.count(helper.NOT_INSTALLED) == 3  # the three with a helper fix
+    assert texts.count(helper.NOT_INSTALLED) == 4  # the four with a helper fix
     win.close()
 

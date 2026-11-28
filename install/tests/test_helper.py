@@ -61,9 +61,10 @@ def test_bad_ip(h, capsys, ip):
     assert rc == 1 and not out["ok"] and h.calls == []
 
 
+@pytest.mark.parametrize("what", ["rmem", "wmem"])
 @pytest.mark.parametrize("n", ["0", "-1", "212991", "536870913", "99999999999", "1e6", "16 ", "abc", ""])
-def test_bad_rmem(h, capsys, n):
-    rc, out = go(h, capsys, "sysctl", "rmem", n)
+def test_bad_buffer_size(h, capsys, what, n):
+    rc, out = go(h, capsys, "sysctl", what, n)
     assert rc == 1 and not out["ok"] and h.calls == []
     assert not os.path.exists(h.SYSCTL_CONF)
 
@@ -130,6 +131,42 @@ def test_sysctl_rmem(h, capsys):
     assert go(h, capsys, "sysctl", "rmem", str(512 * 1024 * 1024))[0] == 0
     assert go(h, capsys, "sysctl", "rmem", "212992")[0] == 0
     assert h.chowns[0] == (0, 0)
+
+
+def test_sysctl_wmem(h, capsys):
+    rc, out = go(h, capsys, "sysctl", "wmem", "4194304")
+    assert rc == 0 and out["ok"] and out["action"] == "sysctl wmem"
+    assert Path(h.SYSCTL_CONF).read_text() == "net.core.wmem_max = 4194304\n"
+    assert h.calls == [["/usr/sbin/sysctl", "-w", "net.core.wmem_max=4194304"]]
+    assert go(h, capsys, "sysctl", "wmem", str(512 * 1024 * 1024))[0] == 0
+    assert go(h, capsys, "sysctl", "wmem", "212992")[0] == 0
+    assert h.chowns[0] == (0, 0)
+
+
+def test_sysctl_rmem_and_wmem_share_one_file(h, capsys):
+    assert go(h, capsys, "sysctl", "rmem", "134217728")[0] == 0
+    assert go(h, capsys, "sysctl", "wmem", "4194304")[0] == 0
+    assert Path(h.SYSCTL_CONF).read_text() == "net.core.rmem_max = 134217728\nnet.core.wmem_max = 4194304\n"
+    assert go(h, capsys, "sysctl", "rmem", "16777216")[0] == 0  # the other key survives a rewrite
+    assert Path(h.SYSCTL_CONF).read_text() == "net.core.rmem_max = 16777216\nnet.core.wmem_max = 4194304\n"
+    Path(h.SYSCTL_CONF).write_text("# junk\nvm.swappiness = 1\nnet.core.wmem_max = x\nnet.core.rmem_max = 9\n")
+    assert go(h, capsys, "sysctl", "wmem", "4194304")[0] == 0  # only our two keys, only well-formed values, are kept
+    assert Path(h.SYSCTL_CONF).read_text() == "net.core.rmem_max = 9\nnet.core.wmem_max = 4194304\n"
+
+
+def test_sysctl_wmem_umask_failure_and_symlink(h, capsys, tmp_path):
+    os.umask(0)
+    assert go(h, capsys, "sysctl", "wmem", "4194304")[0] == 0
+    os.umask(0o022)
+    assert (os.stat(h.SYSCTL_CONF).st_mode & 0o777) == 0o644
+    h.replies[("/usr/sbin/sysctl", "-w", "net.core.wmem_max=8388608")] = (255, "")
+    rc, out = go(h, capsys, "sysctl", "wmem", "8388608")
+    assert rc == 1 and not out["ok"] and Path(h.SYSCTL_CONF).read_text() == "net.core.wmem_max = 4194304\n"
+    victim = tmp_path / "victim"
+    victim.write_text("keep")
+    os.symlink(victim, "%s.%d.tmp" % (h.SYSCTL_CONF, os.getpid()))
+    assert go(h, capsys, "sysctl", "wmem", "4194304")[0] == 0
+    assert victim.read_text() == "keep" and not os.path.islink(h.SYSCTL_CONF)
 
 
 def test_good_private_ranges(h, capsys):

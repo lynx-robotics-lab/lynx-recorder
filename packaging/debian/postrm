@@ -11,7 +11,7 @@ remove|purge)
     ;;
 esac
 if [ "$1" = purge ]; then
-    rm -rf /etc/lynx-recorder /etc/sysctl.d/90-lynx-recorder.conf   # the optional NIC pin; the rmem sysctl drop-in the helper wrote
+    rm -rf /etc/lynx-recorder /etc/sysctl.d/90-lynx-recorder.conf   # the optional NIC pin; the rmem/wmem sysctl drop-in the helper wrote
     if getent group lynx-recorder >/dev/null; then groupdel lynx-recorder || true; fi
 fi
 exit 0

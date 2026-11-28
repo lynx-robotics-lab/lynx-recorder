@@ -2,7 +2,7 @@
 """Root helper for Lynx Recorder, run via pkexec. Fixed, validated actions only:
   ptp start|stop|status <nic>
   net ensure <nic> <ip/prefix>
-  sysctl rmem <bytes>
+  sysctl rmem|wmem <bytes>
 Prints one JSON line and exits 0 (ok) or 1 (error). No shell, absolute paths only."""
 import fcntl
 import glob
@@ -19,8 +19,9 @@ SYSCTL_CONF = "/etc/sysctl.d/90-lynx-recorder.conf"
 SYSCTL_LOCK = "/run/lynx-rig-helper.lock"
 RIG_NIC_FILE = "/etc/lynx-recorder/rig-nic"  # optional: if present, only this NIC is allowed
 ROOT_UID = 0
-MIN_RMEM = 212992
-MAX_RMEM = 512 * 1024 * 1024
+MIN_BUF = 212992
+MAX_BUF = 512 * 1024 * 1024
+SYSCTL_KEYS = {"rmem": "net.core.rmem_max", "wmem": "net.core.wmem_max"}  # both persist to SYSCTL_CONF
 PRIVATE = [ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")]
 NIC_RE = re.compile(r"[a-zA-Z0-9_.-]{1,15}")
 IPV4_RE = re.compile(r"[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}")
@@ -84,10 +85,21 @@ def check_ip(s):
     return str(ifc)
 
 
-def check_rmem(s):
-    if not UINT_RE.fullmatch(s) or not MIN_RMEM <= int(s) <= MAX_RMEM:
-        raise Bad("rmem must be %d..%d bytes: %r" % (MIN_RMEM, MAX_RMEM, s))
+def check_buf(what, s):
+    if not UINT_RE.fullmatch(s) or not MIN_BUF <= int(s) <= MAX_BUF:
+        raise Bad("%s must be %d..%d bytes: %r" % (what, MIN_BUF, MAX_BUF, s))
     return int(s)
+
+
+def persisted():
+    """{sysctl key: value} of ours already in SYSCTL_CONF (the other key survives a write of one)."""
+    try:
+        fd = os.open(SYSCTL_CONF, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return {}
+    with os.fdopen(fd) as f:
+        found = (re.fullmatch(r"(\S+) = ([0-9]+)", ln.strip()) for ln in f.read().splitlines())
+    return {m[1]: int(m[2]) for m in found if m and m[1] in SYSCTL_KEYS.values()}
 
 
 def unit(nic):
@@ -131,13 +143,14 @@ def net_ensure(nic, cidr):
     return True, "added " + cidr
 
 
-def sysctl_rmem(arg):
-    n = check_rmem(arg)
+def sysctl_set(what, arg):
+    n = check_buf(what, arg)
+    key = SYSCTL_KEYS[what]
     lock = os.open(SYSCTL_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     tmp = "%s.%d.tmp" % (SYSCTL_CONF, os.getpid())
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if run([SYSCTL, "-w", "net.core.rmem_max=%d" % n])[0] != 0:
+        if run([SYSCTL, "-w", "%s=%d" % (key, n)])[0] != 0:
             raise Bad("sysctl -w failed")  # persist only what the kernel accepted
         for stale in glob.glob(glob.escape(SYSCTL_CONF) + ".*.tmp"):
             os.unlink(stale)  # unlinks a symlink itself, never its target
@@ -145,7 +158,8 @@ def sysctl_rmem(arg):
         try:
             os.fchown(fd, 0, 0)
             os.fchmod(fd, 0o644)
-            os.write(fd, ("net.core.rmem_max = %d\n" % n).encode())
+            keep = dict(persisted(), **{key: n})
+            os.write(fd, "".join("%s = %d\n" % kv for kv in sorted(keep.items())).encode())
             os.fsync(fd)
         finally:
             os.close(fd)
@@ -166,9 +180,9 @@ def dispatch(a):
         return ptp(a[1], a[2])
     if len(a) == 4 and a[:2] == ["net", "ensure"]:
         return net_ensure(a[2], a[3])
-    if len(a) == 3 and a[:2] == ["sysctl", "rmem"]:
-        return sysctl_rmem(a[2])
-    raise Bad("usage: ptp start|stop|status <nic> | net ensure <nic> <ip/prefix> | sysctl rmem <bytes>")
+    if len(a) == 3 and a[0] == "sysctl" and a[1] in SYSCTL_KEYS:
+        return sysctl_set(a[1], a[2])
+    raise Bad("usage: ptp start|stop|status <nic> | net ensure <nic> <ip/prefix> | sysctl rmem|wmem <bytes>")
 
 
 def main(a):

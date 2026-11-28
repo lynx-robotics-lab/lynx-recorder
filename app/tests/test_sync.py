@@ -51,6 +51,19 @@ def test_ptp_check():
     assert sc.parse_pgrep('5 /usr/sbin/ptp4l -i eth0')[0]['software'] is False
 
 
+def test_sndbuf_check():
+    ok = sc.check_sndbuf(4 << 20, 8 << 20)
+    assert ok == sc.Check(True, 'Tap send buffer 8 MB')  # wmem_max 4 MB: the kernel grants double
+    low = sc.check_sndbuf(212992, None)
+    assert not low.ok and low.cmd == 'sudo sysctl -w net.core.wmem_max=4194304' and low.fix == ('sysctl', 'wmem', '4194304')
+    assert sc.check_sndbuf(134217728, None).text == 'Tap send buffer limit 128 MB'
+    stale = sc.check_sndbuf(4 << 20, 425984)  # rigd started before wmem_max was raised
+    assert not stale.ok and stale.fix == low.fix and 'wants 4 MB' in stale.text
+    assert sc.check_sndbuf(4 << 20, 4 << 20).ok and not sc.check_sndbuf(4 << 20, (4 << 20) - 1).ok
+    assert sc.check_sndbuf(2 << 20, None).ok and not sc.check_sndbuf((2 << 20) - 1, None).ok
+    assert not sc.check_sndbuf(None, None).ok
+
+
 def test_rcvbuf_check():
     assert sc.check_rcvbuf(134217728, 33554432) == sc.Check(True, 'Receive buffer 32 MB')  # the real value rigd got
     assert sc.check_rcvbuf(134217728, None).text == 'Receive buffer limit 128 MB'
@@ -115,9 +128,10 @@ def test_probe_with_nothing_running(monkeypatch):
     monkeypatch.setattr(sc, 'http_reachable', lambda ip, timeout=1.0: False)
     monkeypatch.setattr(sc, 'ping', lambda ip: False)
     monkeypatch.setattr(sc, 'read_rmem_max', lambda path=None: 134217728)
+    monkeypatch.setattr(sc, 'read_wmem_max', lambda path=None: 4 << 20)
     r = sc.probe(SimpleNamespace(nic='', host_ip='192.168.1.100', hesai_ip='192.168.1.201', livox_ip='192.168.1.3'), {})
     ok = [c.ok for c in r['checks']]
-    assert ok == [True, False, True, False, False] and r['ptp']['running'] is False
+    assert ok == [True, False, True, True, False, False] and r['ptp']['running'] is False
     assert r['checks'][1].cmd == 'sudo ptp4l -i enp5s0 -m -S'
 
 
@@ -140,6 +154,7 @@ def build(qapp, xdg, monkeypatch, ip_json='[]'):
     monkeypatch.setattr(sc, 'http_reachable', lambda ip, timeout=1.0: False)
     monkeypatch.setattr(sc, 'ping', lambda ip: False)
     monkeypatch.setattr(sc, 'read_rmem_max', lambda path=None: 134217728)
+    monkeypatch.setattr(sc, 'read_wmem_max', lambda path=None: 4 << 20)
     win = MainWindow(Settings())
     win.go(3)
     return win, win.findChildren(S.SyncScreen)[0]
@@ -155,7 +170,7 @@ def test_screen_builds_with_no_rigd_and_no_ptp(qapp, xdg, monkeypatch):
     texts = [w.text() for w in scr.checks.parentWidget().findChildren(S.QLabel)]
     assert 'PTP not running' in texts and 'sudo ptp4l -i enp5s0 -m -S' in texts
     copy = [b for b in scr.findChildren(S.QPushButton) if b.text() == 'Copy']
-    assert len(copy) == 4  # address, ptp, hesai and livox fail; the receive buffer is fine
+    assert len(copy) == 4  # address, ptp, hesai and livox fail; the buffers are fine
     for b in win.findChildren(S.QPushButton):
         if b.text() == 'Copy':
             b.click()

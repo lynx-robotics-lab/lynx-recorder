@@ -296,6 +296,8 @@ class SyncScreen(QWidget):
                 h.fix_err[c.fix] = str(r.get('detail'))
             elif c.fix[:2] == ('ptp', 'start'):
                 win.ptp.started = True  # we started it, so closing stops it
+            elif c.fix[:2] == ('sysctl', 'wmem'):
+                self.rigd.restart_preview()  # the tap socket asks for its buffer at start; a recording is left alone
             try:
                 self.show_result(h.res)
                 if self.busy:

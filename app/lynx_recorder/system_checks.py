@@ -14,7 +14,10 @@ from typing import NamedTuple, Optional
 
 WANT_RCVBUF = 16 << 20  # what the sensors ask for (SO_RCVBUF, see rig-sensors); the kernel clamps it to rmem_max
 FIX_RMEM = 134_217_728  # the value the fix command sets (design.md: raised, 128 MB)
+WANT_SNDBUF = 4 << 20  # what rigd asks for on the tap socket (SO_SNDBUF, see rigd tap.rs); the kernel clamps it to wmem_max
+FIX_WMEM = 4_194_304
 RMEM_PATH = '/proc/sys/net/core/rmem_max'
+WMEM_PATH = '/proc/sys/net/core/wmem_max'
 RIG_NIC_FILE = '/etc/lynx-recorder/rig-nic'  # optional pin (root-owned, one NIC name); the helper accepts any physical NIC without it
 
 
@@ -113,6 +116,22 @@ def check_rcvbuf(rmem_max, actual):
     return Check(True, f'Receive buffer {mb(actual)}')
 
 
+def check_sndbuf(wmem_max, actual):
+    """The preview tap's send buffer: `wmem_max` caps what rigd can get, `actual` is rigd's real SO_SNDBUF (status `tap_sndbuf`).
+    Too small and rigd's tap drops packets whenever the app is busy."""
+    fix = f'sudo sysctl -w net.core.wmem_max={FIX_WMEM}'
+    helper = ('sysctl', 'wmem', str(FIX_WMEM))
+    if wmem_max is None:
+        return Check(False, 'Tap send buffer limit unreadable', f'cat {WMEM_PATH}')
+    if wmem_max < WANT_SNDBUF // 2:  # Linux doubles the requested size, so half of it as the cap is enough
+        return Check(False, f'Tap send buffer limit {mb(wmem_max)}, preview wants {mb(WANT_SNDBUF // 2)}', fix, helper)
+    if actual is None:
+        return Check(True, f'Tap send buffer limit {mb(wmem_max)}')
+    if actual < WANT_SNDBUF:  # rigd started before wmem_max was raised
+        return Check(False, f'Tap send buffer {mb(actual)}, preview wants {mb(WANT_SNDBUF)}', fix, helper)
+    return Check(True, f'Tap send buffer {mb(actual)}')
+
+
 def check_lidar(name, ip, reachable, cmd):
     return Check(reachable, f'{name} {ip} ' + ('reachable' if reachable else 'not reachable'), None if reachable else cmd)
 
@@ -165,8 +184,12 @@ def read_rmem_max(path=RMEM_PATH):
         return None
 
 
+def read_wmem_max(path=WMEM_PATH):
+    return read_rmem_max(path)
+
+
 def probe(settings, raw):
-    """Run every check. Returns {'checks': [Check x5], 'ptp': {'running', 'nic', 'by_app'}}. `raw` is rigd's status dict."""
+    """Run every check. Returns {'checks': [Check x6], 'ptp': {'running', 'nic', 'by_app'}}. `raw` is rigd's status dict."""
     ip_json = sh(['ip', '-j', 'addr'])
     procs = parse_pgrep(sh(['pgrep', '-a', 'ptp4l']))
     nic = rig_nic(settings, ip_json, procs[0]['nic'] if procs else None)
@@ -177,6 +200,7 @@ def probe(settings, raw):
         check_address(ip_json, settings.host_ip, nic),
         check_ptp(procs, unit, nic),
         check_rcvbuf(read_rmem_max(), actual),
+        check_sndbuf(read_wmem_max(), raw.get('tap_sndbuf') or None),
         check_lidar('Hesai', settings.hesai_ip, http_reachable(settings.hesai_ip), f'curl -m 1 -I http://{settings.hesai_ip}/'),
         check_lidar('Livox', settings.livox_ip, livox_reachable(raw.get('livox'), lambda: ping(settings.livox_ip)), f'ping -c 3 {settings.livox_ip}'),
     ]

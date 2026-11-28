@@ -62,7 +62,7 @@ What matters most: recordings are complete and correctly timestamped, the user n
    lynx_recorder (Python, PySide6 UI) ◀── rigpy (Rust core as a Python module: decode, read, fuse)
         │                                   ▲
         └── calibration, export tools (Python, open3d, numpy) ──┘
-   rig-helper (small root helper, polkit-gated): ptp4l control, network alias, rmem_max
+   rig-helper (small root helper, polkit-gated): ptp4l control, network alias, rmem_max / wmem_max
 ```
 
 - **`rigd` runs as a separate process from the UI** (decided). It keeps recording if the UI crashes; PySide aborted the preview process twice. The UI starts it, connects to it, and stops it.
@@ -122,7 +122,7 @@ The package contains:
 - `/usr/libexec/lynx-recorder/lynx-rig-helper` and a polkit action (`exec.path` = that file) with a rule for the `lynx-recorder` group: a `.pkla` on 22.04 (polkit 0.105), a `.rules` file on 24.04;
 - a `lynx-ptp4l@.service` template with software timestamping, **not enabled at boot** (see PTP lifecycle below), and a linuxptp config.
 
-`postinst` creates the group and adds `$SUDO_USER` (apt run through sudo keeps it). It does **not** configure the rig NIC, its IP or the socket buffers: the Sync tab's Fix buttons run `net ensure`, `sysctl rmem` and `ptp start` through the helper. `/etc/lynx-recorder/rig-nic` is an optional pin: the helper accepts any physical NIC without it. `purge` removes the group and `/etc/lynx-recorder`; user data (`~/.config/lynx-recorder`, recordings) is never touched.
+`postinst` creates the group and adds `$SUDO_USER` (apt run through sudo keeps it). It does **not** configure the rig NIC, its IP or the socket buffers: the Sync tab's Fix buttons run `net ensure`, `sysctl rmem`, `sysctl wmem` (the preview tap's send buffer) and `ptp start` through the helper. `/etc/lynx-recorder/rig-nic` is an optional pin: the helper accepts any physical NIC without it. `purge` removes the group and `/etc/lynx-recorder`; user data (`~/.config/lynx-recorder`, recordings) is never touched.
 
 `packaging/test-deb.sh` installs the package in a clean container (dependencies must resolve), runs `lynx-recorder --self-test`, checks `remove` and `purge` leave nothing behind, and runs lintian. Real-lidar testing is the user's.
 
