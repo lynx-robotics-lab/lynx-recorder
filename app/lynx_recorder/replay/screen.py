@@ -26,7 +26,8 @@ class ReplayScreen(QWidget):
             pl = win.replay_player = Player(win)  # lives on the window, so a theme rebuild keeps the open session
         self.player = pl
         self.library = Library(pl.root or win.settings.recordings_root)  # a folder picked here survives a rebuild
-        self.view = PointViewport(sources=['Fused', 'Hesai', 'Livox'], source=pl.source)
+        self.view = PointViewport(sources=['Fused', 'Hesai', 'Livox'], source=pl.source, settings=win.settings, decay=True)
+        self.view.styleChanged.connect(pl.set_style)
         self.view.colorChanged.connect(win.set_sensor_color)
         self.timeline, self.imu = Timeline(), ImuStrip()
         self.transport = tr = Transport(pl.step_mode, pl.speed_i, pl.cal_mode)
@@ -71,6 +72,7 @@ class ReplayScreen(QWidget):
         if pl.ix and pl.last:
             self.on_frame(pl.last)  # stale colours for a moment; set_colors below re-decodes
         self.set_busy(pl.busy)
+        pl.style = self.view.style
         pl.set_colors(self.view.colors)
 
     def set_busy(self, busy):
@@ -100,7 +102,7 @@ class ReplayScreen(QWidget):
 
     def on_frame(self, f):
         liv = self.player.source != HESAI
-        self.view.set_layers(f['layers'], f['packed'])
+        self.view.set_layers(f['layers'], f['packed'], f['t_ns'] / 1e9)
         if f.get('error'):
             self.view.set_tag('DECODE ERROR', f['error'][:40].upper(), 'warn')
         elif self.player.ix and self.player.ix.no_correction:

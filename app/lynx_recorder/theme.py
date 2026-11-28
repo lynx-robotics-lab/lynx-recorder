@@ -97,6 +97,8 @@ QLineEdit {{ background: {t['void']}; border: 1px solid {t['edge']}; border-radi
 QLineEdit:focus {{ border-color: {t['acc_line']}; }}
 QDoubleSpinBox {{ background: {t['void']}; border: 1px solid {t['edge']}; border-radius: 3px; padding: 4px 6px;
                  font-family: '{MONO}'; font-size: 11px; }}
+QDoubleSpinBox#pspin QLineEdit {{ background: transparent; border: none; padding: 0 0 0 6px; }}
+QDoubleSpinBox#pspin::up-button, QDoubleSpinBox#pspin::down-button {{ width: 0; border: none; }}
 QDoubleSpinBox:focus {{ border-color: {t['acc_line']}; }}
 QListWidget {{ background: transparent; border: none; outline: none; }}
 QListWidget::item {{ border-left: 2px solid transparent; }}
@@ -105,6 +107,7 @@ QListWidget::item:hover:!selected {{ background: {t['raised']}; }}
 QPushButton#legend {{ background: transparent; border: none; border-radius: 2px; padding: 3px 8px 3px 6px; text-align: left;
                      font-family: '{MONO}'; font-size: 11px; letter-spacing: .6px; color: {t['fg2']}; }}
 QPushButton#legend:hover {{ color: {t['fg']}; background: {t['raised']}; }}
+QFrame#pop {{ background: {t['chrome']}; border: 1px solid {t['edge']}; }}
 QMenu {{ background: {t['chrome']}; border: 1px solid {t['edge']}; padding: 6px 0; }}
 QMenu::item {{ padding: 6px 26px 6px 10px; color: {t['fg']}; }}
 QMenu::item:selected {{ background: {t['raised']}; }}

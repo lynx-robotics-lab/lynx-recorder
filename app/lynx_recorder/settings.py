@@ -1,4 +1,5 @@
 """User settings: `$XDG_CONFIG_HOME/lynx-recorder/settings.ini` (QSettings, INI format)."""
+import json
 import logging
 import os
 from pathlib import Path
@@ -80,6 +81,19 @@ class Settings:
     @rigd_path.setter
     def rigd_path(self, v):
         self._set('rigd_path', str(v))
+
+    @property
+    def point_style(self):
+        """The shared point display style (pointstyle.PointStyle.to_dict) as saved, {} when none or unreadable."""
+        try:
+            d = json.loads(str(self.q.value('points/style', '')))
+        except ValueError:
+            return {}
+        return d if isinstance(d, dict) else {}
+
+    @point_style.setter
+    def point_style(self, d):
+        self._set('points/style', json.dumps(d))
 
     def point_color(self, mode, key):
         """User-chosen '#rrggbb' for sensor `key` ('hes'/'liv') in `mode`, or None for the theme default."""

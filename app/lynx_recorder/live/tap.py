@@ -19,6 +19,7 @@ from PySide6.QtCore import QObject, QThreadPool, QTimer, Signal
 
 from ..replay.player import FUSED, HESAI, LIVOX, submit
 from ..settings import runtime_dir
+from ..pointstyle import PointStyle
 from ..viewport import VERTEX, pack
 
 IMU_WINDOW_NS = 10_000_000_000  # the live IMU strip shows the last 10 s
@@ -57,7 +58,7 @@ class LiveFuser:
         except (OSError, ValueError):
             self.asm, self.corr_key = rigpy.LiveAssembler(None), None
 
-    def process(self, batch, corr_path, pid, extrinsic, source, colors):
+    def process(self, batch, corr_path, pid, extrinsic, source, colors, style=None):
         """Feed `batch` of datagrams; returns the frame dict for the viewport and strip."""
         now = time.monotonic()
         if pid != self.pid:  # another rigd run: framing restarts
@@ -87,7 +88,7 @@ class LiveFuser:
                     self.times['imu'].extend([now] * len(t))
         hes = self.hes[0] if self.hes and now - self.hes[1] < STALE_S and source != LIVOX else None
         liv = self.liv[0] if self.liv and now - self.liv[1] < STALE_S and source != HESAI else None
-        sig = (self.seq[0] if hes else 0, self.seq[1] if liv else 0, source, tuple(sorted(colors.items())))
+        sig = (self.seq[0] if hes else 0, self.seq[1] if liv else 0, source, tuple(sorted(colors.items())), style)
         f = {'layers': None, 'hz': {k: rate(v, now) for k, v in self.times.items()}, 'no_correction': self.corr_key is None,
              'uncalibrated': False, 'imu': None, 'imu_t': 0, 'starts': starts}
         if sig != self.sig:
@@ -100,7 +101,7 @@ class LiveFuser:
                     xyz = rigpy.fuse_transform(np.ascontiguousarray(xyz, np.float32), extrinsic)
                 f['uncalibrated'] = extrinsic is None
                 layers.append(('liv', xyz, liv['intensity'], None))
-            f.update(layers=layers, packed=pack(layers, colors))
+            f.update(layers=layers, packed=pack(layers, colors, style))
         newest = hes or (self.hes and self.hes[0]) or (self.liv and self.liv[0])
         f['t_ns'] = int(newest['start_ns']) if newest else 0
         if self.imu:
@@ -123,7 +124,7 @@ class Tap(QObject):
         self.q = deque(maxlen=200_000)  # ~30 s of traffic; the drain thread is the only producer
         self.fuser, self.pool = LiveFuser(), QThreadPool(self)
         self.pool.setMaxThreadCount(1)
-        self.extrinsic, self.source, self.colors = None, FUSED, {}
+        self.extrinsic, self.source, self.colors, self.style = None, FUSED, {}, PointStyle()
         self.corr_path, self.pid, self.busy, self.error = None, None, False, None
         self.sock = self.thread = self.switch = None
         self.lost = 0  # datagrams the deque dropped because the worker fell behind
@@ -207,7 +208,7 @@ class Tap(QObject):
             batch.append(self.q.popleft())
         self.busy = True
         submit(self.pool, self._done, None, self.fuser.process, batch, self.corr_path, self.pid, self.extrinsic,
-               self.source, dict(self.colors))
+               self.source, dict(self.colors), self.style)
 
     def _on_done(self, msg):
         self.busy = False

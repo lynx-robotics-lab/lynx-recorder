@@ -78,7 +78,7 @@ class CalibScreen(QWidget):
         st.cur = st.cur if st.run else calibration.load_latest()
 
         views = QWidget()
-        self.cur_view, self.cand_view = (PointViewport(preset='Top', legend=False, counts=False, controls=False) for _ in range(2))
+        self.cur_view, self.cand_view = (PointViewport(preset='Top', legend=False, counts=False, controls=False, settings=win.settings) for _ in range(2))
         vh = QHBoxLayout(views)
         vh.setContentsMargins(18, 18, 18, 8)
         vh.setSpacing(1)

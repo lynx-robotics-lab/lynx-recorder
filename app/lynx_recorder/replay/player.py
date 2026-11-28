@@ -14,6 +14,7 @@ import rigpy
 from PySide6.QtCore import QObject, QThreadPool, QTimer, Signal
 
 from .. import calibration
+from ..pointstyle import PointStyle
 from ..viewport import VERTEX, pack
 
 SPEEDS = (0.1, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0)
@@ -177,7 +178,7 @@ def band_ok(spans, t_host):
     return any(ok for a, b, ok in spans if a <= t_host < b)
 
 
-def decode(ix, key, extrinsic, source, colors):
+def decode(ix, key, extrinsic, source, colors, style=None):
     """Read and fuse one frame, pack it for the viewport and read the IMU around it. Runs in a worker."""
     h, l0, l1 = key
     s, layers, sync = ix.session, [], None
@@ -202,7 +203,7 @@ def decode(ix, key, extrinsic, source, colors):
         ptp = bool(len(sync)) and bool((sync == 2).all()) and (not ix.hesai or ptp_ok(ix.ptp, t_host))
     ti = ix.imu_time(h)
     return {'key': key, 'h': h, 'n': ix.n, 't_ns': t, 't_host': t_host, 'clock': clock(ix, ptp),
-            'ptp': ptp, 'layers': layers, 'packed': pack(layers, colors),
+            'ptp': ptp, 'layers': layers, 'packed': pack(layers, colors, style),
             'imu': s.read_imu(max(0, ti - IMU_HALF_NS), ti + IMU_HALF_NS) if ix.imu else None, 'imu_t': ti,
             'uncalibrated': extrinsic is None and source != HESAI and l1 > l0}
 
@@ -240,7 +241,7 @@ class Player(QObject):
         self.pool.setMaxThreadCount(2)  # the wanted frame plus one prefetch
         self.ix, self.busy, self.extrinsic = None, False, None
         self.speed_i, self.step_mode, self.source, self.cal_mode = SPEEDS.index(1.0), FUSED, FUSED, AS_RECORDED
-        self.colors = {}
+        self.colors, self.style = {}, PointStyle()
         self.wanted = self.shown = None
         self.last = None  # last frame shown, for a rebuilt screen
         self.error = None  # (folder name, message) of the last failed open, until the next successful one
@@ -290,6 +291,10 @@ class Player(QObject):
         self.source = i
         self.invalidate()
 
+    def set_style(self, style):
+        self.style = style
+        self.invalidate()
+
     def set_colors(self, colors):
         self.colors = dict(colors)
         self.invalidate()
@@ -317,7 +322,7 @@ class Player(QObject):
     def _decode(self, key):
         ck = (self.gen, key)
         self.inflight.add(ck)
-        submit(self.pool, self._decoded, ck, decode, self.ix, key, self.extrinsic, self.source, self.colors)
+        submit(self.pool, self._decoded, ck, decode, self.ix, key, self.extrinsic, self.source, self.colors, self.style)
 
     def _on_decoded(self, msg):
         ck, res = msg

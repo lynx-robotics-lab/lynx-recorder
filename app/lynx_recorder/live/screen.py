@@ -136,11 +136,12 @@ class LiveScreen(QWidget):
         self.v, self.prev, self.grew, self.last = self.rigd.view(), None, growth({}, None), None
         self.layers_uncal = False
         self.tap_lost, self.skip_t = self.tap.lost, -SKIP_TAG_S  # frames the in-app tap dropped (its queue overflowed)
-        self.view = PointViewport(sources=['Fused', 'Hesai', 'Livox'], source=self.tap.source)
+        self.view = PointViewport(sources=['Fused', 'Hesai', 'Livox'], source=self.tap.source, settings=self.settings, decay=True)
         self.view.colorChanged.connect(win.set_sensor_color)
         self.view.sourceChanged.connect(lambda i: setattr(self.tap, 'source', i))
         self.imu = ImuStrip(back_ns=IMU_WINDOW_NS, fwd_ns=0)
-        self.tap.colors = dict(self.view.colors)
+        self.tap.colors, self.tap.style = dict(self.view.colors), self.view.style
+        self.view.styleChanged.connect(lambda st: setattr(self.tap, 'style', st))  # the tap's worker packs the next frames with it
         self.tap.extrinsic = calibration.load_latest()
 
         left = QWidget()
@@ -378,7 +379,7 @@ class LiveScreen(QWidget):
         """A fused frame from the tap (at most 10 Hz)."""
         self.last = f
         if f['layers'] is not None:
-            self.view.set_layers(f['layers'], f['packed'])
+            self.view.set_layers(f['layers'], f['packed'], time.monotonic())
             self.layers_uncal = f['uncalibrated']
         self.imu.set_data(f['imu'], f['imu_t'])
         hz = f['hz']

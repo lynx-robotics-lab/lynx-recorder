@@ -1,5 +1,6 @@
 """GPU point viewport and sensor legend. GL tests need an X display (offscreen QPA + DISPLAY, or xvfb-run)."""
 import math
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -7,7 +8,8 @@ from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
 from PySide6.QtGui import QMouseEvent, QVector3D, QWheelEvent
 
 from lynx_recorder import theme
-from lynx_recorder.viewport import GROUND_Z, HEIGHT, INTENSITY, PointViewport, grab_with_children, pack
+from lynx_recorder.pointstyle import PointStyle
+from lynx_recorder.viewport import GROUND_Z, PointViewport, grab_with_children, pack
 
 HES, LIV = 144_400, 20_000  # the spike's 164,400-point scene
 
@@ -71,22 +73,22 @@ def test_survives_blend_state_left_by_qpainter(qapp, gl_view):
     assert pixels(gl_view.grabFramebuffer(), theme.MODES['Black']['hes']) > 5000
 
 
-def test_intensity_and_height_ramp_from_grey(qapp, gl_view):
+def test_intensity_and_height_draw_the_rainbow(qapp, gl_view):
     xyz = np.zeros((2000, 3), np.float32)
     xyz[:, 0] = np.linspace(-5, 5, 2000)
-    xyz[:, 2] = GROUND_Z
+    xyz[:, 2] = np.repeat([GROUND_Z, GROUND_Z + 3], 1000)
+    inten = np.repeat([0.0, 255.0], 1000)
     gl_view.set_point_size(4)
-    gl_view.set_layers([('liv', xyz, np.zeros(2000), None)])
-    liv, grey = theme.MODES['Black']['liv'], (70, 70, 70)
+    gl_view.set_layers([('liv', xyz, inten, None)])
+    liv, magenta, red = theme.MODES['Black']['liv'], (255, 0, 255), (255, 0, 0)
     img = gl_view.grabFramebuffer()
-    assert pixels(img, liv) > 500 and pixels(img, grey) < 50  # a few HUD text pixels may be grey
-    for m in (INTENSITY, HEIGHT):  # intensity 0 and z on the ground are both the bottom of the ramp
-        gl_view.set_color_mode(m)
+    assert pixels(img, liv) > 500 and pixels(img, magenta) < 50 and pixels(img, red) < 50  # Flat: the sensor colour
+    for name in ('intensity', 'height'):  # lowest value is rainbow 0 (magenta), highest is 1 (red): bounds are the cloud's own
+        gl_view.set_style(replace(gl_view.style, transformer=name))
         img = gl_view.grabFramebuffer()
-        assert pixels(img, grey) > 500 and pixels(img, liv) < 50
-    gl_view.set_layers([('liv', xyz, np.full(2000, 255.0), None)])
-    gl_view.set_color_mode(INTENSITY)
-    assert pixels(gl_view.grabFramebuffer(), liv) > 500
+        assert pixels(img, magenta) > 300 and pixels(img, red) > 300 and pixels(img, liv) < 50
+    gl_view.set_style(replace(gl_view.style, transformer='intensity', invert=True))
+    assert gl_view.cmode_toggles.group.checkedId() == 1
 
 
 def test_grab_with_children_shows_legend(qapp, gl_view):
@@ -150,7 +152,7 @@ def test_pack_layout():
     xyz = np.arange(12, dtype=np.float32).reshape(4, 3)
     a = pack([('hes', xyz[:2], [0, 100], None), ('x', xyz[2:], None, [(1, 2, 3), (4, 5, 6)])], {'hes': (9, 8, 7)})
     assert a.dtype.itemsize == 16 and np.array_equal(a['p'], xyz)
-    assert a['c'].tolist() == [[9, 8, 7, 0], [9, 8, 7, 255], [1, 2, 3, 255], [4, 5, 6, 255]]
+    assert a['c'].tolist() == [[9, 8, 7, 255], [9, 8, 7, 255], [1, 2, 3, 255], [4, 5, 6, 255]]  # colour is final, alpha unused
     assert len(pack([], {})) == 0
 
 
@@ -253,7 +255,9 @@ def test_bad_packed_array_and_nan_intensity(qapp, black):
         v.set_layers(layers, pack(layers[:0], v.colors))
     with warnings.catch_warnings():
         warnings.simplefilter('error')  # NaN must not warn on every live frame
-        assert pack(layers, v.colors)['c'][:, 3].tolist() == [0, 180, 255]
+        assert (pack(layers, v.colors)['c'][:, 3] == 255).all()
+        c = pack(layers, v.colors, PointStyle(transformer='intensity'))['c']  # NaN is bounds-free: lowest colour
+        assert c[:, :3].tolist() == [[255, 0, 255], [255, 0, 255], [255, 0, 0]]
     v.deleteLater()
 
 
@@ -263,12 +267,12 @@ def test_source_toggle_and_view_state_survive_rebuild(qapp, black):
     v.set_source(2)
     assert v.source_toggles.group.checkedId() == 2
     drag(v, (400, 300), (450, 280))
-    v.set_color_mode(HEIGHT)
+    v.set_style(PointStyle(transformer='height'))
     st = v.view_state()
     w = PointViewport()
     w.set_view_state(st)
-    assert (w.yaw, w.pitch, w.dist, w.cmode) == (v.yaw, v.pitch, v.dist, HEIGHT)
-    assert w.cmode_toggles.group.checkedId() == HEIGHT and w.view_matrix() == v.view_matrix()
+    assert (w.yaw, w.pitch, w.dist) == (v.yaw, v.pitch, v.dist) and w.view_matrix() == v.view_matrix()
+    assert v.cmode_toggles.group.checkedId() == 2
     v.deleteLater()
     w.deleteLater()
 
