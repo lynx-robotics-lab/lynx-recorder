@@ -100,6 +100,29 @@ def test_screen_builds_in_both_modes_and_keeps_state(qapp, xdg):
     win.close()
 
 
+def test_viewports_stay_flat_whatever_the_shared_display_mode(qapp, xdg):
+    from dataclasses import replace
+    from lynx_recorder.pointstyle import PointStyle
+    from lynx_recorder.viewport import PointViewport
+    st = Settings()
+    st.point_style = replace(PointStyle(), transformer='height').to_dict()  # the Live / Replay choice
+    win, scr = build(qapp, xdg)
+    z = lambda v: np.column_stack([np.zeros(2), np.zeros(2), [v, v + 3]]).astype(np.float32)
+    for v in (scr.cur_view, scr.cand_view):
+        v.show()
+        v.set_layers([('hes', z(0), None, None), ('liv', z(1), None, None)])
+        assert v.style.transformer == 'flat' and not v.gear.isVisible()
+        c = v.data['c'][:, :3].tolist()
+        assert c[0] == c[1] == list(v.colors['hes']) and c[2] == c[3] == list(v.colors['liv']) and c[0] != c[2]
+        v.set_style(replace(v.style, transformer='intensity'))  # nothing can switch it away
+        assert v.style.transformer == 'flat'
+    assert Settings().point_style['transformer'] == 'height'  # and the shared mode is left alone
+    other = PointViewport(settings=Settings())
+    assert other.style.transformer == 'height'  # Live and Replay viewports still follow it
+    other.deleteLater()
+    win.close()
+
+
 def fake_run(cand):
     pts = np.random.default_rng(0).random((200, 3)) * 5
     from scipy.spatial import cKDTree

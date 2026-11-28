@@ -109,7 +109,7 @@ class PointViewport(QOpenGLWidget):
     styleChanged = Signal(object)
 
     def __init__(self, parent=None, preset='3D', legend=True, counts=True, controls=True, sources=None, source=0,
-                 settings=None, decay=False):
+                 settings=None, decay=False, flat_only=False):
         super().__init__(parent)
         self.setFormat(gl_format())
         self.setMinimumSize(360, 240)
@@ -117,7 +117,10 @@ class PointViewport(QOpenGLWidget):
         self.colors = {k: tuple(T[k]) for k in theme.POINT_KEYS}
         self.layers, self.data, self.dirty, self.n = [], np.empty(0, VERTEX), False, 0
         self.counts, self.settings, self.decay_ok = counts, settings, decay
+        self.flat_only = flat_only  # Calibrate: always the per-sensor colours (so Hesai and Livox stay apart), never the shared mode
         self.style = PointStyle.from_dict(settings.point_style) if settings else PointStyle()
+        if flat_only:
+            self.style = replace(self.style, transformer='flat')
         self.decay_buf, self.panel = DecayBuffer(), None
         self.sourceChanged.connect(lambda _: self.decay_buf.clear())  # the old source's frames must not linger
         self.readout, self.tag = None, None  # (big, caption, colour token), (label, value, colour token)
@@ -148,8 +151,10 @@ class PointViewport(QOpenGLWidget):
             v.addWidget(self.cmode_toggles)
             v.addWidget(self.preset_toggles)
             self.controls.adjustSize()
-        else:
-            self.gear.show()  # no toolbar (Calibrate): the gear floats in the top-right corner
+        elif not flat_only:
+            self.gear.show()  # no toolbar: the gear floats in the top-right corner
+        if flat_only:
+            self.gear.hide()  # the Display options (colour by, gradient, range) would not apply
         self._sync_controls()
         self.set_preset(preset)
 
@@ -192,6 +197,8 @@ class PointViewport(QOpenGLWidget):
 
     def set_style(self, st, save=True):
         """Apply a `PointStyle`: repack (colours are baked into the vertices), save it, tell the owner."""
+        if self.flat_only:
+            st = replace(st, transformer='flat')
         old, self.style = self.style, st
         if st == old:
             return
@@ -200,7 +207,7 @@ class PointViewport(QOpenGLWidget):
             self._repack()
         self._sync_controls()
         self.update()
-        if save and self.settings:
+        if save and self.settings and not self.flat_only:
             self.settings.point_style = st.to_dict()
         self.styleChanged.emit(st)
 
