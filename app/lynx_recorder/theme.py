@@ -90,6 +90,9 @@ QPushButton#mt:checked {{ color: {t['fg']}; border-bottom: 1px solid {t['acc_lin
 QPushButton#mt:disabled {{ color: {t['fg4']}; }}
 QLineEdit {{ background: {t['void']}; border: 1px solid {t['edge']}; border-radius: 3px; padding: 7px 10px; }}
 QLineEdit:focus {{ border-color: {t['acc_line']}; }}
+QDoubleSpinBox {{ background: {t['void']}; border: 1px solid {t['edge']}; border-radius: 3px; padding: 4px 6px;
+                 font-family: '{MONO}'; font-size: 11px; }}
+QDoubleSpinBox:focus {{ border-color: {t['acc_line']}; }}
 QListWidget {{ background: transparent; border: none; outline: none; }}
 QListWidget::item {{ border-left: 2px solid transparent; }}
 QListWidget::item:selected {{ background: {t['raised']}; border-left: 2px solid {t['acc_line']}; }}

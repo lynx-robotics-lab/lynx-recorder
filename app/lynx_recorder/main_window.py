@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QFileDialog, QHBoxLay
                                QMessageBox, QPushButton, QStackedWidget, QVBoxLayout, QWidget)
 
 from . import __version__, theme
+from .calib.screen import CalibScreen
 from .live.rigd_client import RigdClient
 from .live.screen import LiveScreen
 from .live.tap import Tap
@@ -30,6 +31,7 @@ def placeholder(name):
 TABS = [(n, placeholder(n)) for n in ('Live', 'Replay', 'Calibrate', 'Sync', 'Devices')]
 TABS[0] = ('Live', LiveScreen)
 TABS[1] = ('Replay', ReplayScreen)
+TABS[2] = ('Calibrate', CalibScreen)
 TABS[3] = ('Sync', SyncScreen)
 
 

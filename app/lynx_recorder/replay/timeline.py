@@ -23,9 +23,11 @@ class Timeline(QWidget):
         super().__init__()
         self.setFixedHeight(96)
         self.ix, self.playhead, self._bins = None, None, (None, None)
+        self.span = None  # (start, end) host ns of a picked segment, drawn as a band (the Calibrate screen's)
 
     def set_index(self, ix):
         self.ix, self.playhead, self._bins = ix, None, (None, None)
+        self.span = None
         self.update()
 
     def set_playhead(self, t_ns):
@@ -75,6 +77,11 @@ class Timeline(QWidget):
             p.end()
             return
         ph = self.x(self.playhead) if self.playhead is not None else X0
+        if self.span:
+            a = QColor(T['acc_fill'])
+            a.setAlpha(70)
+            xa, xb = self.x(self.span[0]), self.x(self.span[1])
+            p.fillRect(QRectF(xa, 6, max(2.0, xb - xa), Hh - 28), a)
         occ = self.occupied()
         for (_, lane, key), y in zip(ROWS, ys):
             xs = occ.get(lane)

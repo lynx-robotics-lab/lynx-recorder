@@ -15,7 +15,7 @@ else
   PYSIDE='PySide6-Essentials>=6.8'
 fi
 "$VPY" -m pip install -q --upgrade pip
-"$VPY" -m pip install -q "$PYSIDE" numpy open3d==0.19.0 pytest maturin
+"$VPY" -m pip install -q "$PYSIDE" numpy scipy open3d==0.19.0 pytest maturin
 "$VPY" -m pip install -q --no-deps -e app
 
 # maturin develop installs into the active virtualenv.
