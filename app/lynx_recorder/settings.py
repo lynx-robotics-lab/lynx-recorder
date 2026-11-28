@@ -95,6 +95,27 @@ class Settings:
     def point_style(self, d):
         self._set('points/style', json.dumps(d))
 
+    @property
+    def board(self):
+        """The ChArUco board spec (calib.board.BoardSpec as a dict) as saved, {} when none or unreadable."""
+        try:
+            d = json.loads(str(self.q.value('calib/board', '')))
+        except ValueError:
+            return {}
+        return d if isinstance(d, dict) else {}
+
+    @board.setter
+    def board(self, d):
+        self._set('calib/board', json.dumps(d))
+
+    @property
+    def board_paper(self):
+        return 'A4' if self._get('calib/board_paper') == 'A4' else 'A3'
+
+    @board_paper.setter
+    def board_paper(self, v):
+        self._set('calib/board_paper', v)
+
     def point_color(self, mode, key):
         """User-chosen '#rrggbb' for sensor `key` ('hes'/'liv') in `mode`, or None for the theme default."""
         return self.q.value(f'points/{mode}/{key}') or None
