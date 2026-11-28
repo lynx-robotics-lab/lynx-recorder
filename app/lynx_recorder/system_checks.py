@@ -4,7 +4,10 @@ This build only detects; each failed check carries the exact command that fixes 
 Plan 3 helper). `probe` talks to a PC whose lidars may be off, so every call has a short timeout; run it in a worker.
 """
 import json
+import os
+import re
 import subprocess
+import tempfile
 import urllib.error
 import urllib.request
 from typing import NamedTuple, Optional
@@ -65,6 +68,12 @@ def parse_pgrep(out):
     return procs
 
 
+def parse_pmc_role(out):
+    """'master' / 'slave' from `pmc 'GET PORT_DATA_SET'` output, None when it says nothing usable (no access, no reply)."""
+    m = re.search(r'portState\s+(\w+)', out)
+    return {'MASTER': 'master', 'GRAND_MASTER': 'master', 'SLAVE': 'slave'}.get(m.group(1)) if m else None
+
+
 def check_ptp(procs, unit_active, nic):
     """ptp4l runs. 'By the app' means the `ptp4l@<nic>` unit the app starts through rig-helper is active."""
     if not procs:
@@ -77,11 +86,11 @@ def check_rcvbuf(rmem_max, actual):
     fix = f'sudo sysctl -w net.core.rmem_max={FIX_RMEM}'
     if rmem_max is None:
         return Check(False, 'Receive buffer limit unreadable', f'cat {RMEM_PATH}')
-    if rmem_max < WANT_RCVBUF:
-        return Check(False, f'Receive buffer limit {mb(rmem_max)}, sensors want {mb(WANT_RCVBUF)}', fix)
+    if rmem_max < WANT_RCVBUF // 2:  # Linux doubles the requested size, so half of it as the cap is enough
+        return Check(False, f'Receive buffer limit {mb(rmem_max)}, sensors want {mb(WANT_RCVBUF // 2)}', fix)
     if actual is None:
         return Check(True, f'Receive buffer limit {mb(rmem_max)}')
-    if actual < WANT_RCVBUF:
+    if actual < WANT_RCVBUF:  # (rigd logs the same shortfall)
         return Check(False, f'Receive buffer {mb(actual)}, sensors want {mb(WANT_RCVBUF)}', fix)
     return Check(True, f'Receive buffer {mb(actual)}')
 
@@ -111,10 +120,19 @@ def ping(ip):
         return False
 
 
+NO_PROXY = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # a lidar on the rig LAN is never behind $http_proxy
+
+
+def ptp_role():
+    """ptp4l's role through `pmc` (UDS), or None: pmc missing, or the ptp4l socket needs root (the usual case)."""
+    with tempfile.TemporaryDirectory() as d:
+        return parse_pmc_role(sh(['pmc', '-u', '-b', '0', '-i', os.path.join(d, 'pmc'), '-s', '/var/run/ptp4l', 'GET PORT_DATA_SET'], 1.5))
+
+
 def http_reachable(ip, timeout=1.0):
     """Any HTTP answer (even an error status) means the sensor is there; refused, unreachable or silent means not."""
     try:
-        urllib.request.urlopen(f'http://{ip}/', timeout=timeout).close()
+        NO_PROXY.open(f'http://{ip}/', timeout=timeout).close()
     except urllib.error.HTTPError:
         return True
     except (OSError, ValueError):  # URLError, timeouts, refused
@@ -144,4 +162,5 @@ def probe(settings, raw):
         check_lidar('Hesai', settings.hesai_ip, http_reachable(settings.hesai_ip), f'curl -m 1 -I http://{settings.hesai_ip}/'),
         check_lidar('Livox', settings.livox_ip, livox_reachable(raw.get('livox'), lambda: ping(settings.livox_ip)), f'ping -c 3 {settings.livox_ip}'),
     ]
-    return {'checks': checks, 'ptp': {'running': bool(procs), 'nic': nic, 'by_app': unit, 'software': bool(procs) and procs[0]['software']}}
+    return {'checks': checks, 'ptp': {'running': bool(procs), 'nic': nic, 'by_app': unit, 'software': bool(procs) and procs[0]['software'],
+                                      'role': ptp_role() if procs else None}}

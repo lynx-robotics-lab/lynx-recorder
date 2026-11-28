@@ -58,6 +58,7 @@ def test_rcvbuf_check():
     assert not low.ok and low.cmd == 'sudo sysctl -w net.core.rmem_max=134217728'
     assert not sc.check_rcvbuf(134217728, 425984).ok  # rigd was clamped (started before rmem_max was raised)
     assert not sc.check_rcvbuf(None, None).ok
+    assert sc.check_rcvbuf(8 << 20, None).ok and not sc.check_rcvbuf((8 << 20) - 1, None).ok  # Linux doubles the request: half is enough
 
 
 def test_lidar_checks():
@@ -66,6 +67,31 @@ def test_lidar_checks():
     c = sc.check_lidar('Hesai', '192.168.1.201', False, 'curl -m 1 -I http://192.168.1.201/')
     assert not c.ok and c.text == 'Hesai 192.168.1.201 not reachable' and c.cmd.startswith('curl')
     assert sc.check_lidar('Livox', '192.168.1.3', True, 'x') == sc.Check(True, 'Livox 192.168.1.3 reachable', None)
+
+
+def test_pmc_role_and_subtitle():
+    assert sc.parse_pmc_role('sending: GET PORT_DATA_SET\n\tportState            MASTER\n') == 'master'
+    assert sc.parse_pmc_role('\tportState SLAVE') == 'slave' and sc.parse_pmc_role('sending: GET PORT_DATA_SET\n') is None
+    ptp = {'running': True, 'nic': 'enp5s0', 'software': True, 'role': None}
+    assert 'GRANDMASTER' not in S.subtitle(ptp) and 'role unknown' in S.subtitle(ptp)
+    assert S.subtitle({**ptp, 'role': 'slave'}).count('GRANDMASTER') == 0
+    assert S.subtitle({**ptp, 'role': 'master'}).startswith('PTP GRANDMASTER') and S.subtitle({**ptp, 'running': False}) == 'PTP NOT RUNNING'
+
+
+def test_http_reachable_ignores_proxy_env(monkeypatch):
+    class H(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+    srv = HTTPServer(('127.0.0.1', 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    monkeypatch.setenv('http_proxy', 'http://127.0.0.1:9')  # a dead proxy must not matter
+    assert sc.http_reachable(f'127.0.0.1:{srv.server_port}')
+    srv.shutdown()
+    srv.server_close()
 
 
 def test_http_reachable():
@@ -142,6 +168,7 @@ def test_screen_builds_with_no_rigd_and_no_ptp(qapp, xdg, monkeypatch):
 
 
 def test_screen_shows_ptp_when_running(qapp, xdg, monkeypatch):
+    monkeypatch.setattr(sc, 'ptp_role', lambda: 'master')
     monkeypatch.setattr(sc, 'sh', lambda cmd, timeout=2.0: IP_JSON if cmd[0] == 'ip' else
                         '378043 ptp4l -i enp5s0 -m -S\n' if cmd[0] == 'pgrep' else '')
     monkeypatch.setattr(sc, 'http_reachable', lambda ip, timeout=1.0: True)
@@ -166,12 +193,19 @@ def test_skew_and_status_from_the_live_pipeline(qapp, xdg, mini_session_files, m
     win, scr = build(qapp, xdg, monkeypatch)
     try:
         win.rigd.start('preview')
-        wait_until(lambda: scr.s_val.text().endswith(' ms'))
+        wait_until(lambda: S.frame_skew_ns(scr.hist.hes, scr.hist.liv) is not None)
+        assert scr.s_val.text() == '—' and 'NEEDS SYNC' in scr.s_cap.text()  # the replay's Hesai/Livox sync is unknown: no skew
+        v = win.rigd.view()
+        locked = {'hesai': {'sync': {'state': 'ptp_locked', 'offset_ns': 100}}, 'livox': {'sync': {'state': 'ptp_synced'}}}
+        scr.on_view({**v, 'raw': {**v['raw'], **locked}})  # both locked / synced
         assert 0 <= float(scr.s_val.text().split()[0]) < 50 and 'MEDIAN' in scr.s_cap.text()
-        wait_until(lambda: scr.l_val.text() in ('SYNCED', 'UNSYNCED', 'UNKNOWN'))
+        scr.on_view({**v, 'raw': {**v['raw'], **locked, 'livox': {'sync': {'state': 'unsynced'}}}})  # Livox on its own clock
+        assert scr.s_val.text() == '—' and 'NEEDS SYNC' in scr.s_cap.text()
+        scr.on_view({**v, 'pid': v['pid'] + 1})  # another rigd run: the old frame times are dropped
+        assert not scr.hist.hes and not scr.hist.liv
         scr.sample()
         win.build('White')  # a rebuild keeps the history on the window
-        assert win.findChildren(S.SyncScreen)[0].hist is scr.hist and len(scr.hist.hes) >= 1
+        assert win.findChildren(S.SyncScreen)[0].hist is scr.hist
     finally:
         pid = win.rigd.pid
         win.rigd.stop_sync(5)

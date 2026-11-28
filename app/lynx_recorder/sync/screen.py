@@ -49,6 +49,8 @@ def subtitle(ptp):
         return 'CHECKING PTP…'
     if not ptp['running']:
         return 'PTP NOT RUNNING'
+    if ptp.get('role') != 'master':  # never claim a role pmc did not report
+        return f"ptp4l running (role unknown)   ·   ptp4l ON {ptp['nic']}"
     return f"PTP GRANDMASTER   ·   THIS PC   ·   UTC   ·   ptp4l ON {ptp['nic']}" + (', SOFTWARE TIMESTAMPS' if ptp['software'] else '')
 
 
@@ -59,6 +61,7 @@ class History:
         self.trace = deque()  # (monotonic s, Hesai offset in µs)
         self.hes, self.liv = deque(maxlen=200), deque(maxlen=200)  # frame start times, sensor ns (~20 s)
         self.res = None  # the last probe() result
+        self.pid = None  # the rigd run the frame times belong to
 
 
 class OffsetTrace(QWidget):
@@ -138,7 +141,12 @@ class SyncScreen(QWidget):
 
     # ---------------------------------------------------------------- live data
     def on_view(self, v):
+        self.v = v
         raw = v['raw']
+        if v['pid'] != self.hist.pid:  # another rigd run: its frame times are not comparable with the old ones
+            self.hist.pid = v['pid']
+            self.hist.hes.clear()
+            self.hist.liv.clear()
         hs, ls = raw.get('hesai'), raw.get('livox')
         if hs:
             text, off, locked = hesai_sync(hs)
@@ -165,10 +173,14 @@ class SyncScreen(QWidget):
         self.update_skew()
 
     def update_skew(self):
-        s = frame_skew_ns(self.hist.hes, self.hist.liv) if self.rigd.view()['state'] == 'running' else None
+        v = self.v
+        raw = v['raw']
+        # an unsynced Livox stamps its own clock: a match modulo 100 ms would be an accident, so no number then
+        synced = v['state'] == 'running' and hesai_sync(raw.get('hesai') or {})[2] and livox_sync(raw.get('livox') or {})[1]
+        s = frame_skew_ns(self.hist.hes, self.hist.liv) if synced else None
         self.s_val.setText('—' if s is None else f'{s / 1e6:.1f} ms')
         tint(self.s_val, None if s is not None else 'fg4')
-        self.s_cap.setText('FRAME SKEW  ·  MEDIAN OF 10 S' if s is not None else 'FRAME SKEW  ·  NO MATCHING FRAMES')
+        self.s_cap.setText('FRAME SKEW  ·  MEDIAN OF 10 S' if s is not None else 'FRAME SKEW  ·  NEEDS SYNC' if not synced else 'FRAME SKEW  ·  NO MATCHING FRAMES')
 
     def sample(self):
         """1 Hz: a point on the Hesai offset trace (nothing when rigd gives no offset)."""
