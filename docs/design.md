@@ -165,3 +165,89 @@ The package contains:
 ## 12. Left to the builder
 
 Crate internals, IPC message schema, shared-memory layout, exact UI widget code, and the calibration fine-tune UI details.
+
+## 13. Sensor expansion: SBG Ellipse-D and 2× ZED 2i (decided 2026-11-29)
+
+**Inputs from the user:**
+- The SBG connects over USB. No PPS is wired; a SparkFun RTK module exists, but its PPS is not connected.
+- The ChArUco board is user-defined (squares, sizes, dictionary), with a default and printing on A4 or A3.
+- The ZED 2i can't be hardware-triggered. Make timing as tight as software allows.
+
+**Process ownership:**
+- A ZED can be opened by only one process. Each camera gets one capture process, `lynx-zed`, which is the only source for preview, calibration and recording.
+- `rigd` spawns and supervises these processes, so recording survives a UI crash (§5). It also forwards stop, and merges their status into its status file.
+- The SBG is a native Rust driver inside `rigd`, reading serial and parsing sbgECom. Facts come from `docs/spikes/2026-11-29-sbgecom.md` and are checked against a raw capture from the real unit before the parser is trusted.
+
+**ZED SDK:**
+- The SDK is proprietary and CUDA-bound, so it can't be baked in. It is an optional runtime dependency.
+- `lynx-zed` runs on an interpreter that can `import pyzed`: the system `python3` that the ZED installer set up, found by probing.
+- Without it, the Devices tile says "ZED SDK not installed", and every other feature keeps working.
+
+**Recording:**
+- **Images:** SVO2 per camera (`zed_<serial>.svo2`, H.265 on NVENC), stored beside the `.rpk` files. Images never go in `.rpk`, because `len` is u16.
+- **New `.rpk` kinds:**
+  - `4 sbg`: one sbgECom frame per record.
+  - `5 zed_imu`: per camera, IMU, magnetometer and barometer samples.
+  - `6 zed_frame`: per camera, frame number, SVO index, exposure and image timestamp.
+- **Fields:**
+  - `sensor_ts_ns` holds the device timestamp: the SBG internal µs clock, or the ZED image or IMU timestamp.
+  - `host_rx_ns` holds arrival time, as always.
+  - Serial and camera streams have no UDP port, so `StreamDef.port` becomes optional.
+- **Stream selection:** the Record screen chooses streams. Unselected sensors are not opened.
+
+**Timing, tightest software sync:**
+- **Device clock to host.** Fit with a minimum-delay (lower-envelope) linear fit of `host_rx − device_ts`, which removes USB and scheduler jitter. Both clocks are kept, and raw data is never rewritten.
+- **SBG serial latency.** If the SBG appears as an FTDI-style adapter with `latency_timer`, a new helper action sets it to 1 ms: `usb latency <tty>`, validated to be a `ttyUSB*` with a `latency_timer` file.
+- **IMU gyro cross-correlation.** Correlating each ZED IMU and the SBG IMU against the Livox IMU (PTP time) gives a per-sensor time offset. It is stored in `session.json` under `time_offsets`, and replay and fusion apply it.
+- **Camera settings.** A manual exposure cap (default 8 ms), so the mid-exposure timestamp is tight and ChArUco corners stay sharp. Each camera's grab thread runs at raised priority where permitted.
+- **Session metadata.** Every stream records which clock its `sensor_ts` is in, plus the fitted offset and residual.
+
+**ChArUco camera–lidar calibration:**
+- **Board.** Defined by squares X×Y, square mm, marker mm and dictionary.
+  - Default: the largest board fitting A3 with 5×7 squares and DICT_5X5_100.
+  - Printed as a PDF at exact scale on A4 or A3.
+  - A "measured square size" field corrects for printer scaling.
+- **Camera side.** Factory intrinsics on the rectified left image; it is an extrinsic-only solve. Sub-pixel ChArUco corners go through `solvePnP`, which gives the board pose.
+- **Lidar side.**
+  - **Accumulation:** while the board is still, both lidars accumulate (Hesai↔Livox is already calibrated), and a static Mid-360 densifies over about 1 s.
+  - **Board segmentation:** plane segments whose size and shape match the board.
+- **Solve:**
+  - Plane-to-plane alignment across varied orientations gives the initial estimate, which is the core of the solve.
+  - Refinement then uses lidar points on the board plane and inside the board rectangle.
+  - Edges are refinement only: a 40-ring lidar gets few rings on an A3 board.
+  - The UI reports how many lidar points and rings hit the board at each pose.
+- **Quality report:**
+  - plane residual (mm) and reprojection of lidar board points into the image (px);
+  - per-pose outliers;
+  - a pose-coverage map of tilt, distance and image region;
+  - auto-capture when the board has been still for 1 s in both sensors;
+  - a live overlay of lidar points on the image.
+- **Output.** Saved to `calibration.json` with the frame convention written out: camera frame = ZED left rectified, x right, y down, z forward.
+
+**Diagnostics** (sysfs plus the kernel log through the helper; no root at runtime):
+- **ZED:**
+  - negotiated speed (5000 = USB 3; 480 flags "USB 2 link");
+  - the root hub and controller, and which other devices share it;
+  - an estimated bandwidth for the chosen resolution and fps, against a budget per controller;
+  - grab errors and frame drops from frame-number and timestamp gaps;
+  - USB reset and disconnect events from the kernel log.
+- **SBG:**
+  - serial link checks: checksum errors, framing errors, missing logs and rate;
+  - antenna and cable health: per-antenna satellites and C/N0, dual-antenna heading validity and baseline, and fix type. Any per-antenna open/short status the protocol exposes is shown; anything it doesn't expose is not claimed.
+- **Interference test (guided A/B):** SBG C/N0 and satellite count with the cameras streaming versus stopped. USB 3 radiates in the GNSS L1 band, so this answers "is it interfering".
+
+**Record screen:**
+- A stream chooser.
+- Live quality graphs per stream: rate, drops, latency, sync, satellites and C/N0.
+- A 3D orientation marker per IMU:
+  - **SBG:** the EKF quaternion.
+  - **ZED:** the SDK fused orientation.
+  - **Livox:** 6-axis only, so the marker shows accelerometer tilt with yaw drawn as "unreferenced". No fusion filter now.
+
+The existing `replay/imu_strip.py` and theme are reused.
+
+**Out of scope (Plan 4):**
+- sensor fusion;
+- camera and GNSS replay views (recorded data stays readable; replay shows lidar and IMU as today);
+- PPS and GPS as master clock (no PPS wired);
+- RTCM forwarding.
