@@ -15,6 +15,7 @@ from .live.screen import LiveScreen
 from .live.tap import Tap
 from .replay.library import Library
 from .replay.screen import ReplayScreen
+from .sync.screen import SyncScreen
 from .theme import T
 from .widgets import H, L, ibtn, panel
 
@@ -29,6 +30,7 @@ def placeholder(name):
 TABS = [(n, placeholder(n)) for n in ('Live', 'Replay', 'Calibrate', 'Sync', 'Devices')]
 TABS[0] = ('Live', LiveScreen)
 TABS[1] = ('Replay', ReplayScreen)
+TABS[3] = ('Sync', SyncScreen)
 
 
 def free_disk(path):

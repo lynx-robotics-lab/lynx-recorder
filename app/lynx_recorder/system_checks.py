@@ -1,0 +1,147 @@
+"""System checks for the Sync screen: pure functions over command output, and `probe`, which runs the commands.
+
+This build only detects; each failed check carries the exact command that fixes it (the Fix buttons arrive with the
+Plan 3 helper). `probe` talks to a PC whose lidars may be off, so every call has a short timeout; run it in a worker.
+"""
+import json
+import subprocess
+import urllib.error
+import urllib.request
+from typing import NamedTuple, Optional
+
+WANT_RCVBUF = 16 << 20  # what the sensors ask for (SO_RCVBUF, see rig-sensors); the kernel clamps it to rmem_max
+FIX_RMEM = 134_217_728  # the value the fix command sets (design.md: raised, 128 MB)
+RMEM_PATH = '/proc/sys/net/core/rmem_max'
+
+
+class Check(NamedTuple):
+    ok: bool
+    text: str
+    cmd: Optional[str] = None  # shown with a Copy button when the check fails
+
+
+def mb(n):
+    return f'{n / (1 << 20):g} MB'
+
+
+def addresses(ip_json):
+    """[(ifname, 'a.b.c.d', prefixlen)] for every IPv4 address in `ip -j addr` output ([] if unparsable)."""
+    try:
+        ifs = json.loads(ip_json)
+    except ValueError:
+        return []
+    return [(i.get('ifname'), a['local'], a.get('prefixlen')) for i in ifs if isinstance(i, dict)
+            for a in i.get('addr_info', []) if a.get('family') == 'inet']
+
+
+def guess_nic(ip_json, host_ip, ptp_nic=None):
+    """The rig NIC: the one holding `host_ip`, else the one ptp4l runs on, else the first non-loopback UP one."""
+    held = next((n for n, a, _ in addresses(ip_json) if a == host_ip), None)
+    if held or ptp_nic:
+        return held or ptp_nic
+    try:
+        up = [i['ifname'] for i in json.loads(ip_json) if 'UP' in i.get('flags', []) and 'LOOPBACK' not in i.get('flags', [])]
+    except (ValueError, TypeError, KeyError):
+        up = []
+    return up[0] if up else 'enp5s0'
+
+
+def check_address(ip_json, host_ip, nic):
+    """The rig address (`host_ip`) is configured on some interface."""
+    for n, a, plen in addresses(ip_json):
+        if a == host_ip:
+            return Check(True, f'Rig address {a}/{plen} on {n}')
+    return Check(False, f'Rig address {host_ip} not on any interface', f'sudo ip addr add {host_ip}/24 dev {nic}')
+
+
+def parse_pgrep(out):
+    """[{'pid', 'nic', 'software'}] from `pgrep -a ptp4l` lines like `378043 ptp4l -i enp5s0 -m -S`."""
+    procs = []
+    for line in out.splitlines():
+        w = line.split()
+        if len(w) >= 2 and w[0].isdigit() and w[1].rsplit('/', 1)[-1] == 'ptp4l':
+            nic = next((w[i + 1] for i, x in enumerate(w) if x == '-i' and i + 1 < len(w)), None)
+            procs.append({'pid': int(w[0]), 'nic': nic, 'software': '-S' in w})
+    return procs
+
+
+def check_ptp(procs, unit_active, nic):
+    """ptp4l runs. 'By the app' means the `ptp4l@<nic>` unit the app starts through rig-helper is active."""
+    if not procs:
+        return Check(False, 'PTP not running', f'sudo ptp4l -i {nic} -m -S')
+    return Check(True, f"PTP running ({'started by the app' if unit_active else 'started outside the app'})")
+
+
+def check_rcvbuf(rmem_max, actual):
+    """`rmem_max` caps what rigd can get; `actual` is rigd's real SO_RCVBUF (None when rigd is not running)."""
+    fix = f'sudo sysctl -w net.core.rmem_max={FIX_RMEM}'
+    if rmem_max is None:
+        return Check(False, 'Receive buffer limit unreadable', f'cat {RMEM_PATH}')
+    if rmem_max < WANT_RCVBUF:
+        return Check(False, f'Receive buffer limit {mb(rmem_max)}, sensors want {mb(WANT_RCVBUF)}', fix)
+    if actual is None:
+        return Check(True, f'Receive buffer limit {mb(rmem_max)}')
+    if actual < WANT_RCVBUF:
+        return Check(False, f'Receive buffer {mb(actual)}, sensors want {mb(WANT_RCVBUF)}', fix)
+    return Check(True, f'Receive buffer {mb(actual)}')
+
+
+def check_lidar(name, ip, reachable, cmd):
+    return Check(reachable, f'{name} {ip} ' + ('reachable' if reachable else 'not reachable'), None if reachable else cmd)
+
+
+def livox_reachable(livox_status, ping_fn):
+    """rigd already hears the Livox (status `connected`), else the ping (only run then)."""
+    return bool((livox_status or {}).get('connected')) or bool(ping_fn())
+
+
+# ---------------------------------------------------------------- running things (short timeouts)
+def sh(cmd, timeout=2.0):
+    """stdout of `cmd` ('' when it fails, is missing or times out); never raises."""
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ''
+
+
+def ping(ip):
+    try:
+        return subprocess.run(['ping', '-c1', '-W1', ip], capture_output=True, timeout=2.5).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def http_reachable(ip, timeout=1.0):
+    """Any HTTP answer (even an error status) means the sensor is there; refused, unreachable or silent means not."""
+    try:
+        urllib.request.urlopen(f'http://{ip}/', timeout=timeout).close()
+    except urllib.error.HTTPError:
+        return True
+    except (OSError, ValueError):  # URLError, timeouts, refused
+        return False
+    return True
+
+
+def read_rmem_max(path=RMEM_PATH):
+    try:
+        return int(open(path).read())
+    except (OSError, ValueError):
+        return None
+
+
+def probe(settings, raw):
+    """Run every check. Returns {'checks': [Check x5], 'ptp': {'running', 'nic', 'by_app'}}. `raw` is rigd's status dict."""
+    ip_json = sh(['ip', '-j', 'addr'])
+    procs = parse_pgrep(sh(['pgrep', '-a', 'ptp4l']))
+    nic = guess_nic(ip_json, settings.host_ip, procs[0]['nic'] if procs else None)
+    unit = bool(procs) and sh(['systemctl', 'is-active', f'ptp4l@{nic}']).strip() == 'active'
+    actual = [(raw.get(k) or {}).get('rcvbuf_actual') or None for k in ('hesai', 'livox')]
+    actual = min((a for a in actual if a), default=None)
+    checks = [
+        check_address(ip_json, settings.host_ip, nic),
+        check_ptp(procs, unit, nic),
+        check_rcvbuf(read_rmem_max(), actual),
+        check_lidar('Hesai', settings.hesai_ip, http_reachable(settings.hesai_ip), f'curl -m 1 -I http://{settings.hesai_ip}/'),
+        check_lidar('Livox', settings.livox_ip, livox_reachable(raw.get('livox'), lambda: ping(settings.livox_ip)), f'ping -c 3 {settings.livox_ip}'),
+    ]
+    return {'checks': checks, 'ptp': {'running': bool(procs), 'nic': nic, 'by_app': unit, 'software': bool(procs) and procs[0]['software']}}

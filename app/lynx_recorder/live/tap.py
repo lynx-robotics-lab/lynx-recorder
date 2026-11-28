@@ -64,6 +64,7 @@ class LiveFuser:
             self.pid, self.corr_key, self.hes, self.liv = pid, None, None, None
             self.asm = rigpy.LiveAssembler(None)
         self._correction(corr_path)
+        starts = {'hes': [], 'liv': []}  # sensor-time start of each frame completed in this batch (the Sync screen's frame skew)
         for d in batch:
             try:
                 outs = self.asm.push(d)
@@ -73,10 +74,12 @@ class LiveFuser:
                 if o['stream'] == 'hesai':
                     self.hes = (o, now)
                     self.seq[0] += 1
+                    starts['hes'].append(int(o['start_ns']))
                     self.times['hes'].append(now)
                 elif o['stream'] == 'livox_points':
                     self.liv = (o, now)
                     self.seq[1] += 1
+                    starts['liv'].append(int(o['start_ns']))
                     self.times['liv'].append(now)
                 else:
                     t = np.atleast_1d(o['t_ns'])
@@ -86,7 +89,7 @@ class LiveFuser:
         liv = self.liv[0] if self.liv and now - self.liv[1] < STALE_S and source != HESAI else None
         sig = (self.seq[0] if hes else 0, self.seq[1] if liv else 0, source, tuple(sorted(colors.items())))
         f = {'layers': None, 'hz': {k: rate(v, now) for k, v in self.times.items()}, 'no_correction': self.corr_key is None,
-             'uncalibrated': False, 'imu': None, 'imu_t': 0}
+             'uncalibrated': False, 'imu': None, 'imu_t': 0, 'starts': starts}
         if sig != self.sig:
             self.sig, layers = sig, []
             if hes:
