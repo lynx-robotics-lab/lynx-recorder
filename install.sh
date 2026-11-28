@@ -27,9 +27,11 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 pkgs=(build-essential pkg-config curl git ca-certificates linuxptp python3-venv python3-dev
   libgl1 libegl1 libfontconfig1 libdbus-1-3 libxkbcommon-x11-0 libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1 libxcb-shape0 libxcb-xkb1)
-# 24.04 renamed libglib2.0-0 (t64) and split polkit; 22.04 ships pkexec inside policykit-1.
-if apt-cache show libglib2.0-0t64 >/dev/null 2>&1; then pkgs+=(libglib2.0-0t64); else pkgs+=(libglib2.0-0); fi
-if apt-cache show polkitd >/dev/null 2>&1; then pkgs+=(polkitd pkexec); else pkgs+=(policykit-1); fi
+# 24.04 renamed libglib2.0-0 (t64) and split polkit. Test for an installable candidate, not just a known
+# name: third-party repos (ROS, Gazebo, Clearpath) can make `apt-cache show` succeed for a name with no candidate.
+has_candidate() { apt-cache policy "$1" 2>/dev/null | grep -q 'Candidate: [^(]'; }
+if has_candidate libglib2.0-0t64; then pkgs+=(libglib2.0-0t64); else pkgs+=(libglib2.0-0); fi
+if has_candidate polkitd && has_candidate pkexec; then pkgs+=(polkitd pkexec); else pkgs+=(policykit-1); fi
 apt-get install -y -qq --no-install-recommends "${pkgs[@]}"
 
 log "2/8 rust toolchain (core/rust-toolchain.toml)"
