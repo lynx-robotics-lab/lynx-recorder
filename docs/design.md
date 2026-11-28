@@ -114,16 +114,17 @@ The existing `hesai_livox/calibrate.py` approach, moved into the app: 1 s of Hes
 
 ## 9. Install and privileges
 
-`install.sh`, run once with sudo:
-- installs apt packages: build tools, linuxptp, python3-venv, Qt runtime libraries;
-- installs a pinned Rust toolchain;
-- builds `rigd` and the `rigpy` wheel;
-- creates the app venv with pinned PySide6, numpy and open3d;
-- installs a `ptp4l@<nic>` systemd unit with software timestamping, **not enabled at boot** (see PTP lifecycle below), plus the NetworkManager alias and the sysctl setting;
-- installs `rig-helper` and a polkit rule so the app can start, stop and restart ptp4l and fix the network without a password;
-- adds a desktop entry and the `lynx-recorder` command.
+Lynx Recorder installs from a `.deb` per Ubuntu release (`sudo apt install ./lynx-recorder_<version>~<jammy|noble>_amd64.deb`), built by `packaging/build-deb.sh` in a clean container of that release so the venv matches its Python. `install.sh` / `uninstall.sh` stay as a developer fallback that builds from source into the same locations.
 
-The installer is tested in a clean 24.04 Docker container from the first working slice onward. Real-lidar testing on 24.04 is the user's.
+The package contains:
+- `/opt/lynx-recorder`: the venv (PySide6-Essentials pinned per Python from `app/requirements-py31x.lock`, numpy, scipy, open3d, the `rigpy` wheel, the app) and the `rigd` / `rig-dump` / `rig-pcap2rec` binaries;
+- `/usr/bin/lynx-recorder`, the desktop entry and the hicolor icons (SVG plus 16 to 256 px PNGs);
+- `/usr/libexec/lynx-recorder/lynx-rig-helper` and a polkit action (`exec.path` = that file) with a rule for the `lynx-recorder` group: a `.pkla` on 22.04 (polkit 0.105), a `.rules` file on 24.04;
+- a `lynx-ptp4l@.service` template with software timestamping, **not enabled at boot** (see PTP lifecycle below), and a linuxptp config.
+
+`postinst` creates the group and adds `$SUDO_USER` (apt run through sudo keeps it). It does **not** configure the rig NIC, its IP or the socket buffers: the Sync tab's Fix buttons run `net ensure`, `sysctl rmem` and `ptp start` through the helper. `/etc/lynx-recorder/rig-nic` is an optional pin: the helper accepts any physical NIC without it. `purge` removes the group and `/etc/lynx-recorder`; user data (`~/.config/lynx-recorder`, recordings) is never touched.
+
+`packaging/test-deb.sh` installs the package in a clean container (dependencies must resolve), runs `lynx-recorder --self-test`, checks `remove` and `purge` leave nothing behind, and runs lintian. Real-lidar testing is the user's.
 
 ### PTP lifecycle (decided 2026-11-25)
 
@@ -143,7 +144,7 @@ The installer is tested in a clean 24.04 Docker container from the first working
 - **Decoder tests:** the Rust Hesai decoder against the Hesai SDK pcap output, point for point; the Livox decoder against the saved driver output.
 - **Crash test:** kill `rigd` mid-recording, then check the reader recovers everything up to the last flush.
 - **Live soak:** a 30-minute recording at full rate with 0 receive-buffer drops and no gaps over 250 ms.
-- **Install test:** the full install in clean 22.04 and 24.04 containers.
+- **Install test:** `packaging/test-deb.sh` in clean 22.04 and 24.04 containers (install, self-test, remove, purge, lintian).
 
 ## 11. Settled details (from the builder check)
 

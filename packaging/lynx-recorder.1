@@ -1,0 +1,16 @@
+.TH LYNX-RECORDER 1 "" "Lynx Robotics Lab" ""
+.SH NAME
+lynx-recorder \- record, replay and calibrate a Hesai + Livox lidar rig
+.SH SYNOPSIS
+.B lynx-recorder
+[\fB\-\-self\-test\fR | \fB\-\-shots\fR \fIDIR\fR]
+.SH DESCRIPTION
+Starts the Lynx Recorder desktop application. The recorder process (rigd) runs detached, so a recording
+survives the window being closed. Settings are in ~/.config/lynx-recorder, recordings in ~/LidarRecordings.
+.SH OPTIONS
+.TP
+.B \-\-self\-test
+Check the installation (generate a small session and read a frame with rigpy) and exit.
+.TP
+.BI \-\-shots " DIR"
+Render every tab in both colour modes to PNG files in DIR and exit.

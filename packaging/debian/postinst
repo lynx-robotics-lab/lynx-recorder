@@ -1,0 +1,19 @@
+#!/bin/sh
+# Never touches user data. Does not configure the rig NIC or its IP: the app's Sync tab does that (Fix buttons).
+set -e
+case "$1" in
+configure)
+    getent group lynx-recorder >/dev/null || groupadd --system lynx-recorder
+    # apt run through sudo keeps SUDO_USER: the person who installed gets the group (members use the Fix buttons without a password).
+    if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ] && getent passwd "$SUDO_USER" >/dev/null; then
+        usermod -aG lynx-recorder "$SUDO_USER"
+        echo "Lynx Recorder: added $SUDO_USER to the 'lynx-recorder' group. Log out and in again for it to take effect." >&2
+    else
+        echo "Lynx Recorder: add each user with: sudo usermod -aG lynx-recorder USER (then log out and in)." >&2
+    fi
+    if [ -d /run/systemd/system ]; then systemctl daemon-reload || true; fi
+    if command -v gtk-update-icon-cache >/dev/null 2>&1; then gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true; fi
+    if command -v update-desktop-database >/dev/null 2>&1; then update-desktop-database -q /usr/share/applications || true; fi
+    ;;
+esac
+exit 0

@@ -1,0 +1,11 @@
+#!/bin/sh
+set -e
+case "$1" in
+remove|upgrade|deconfigure)
+    # ptp4l units the app started: stop them, or they would outlive the unit file
+    if [ -d /run/systemd/system ]; then
+        systemctl list-units --plain --no-legend 'lynx-ptp4l@*' 2>/dev/null | awk '{print $1}' | xargs -r systemctl stop || true
+    fi
+    ;;
+esac
+exit 0

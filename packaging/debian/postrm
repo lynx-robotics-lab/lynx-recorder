@@ -1,0 +1,17 @@
+#!/bin/sh
+# Removes only what the package owns. ~/.config/lynx-recorder and recordings are never touched.
+set -e
+case "$1" in
+remove|purge)
+    rm -rf /opt/lynx-recorder   # the private venv: pyc files written at run time are not in the package list
+    rmdir /usr/libexec/lynx-recorder 2>/dev/null || true
+    if [ -d /run/systemd/system ]; then systemctl daemon-reload || true; fi
+    if command -v gtk-update-icon-cache >/dev/null 2>&1 && [ -d /usr/share/icons/hicolor ]; then gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true; fi
+    if command -v update-desktop-database >/dev/null 2>&1 && [ -d /usr/share/applications ]; then update-desktop-database -q /usr/share/applications || true; fi
+    ;;
+esac
+if [ "$1" = purge ]; then
+    rm -rf /etc/lynx-recorder /etc/sysctl.d/90-lynx-recorder.conf   # the optional NIC pin; the rmem sysctl drop-in the helper wrote
+    if getent group lynx-recorder >/dev/null; then groupdel lynx-recorder || true; fi
+fi
+exit 0
