@@ -37,12 +37,12 @@ def _write(path, obj):
 
 
 def save_new(extrinsic, metrics, note=''):
-    """Store a new calibration: history entry first, then `calibration.json`, each written atomically. Returns it."""
+    """Store a new calibration: `calibration.json` first, then the history entry, each written atomically. Returns it."""
     now = datetime.now(timezone.utc)
     entry = {k: float(extrinsic[k]) for k in KEYS}
     entry.update(utc=now.isoformat(timespec='milliseconds').replace('+00:00', 'Z'), note=note, metrics=dict(metrics or {}))
+    _write(config_dir() / 'calibration.json', entry)  # first: the active file is never behind the history
     _write(config_dir() / 'calibrations' / f"{now.strftime('%Y-%m-%dT%H-%M-%S.%f')}Z.json", entry)
-    _write(config_dir() / 'calibration.json', entry)
     return entry
 
 
@@ -52,7 +52,11 @@ def load_latest():
     if not p.exists():
         try:  # a damaged source or an unwritable config dir means uncalibrated, never a crash
             src = valid(json.loads(HESAI_LIVOX.read_text())) if HESAI_LIVOX.exists() else None
-            return src and save_new(src, {k: v for k, v in src.items() if k not in KEYS}, 'imported from hesai_livox')
+            if not src:
+                return None
+            mtime = datetime.fromtimestamp(HESAI_LIVOX.stat().st_mtime, timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z')
+            return save_new(src, {'source': 'imported', 'fitness_ref': src.get('fitness_10cm'), 'rmse_ref': src.get('rmse'),
+                                  'file_mtime': mtime}, 'imported from hesai_livox')
         except (OSError, ValueError):
             return None
     try:

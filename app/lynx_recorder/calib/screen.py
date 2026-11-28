@@ -60,9 +60,9 @@ def fmt(v, d=3):
     return f'{v:+.{d}f}'.replace('-', '−')
 
 
-def metrics(run, fit, rmse, source):
+def metrics(run, fit, rmse, source, tuned):
     return {'fitness_10cm': fit, 'rmse': rmse, 'starts_agree': run['agree'], 'starts': run['starts'],
-            'seconds': run['seconds'], 'from_init': run['from_init'], 'source': source}
+            'seconds': run['seconds'], 'from_init': 'fine-tune' if tuned else run['from_init'], 'source': source}
 
 
 class CalibScreen(QWidget):
@@ -73,7 +73,7 @@ class CalibScreen(QWidget):
         self.win, self.tap, self.pool = win, win.tap, QThreadPool(self)
         self.pool.setMaxThreadCount(1)
         st = self.st = win.calib_state = getattr(win, 'calib_state', None) or State()
-        st.collect = None  # a live collection does not survive a rebuild (it listens to this screen)
+        st.collect, st.reading = None, False  # a live collection or segment read does not survive a rebuild (it reports to this screen)
         self.player = getattr(win, 'replay_player', None)
         st.cur = st.cur if st.run else calibration.load_latest()
 
@@ -119,7 +119,7 @@ class CalibScreen(QWidget):
             sp.setRange(*((-5, 5) if k == 1.0 else (-360, 360)))
             sp.setSingleStep(step)
             sp.setSuffix(' m' if k == 1.0 else '°')
-            sp.valueChanged.connect(self.spin_changed)
+            sp.valueChanged.connect(lambda v, key=key, k=k: self.spin_changed(key, v / k))
             self.spins[key] = sp
             grid.addWidget(L(lab, 'meta'), (i // 3) * 2, i % 3)
             grid.addWidget(sp, (i // 3) * 2 + 1, i % 3)
@@ -285,12 +285,11 @@ class CalibScreen(QWidget):
             self.refresh()
 
     # ---------------------------------------------------------------- result
-    def spin_changed(self):
-        """A spin box moved (by hand, not by refresh): the overlay and numbers follow."""
+    def spin_changed(self, key, value):
+        """A spin box moved (by hand, not by refresh): only that value changes, the others keep full precision."""
         if self.st.cand is None or self._setting:
             return
-        for _, key, k, _ in SPINS:
-            self.st.cand[key] = self.spins[key].value() / k
+        self.st.cand[key] = value
         self.st.tuned = True
         self.refresh()
 
@@ -298,7 +297,11 @@ class CalibScreen(QWidget):
         st = self.st
         fit, rmse = fitness(st.run['livox'], st.tree, to_T(st.cand))
         src = 'live' if st.source == LIVE else f'replay {st.name}'
-        saved = calibration.save_new(st.cand, metrics(st.run, fit, rmse, src), f"self-calibration, {src}" + (', fine-tuned' if st.tuned else ''))
+        try:
+            saved = calibration.save_new(st.cand, metrics(st.run, fit, rmse, src, st.tuned),
+                                         f"self-calibration, {src}" + (', fine-tuned' if st.tuned else ''))
+        except OSError as e:  # the result stays on screen, so Accept can be retried
+            return self.say(f'Could not save the calibration: {e}', 'warn')
         self.tap.extrinsic = saved  # the Live view and the Replay "latest" choice use it from the next frame
         if self.player and self.player.ix:
             self.player.set_calibration(self.player.cal_mode)
@@ -384,13 +387,18 @@ class CalibScreen(QWidget):
             w.hide()
             w.setParent(None)
             w.deleteLater()
-        for i, e in enumerate(calibration.history()[:6]):
+        active = calibration.load_latest()
+        marked = False
+        for e in calibration.history()[:6]:
             m = e.get('metrics') or {}
             when = datetime.fromisoformat(e['utc'].replace('Z', '+00:00')).astimezone().strftime('%d %b %H:%M').upper()
             fit = m.get('fitness_10cm')
-            text = (f'{fit * 100:.1f} %' if isinstance(fit, (int, float)) else (e.get('note') or '—').upper()[:24]) + ('   ACTIVE' if i == 0 else '')
+            on = not marked and e == active  # the entry whose content is calibration.json, not just the newest
+            marked = marked or on
+            imported = m.get('source') in (None, 'imported')
+            text = ('IMPORTED · hesai_livox' if imported else f'{fit * 100:.1f} %' if isinstance(fit, (int, float)) else (e.get('note') or '—').upper()[:24]) + ('   ACTIVE' if on else '')
             row = QWidget()
-            row.setLayout(H(L(when, 'metaw'), None, L(text, 'meta', color=T['acc_ink'] if i == 0 else T['fg3']), margins=(0, 0, 0, 0)))
+            row.setLayout(H(L(when, 'metaw'), None, L(text, 'meta', color=T['acc_ink'] if on else T['fg3']), margins=(0, 0, 0, 0)))
             self.hist.addWidget(row)
         if not self.hist.count():
             self.hist.addWidget(L('NO CALIBRATION YET', 'meta'))

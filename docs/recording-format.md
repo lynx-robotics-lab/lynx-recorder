@@ -17,7 +17,7 @@ All integers are little-endian. "Host ns" means host `CLOCK_REALTIME` in nanosec
   <stream>.idx           frame index cache, rebuilt from the .rpk when missing or stale
   hesai_correction.dat   Hesai angle-correction CSV read from the lidar over PTC at start
   hesai_lidar_config.json  Hesai CGI lidar_config at start
-  calibration.json       copy of ~/.config/lynx-recorder/calibration.json, or `null`
+  calibration.json       copy of `$XDG_CONFIG_HOME/lynx-recorder/calibration.json` (default `~/.config/lynx-recorder/`), or `null`
   events.jsonl           one JSON event per line
 ```
 

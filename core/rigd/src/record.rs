@@ -455,7 +455,7 @@ fn setup_session(w: &mut SessionWriter, sensors: &[Box<dyn Sensor>], hesai_extra
         }
         w.session.sensors.push(m);
     }
-    let cal = std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/lynx-recorder/calibration.json"));
+    let cal = calibration_path(std::env::var_os("XDG_CONFIG_HOME"), std::env::var_os("HOME"));
     match cal.and_then(|p| std::fs::read(p).ok()) {
         Some(bytes) => {
             w.write_file("calibration.json", &bytes)?;
@@ -470,6 +470,15 @@ fn setup_session(w: &mut SessionWriter, sensors: &[Box<dyn Sensor>], hesai_extra
         }
     }
     w.write_session()
+}
+
+/// The app's `calibration.json`: `$XDG_CONFIG_HOME/lynx-recorder/` (when set and non-empty), else `$HOME/.config/lynx-recorder/`.
+fn calibration_path(xdg: Option<std::ffi::OsString>, home: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let base = match xdg.filter(|x| !x.is_empty()) {
+        Some(x) => PathBuf::from(x),
+        None => PathBuf::from(home?).join(".config"),
+    };
+    Some(base.join("lynx-recorder/calibration.json"))
 }
 
 /// `meta()` as recorded in `session.json`: the Hesai gets the configure results merged into `settings`.
@@ -764,6 +773,16 @@ fn main_loop(c: &Loop) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn calibration_path_honours_xdg_config_home() {
+        use std::ffi::OsString;
+        let o = |s: &str| Some(OsString::from(s));
+        assert_eq!(calibration_path(o("/x"), o("/h")), Some("/x/lynx-recorder/calibration.json".into()));
+        assert_eq!(calibration_path(None, o("/h")), Some("/h/.config/lynx-recorder/calibration.json".into()));
+        assert_eq!(calibration_path(o(""), o("/h")), Some("/h/.config/lynx-recorder/calibration.json".into()));
+        assert_eq!(calibration_path(None, None), None);
+    }
+
     use super::*;
 
     const MS: u64 = 1_000_000;

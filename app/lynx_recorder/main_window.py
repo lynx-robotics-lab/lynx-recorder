@@ -201,6 +201,9 @@ class MainWindow(QMainWindow):
                 self.rigd.stop_sync()
         elif v['mode'] == 'preview':
             self.rigd.stop_sync()
+        st = getattr(self, 'calib_state', None)
+        if st and st.job:  # a calibration worker must not outlive the app
+            st.job.cancel()
         self.tap.stop()
         self.rigd.close()
         super().closeEvent(e)

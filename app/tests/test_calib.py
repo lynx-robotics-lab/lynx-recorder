@@ -110,24 +110,31 @@ def fake_run(cand):
 def test_accept_writes_calibration_and_history(qapp, xdg):
     win, scr = build(qapp, xdg)
     cand = dict(x=0.0, y=0.0, z=0.0, roll=0.0, pitch=0.0, yaw=0.0)
+    cand['x'] = 0.123456789  # full precision survives a fine-tune of another value
     scr.st.run, scr.st.tree = fake_run(cand)
     scr.st.cand = dict(cand)
     scr.st.source, scr.st.name = S.REPLAY, 'demo'
     scr.refresh()
-    assert scr.accept_b.isEnabled() and scr.big.text() == '100.0 %'
+    assert scr.accept_b.isEnabled() and scr.big.text().endswith(' %')
     scr.spins['z'].setValue(0.13)  # fine-tune: the candidate follows (degrees to radians for angles), and is what gets saved
     scr.spins['yaw'].setValue(10.0)
     assert abs(scr.st.cand['z'] - 0.13) < 1e-9 and abs(scr.st.cand['yaw'] - np.radians(10)) < 1e-9 and scr.st.tuned
-    assert scr.big.text() != '100.0 %'  # the overlay moved
+    before = scr.big.text()
+    scr.spins['y'].setValue(0.3)
+    assert scr.big.text() != before  # the overlay follows
+    scr.spins['y'].setValue(0.0)
+    assert scr.st.cand['x'] == 0.123456789
     scr.accept_b.click()
     saved = json.loads((xdg / 'lynx-recorder' / 'calibration.json').read_text())
     assert saved['z'] == 0.13 and abs(saved['yaw'] - np.radians(10)) < 1e-9 and saved['metrics']['source'] == 'replay demo'
     assert 'fine-tuned' in saved['note'] and saved['metrics']['starts_agree'] == 5
+    assert saved['metrics']['from_init'] == 'fine-tune' and saved['x'] == 0.123456789
     hist = list((xdg / 'lynx-recorder' / 'calibrations').glob('*.json'))
     assert len(hist) == 1 and json.loads(hist[0].read_text()) == saved
     assert not list((xdg / 'lynx-recorder').rglob('*.tmp'))
     assert win.tap.extrinsic['z'] == 0.13 and scr.st.run is None and not scr.accept_b.isEnabled()
     assert scr.hist.count() == 1
+    assert scr.st.msg[1] == 'acc_ink'
     scr.st.run, scr.st.tree = fake_run(cand)
     scr.st.cand = dict(cand)
     scr.refresh()
@@ -178,3 +185,50 @@ def test_segment_read_and_run_on_a_session(qapp, xdg, mini_session):
     scr.run_btn.click()  # cancel
     assert not scr.busy() and scr.status.text() == 'Cancelled'
     win.close()
+
+
+def test_history_marks_the_active_entry_and_imports_say_so(qapp, xdg, tmp_path, monkeypatch):
+    from lynx_recorder import calibration
+    src = tmp_path / 'extrinsic.json'
+    src.write_text(json.dumps(dict(x=0, y=0, z=0.1, roll=0, pitch=0, yaw=1.0, fitness_10cm=0.48)))
+    monkeypatch.setattr(calibration, 'HESAI_LIVOX', src)
+    imported = calibration.load_latest()
+    assert imported['metrics']['source'] == 'imported'
+    time.sleep(0.01)
+    newer = calibration.save_new(dict(x=0, y=0, z=0.2, roll=0, pitch=0, yaw=1.1), {'source': 'live', 'fitness_10cm': 0.6})
+    (xdg / 'lynx-recorder' / 'calibration.json').write_text(json.dumps(imported))  # the imported one is the active content again
+    win, scr = build(qapp, xdg)
+    rows = [scr.hist.itemAt(i).widget().layout().itemAt(2).widget().text() for i in range(scr.hist.count())]
+    assert sorted(rows) == ['60.0 %', 'IMPORTED · hesai_livox   ACTIVE']
+    win.close()
+
+
+def test_save_failure_is_shown_and_active_file_is_written_first(qapp, xdg, monkeypatch):
+    from lynx_recorder import calibration
+    win, scr = build(qapp, xdg)
+    cand = dict(x=0.0, y=0.0, z=0.0, roll=0.0, pitch=0.0, yaw=0.0)
+    scr.st.run, scr.st.tree = fake_run(cand)
+    scr.st.cand = dict(cand)
+    scr.refresh()
+    real = calibration._write
+    def fail_history(path, obj):
+        if path.parent.name == 'calibrations':
+            raise OSError('disk full')
+        real(path, obj)
+    monkeypatch.setattr(calibration, '_write', fail_history)
+    scr.accept_b.click()
+    assert 'disk full' in scr.status.text() and scr.st.run is not None  # retryable
+    assert json.loads((xdg / 'lynx-recorder' / 'calibration.json').read_text())['z'] == 0.0  # written before the history
+    win.close()
+
+
+def test_close_cancels_the_worker_and_rebuild_clears_reading(qapp, xdg, hesai_frame):
+    win, scr = build(qapp, xdg)
+    scr.st.reading = True
+    win.build('White')
+    assert win.findChildren(S.CalibScreen)[0].st.reading is False
+    scr = win.findChildren(S.CalibScreen)[0]
+    scr.start(hesai_frame, hesai_frame)
+    job = scr.st.job
+    win.close()
+    assert job.finished and not job.p.is_alive()

@@ -266,7 +266,8 @@ def test_calibration_store(xdg, tmp_path, monkeypatch):
     monkeypatch.setattr(calibration, 'HESAI_LIVOX', src)
     first = calibration.load_latest()  # first run: imported
     assert {k: first[k] for k in calibration.KEYS} == EXTR and first['note'] == 'imported from hesai_livox'
-    assert first['metrics'] == {'fitness_10cm': 0.48, 'rmse': 0.05}
+    m = first['metrics']
+    assert (m['source'], m['fitness_ref'], m['rmse_ref']) == ('imported', 0.48, 0.05) and m['file_mtime'].endswith('Z')
     time.sleep(0.002)
     new = calibration.save_new({**EXTR, 'yaw': 1.4}, {'rmse': 0.04})
     cfg = xdg / 'lynx-recorder'
