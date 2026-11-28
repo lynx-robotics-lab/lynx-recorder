@@ -1,0 +1,8 @@
+// Members of lynx-recorder on a local, active session may run the helper without a password.
+polkit.addRule(function(action, subject) {
+    if (action.id == "com.lynxrobotics.recorder.helper" &&
+        subject.local && subject.active &&
+        subject.isInGroup("lynx-recorder")) {
+        return polkit.Result.YES;
+    }
+});

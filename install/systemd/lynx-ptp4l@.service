@@ -1,0 +1,12 @@
+[Unit]
+Description=Lynx Recorder PTP grandmaster on %i
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/ptp4l -f /etc/linuxptp/lynx-ptp4l.conf -i %i
+Restart=on-failure
+RestartSec=2
+
+# Deliberately no [Install] section: started by the app via lynx-rig-helper, never at boot.

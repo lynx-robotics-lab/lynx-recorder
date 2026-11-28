@@ -1,0 +1,140 @@
+#!/usr/bin/python3 -I
+"""Root helper for Lynx Recorder, run via pkexec. Fixed, validated actions only:
+  ptp start|stop|status <nic>
+  net ensure <nic> <ip/prefix>
+  sysctl rmem <bytes>
+Prints one JSON line and exits 0 (ok) or 1 (error). No shell, absolute paths only."""
+import ipaddress
+import json
+import os
+import re
+import subprocess
+import sys
+
+SYS_NET = "/sys/class/net"
+SYSCTL_CONF = "/etc/sysctl.d/90-lynx-recorder.conf"
+MAX_RMEM = 512 * 1024 * 1024
+PRIVATE = [ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")]
+NIC_RE = re.compile(r"^[a-zA-Z0-9_.-]{1,15}$")
+IPV4_RE = re.compile(r"^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$")
+UUID_RE = re.compile(r"^[0-9a-fA-F-]{36}$")
+ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"}
+SYSTEMCTL, PGREP, PMC, NMCLI, SYSCTL = (
+    "/usr/bin/systemctl", "/usr/bin/pgrep", "/usr/sbin/pmc", "/usr/bin/nmcli", "/usr/sbin/sysctl")
+UNIT_CONF = "/etc/linuxptp/lynx-ptp4l.conf"
+
+
+class Bad(Exception):
+    pass
+
+
+def run(argv):
+    """Run argv without a shell; returns (returncode, stdout). Replaced by tests."""
+    try:
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=15, env=ENV, shell=False)
+    except (OSError, subprocess.SubprocessError) as e:
+        return 127, str(e)
+    return p.returncode, p.stdout
+
+
+def check_nic(nic):
+    # listdir membership (not isdir) so "." and ".." are rejected too
+    if not NIC_RE.match(nic) or nic not in os.listdir(SYS_NET):
+        raise Bad("unknown or invalid NIC: %r" % nic)
+    return nic
+
+
+def check_ip(s):
+    if not IPV4_RE.match(s):
+        raise Bad("invalid ip/prefix: %r" % s)
+    try:
+        ifc = ipaddress.IPv4Interface(s)
+    except ValueError as e:
+        raise Bad("invalid ip/prefix: %s" % e)
+    if not any(ifc.ip in n for n in PRIVATE) or not 8 <= ifc.network.prefixlen <= 30:
+        raise Bad("ip must be RFC1918 with prefix 8-30: %r" % s)
+    return str(ifc)
+
+
+def check_rmem(s):
+    if not re.match(r"^[0-9]{1,10}$", s) or not 0 < int(s) <= MAX_RMEM:
+        raise Bad("rmem must be 1..%d bytes: %r" % (MAX_RMEM, s))
+    return int(s)
+
+
+def unit(nic):
+    return "lynx-ptp4l@%s.service" % nic
+
+
+def ptp(verb, nic):
+    nic = check_nic(nic)
+    if verb in ("start", "stop"):
+        rc, out = run([SYSTEMCTL, verb, unit(nic)])
+        return rc == 0, (out.strip() or verb)
+    if verb == "status":
+        active = run([SYSTEMCTL, "is-active", unit(nic)])[1].strip() == "active"
+        # ptp4l processes not launched from our unit's config
+        outside = any(UNIT_CONF not in ln for ln in run([PGREP, "-a", "-x", "ptp4l"])[1].splitlines() if ln.strip())
+        role = "unknown"
+        rc, out = run([PMC, "-u", "-b", "0", "GET PORT_DATA_SET"])
+        m = re.search(r"portState\s+([A-Z_]+)", out) if rc == 0 else None
+        if m:
+            role = m.group(1)
+        return True, {"active": active, "outside": outside, "role": role}
+    raise Bad("unknown ptp verb: %r" % verb)
+
+
+def net_ensure(nic, cidr):
+    nic = check_nic(nic)
+    cidr = check_ip(cidr)
+    rc, out = run([NMCLI, "-g", "GENERAL.CON-UUID", "dev", "show", nic])
+    uuid = out.strip()
+    if rc != 0 or not UUID_RE.match(uuid):
+        raise Bad("no NetworkManager connection active on %s" % nic)
+    rc, out = run([NMCLI, "-g", "ipv4.addresses", "con", "show", "uuid", uuid])
+    if rc != 0:
+        raise Bad("cannot read connection addresses")
+    if cidr in re.split(r"[,\s|]+", out.strip()):
+        return True, "already present"
+    if run([NMCLI, "con", "mod", "uuid", uuid, "+ipv4.addresses", cidr])[0] != 0:
+        raise Bad("nmcli con mod failed")
+    if run([NMCLI, "dev", "reapply", nic])[0] != 0:
+        raise Bad("nmcli dev reapply failed")
+    return True, "added " + cidr
+
+
+def sysctl_rmem(arg):
+    n = check_rmem(arg)
+    tmp = SYSCTL_CONF + ".tmp"
+    with open(tmp, "w") as f:
+        f.write("net.core.rmem_max = %d\n" % n)
+    os.replace(tmp, SYSCTL_CONF)
+    if run([SYSCTL, "-w", "net.core.rmem_max=%d" % n])[0] != 0:
+        raise Bad("sysctl -w failed")
+    return True, n
+
+
+def dispatch(a):
+    if len(a) == 3 and a[0] == "ptp":
+        return ptp(a[1], a[2])
+    if len(a) == 4 and a[:2] == ["net", "ensure"]:
+        return net_ensure(a[2], a[3])
+    if len(a) == 3 and a[:2] == ["sysctl", "rmem"]:
+        return sysctl_rmem(a[2])
+    raise Bad("usage: ptp start|stop|status <nic> | net ensure <nic> <ip/prefix> | sysctl rmem <bytes>")
+
+
+def main(a):
+    action = " ".join(a[:2])
+    try:
+        ok, detail = dispatch(a)
+    except Bad as e:
+        ok, detail = False, str(e)
+    except OSError as e:
+        ok, detail = False, "os error: %s" % e
+    print(json.dumps({"ok": ok, "action": action, "detail": detail}))
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
