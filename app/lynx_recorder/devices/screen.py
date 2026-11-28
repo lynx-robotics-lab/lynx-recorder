@@ -120,7 +120,7 @@ class DevicesScreen(QWidget):
         grid.setSpacing(1)
         for i, (sid, name, sub) in enumerate((('hesai', 'Hesai Pandar40P', 'LIDAR  ·  BUILT-IN DRIVER'),
                                               ('livox', 'Livox Mid-360', 'LIDAR + IMU  ·  BUILT-IN DRIVER'))):
-            self.tiles[sid] = t = Tile(name, sub, lambda sid=sid: self.configure(sid))
+            self.tiles[sid] = t = Tile(name, sub, lambda _checked=False, sid=sid: self.configure(sid))  # clicked(bool) must not land in sid
             grid.addWidget(t, 0, i)
         for i, (name, sub, kvs) in enumerate(LATER, 2):
             t = Tile(name, sub, None)

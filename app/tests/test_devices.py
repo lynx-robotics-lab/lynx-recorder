@@ -1,5 +1,6 @@
 """Devices screen: IP validation, settings round-trip, tiles with and without rigd, the configure dialog."""
 
+import pytest
 from PySide6.QtWidgets import QDialog, QLabel, QPushButton
 
 from lynx_recorder.devices import screen as D
@@ -114,3 +115,25 @@ def test_dialog(qapp, xdg):
     d.edits['host'].setText('192.168.1.100')
     d.now.click()
     assert d.restart and d.result() == QDialog.Accepted
+
+
+@pytest.mark.parametrize('sid', ['hesai', 'livox'])
+def test_configure_button_opens_dialog_on_its_sensor(qapp, xdg, monkeypatch, sid):
+    """Regression: QPushButton.clicked(bool) used to land in the lambda's `sid=sid` default and crash the dialog."""
+    import sys
+
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QApplication
+
+    errors, seen = [], []
+    monkeypatch.setattr(sys, 'excepthook', lambda *a: errors.append(a))
+    win, scr = build(qapp, xdg)
+
+    def close_dialog():
+        d = QApplication.activeModalWidget()
+        seen.append((type(d), d.focusWidget() is d.edits[sid]))
+        d.reject()
+    QTimer.singleShot(0, close_dialog)
+    next(b for b in scr.tiles[sid].findChildren(QPushButton) if b.text() == 'Configure').click()
+    assert errors == [] and seen == [(D.IpDialog, True)]
+    win.close()
