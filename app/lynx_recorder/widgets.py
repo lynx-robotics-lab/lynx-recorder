@@ -2,7 +2,7 @@
 import numpy as np
 from PySide6.QtCore import QPointF, QSize, Qt
 from PySide6.QtGui import QPolygonF
-from PySide6.QtWidgets import QButtonGroup, QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QButtonGroup, QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 
 from .icons import icon
 
@@ -20,6 +20,30 @@ def L(text, obj=None, wrap=False, color=None):
     if color:
         lab.setStyleSheet(f'color:{color}')
     return lab
+
+
+class ElidedLabel(QLabel):
+    """Single-line label that shows `full` cut in the middle to fit (the whole text in a tooltip when it was cut)."""
+
+    def __init__(self, obj=None):
+        super().__init__()
+        self.full = ''
+        if obj:
+            self.setObjectName(obj)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)  # never asks for the text's width
+
+    def set_full(self, text):
+        self.full = text
+        self._fit()
+
+    def _fit(self):
+        shown = self.fontMetrics().elidedText(self.full, Qt.ElideMiddle, max(0, self.width()))
+        self.setText(shown)
+        self.setToolTip(self.full if shown != self.full else '')
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._fit()
 
 
 def add(target, item, *a):

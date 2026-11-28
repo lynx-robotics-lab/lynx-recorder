@@ -15,12 +15,13 @@ from ..replay.player import HESAI
 from ..replay.screen import timecode
 from ..theme import T
 from ..viewport import VERTEX, PointViewport
-from ..widgets import H, L, V, div, panel
+from ..widgets import ElidedLabel, H, L, V, div, panel
 from .rigd_client import safe_name
 from .tap import IMU_WINDOW_NS
 
 DROPOUT_S = 1.0  # no data for longer than this is a dropout (rigd's own event threshold is 250 ms)
 STALE_STATUS_S = 3.0  # a status older than this is not "now": the gap is measured to the wall clock instead
+SKIP_TAG_S = 3.0  # "preview skipping frames" stays this long after the last drop (rigd's `tap_dropped` or the app's own `Tap.lost`)
 UNSYNCED_WARNING = 'Lidars are not synced yet; timestamps will be marked unsynced'
 
 
@@ -134,6 +135,7 @@ class LiveScreen(QWidget):
         self.win, self.rigd, self.tap, self.settings = win, win.rigd, win.tap, win.settings
         self.v, self.prev, self.grew, self.last = self.rigd.view(), None, growth({}, None), None
         self.layers_uncal = False
+        self.tap_lost, self.skip_t = self.tap.lost, -SKIP_TAG_S  # frames the in-app tap dropped (its queue overflowed)
         self.view = PointViewport(sources=['Fused', 'Hesai', 'Livox'], source=self.tap.source)
         self.view.colorChanged.connect(win.set_sensor_color)
         self.view.sourceChanged.connect(lambda i: setattr(self.tap, 'source', i))
@@ -170,7 +172,8 @@ class LiveScreen(QWidget):
         self.h_tag = L('—', 'meta')
         (a, self.h_hz, _), (b, self.h_pps, _), (c, self.h_off, self.h_off_cap) = ro('HZ'), ro('PKT/S'), ro('PTP OFFSET')
         self.h_state, self.h_lost = L('', 'meta'), L('', 'meta')
-        hesai = V(H(L('Hesai Pandar40P', 'h'), None, self.h_tag), L(f'{s.hesai_ip}   ·   UDP 2368', 'meta'), spacing=3)
+        self.h_addr, self.l_addr = L('', 'meta'), L('', 'meta')  # set in on_view: the addresses change in Devices
+        hesai = V(H(L('Hesai Pandar40P', 'h'), None, self.h_tag), self.h_addr, spacing=3)
         hesai.addSpacing(10)
         hesai.addLayout(H(a, None, b, c, spacing=18))
         hesai.addLayout(H(self.h_state, None, self.h_lost))
@@ -178,7 +181,7 @@ class LiveScreen(QWidget):
         self.l_tag = L('—', 'meta')
         (a, self.l_hz, _), (b, self.l_imu, _), (c, self.l_sync, _) = ro('HZ'), ro('IMU HZ'), ro('SYNC')
         self.l_lost = L('', 'meta')
-        livox = V(H(L('Livox Mid-360', 'h'), None, self.l_tag), L(f'{s.livox_ip}   ·   POINTS + IMU', 'meta'), spacing=3)
+        livox = V(H(L('Livox Mid-360', 'h'), None, self.l_tag), self.l_addr, spacing=3)
         livox.addSpacing(10)
         livox.addLayout(H(a, None, b, c, spacing=18))
         livox.addLayout(H(self.l_lost, None))
@@ -186,7 +189,7 @@ class LiveScreen(QWidget):
         self.name = QLineEdit(getattr(self.win, 'live_name', 'session'))
         self.name.setPlaceholderText('session name')
         self.name.textChanged.connect(self.name_changed)
-        self.path = L('', 'meta', wrap=True)
+        self.path = ElidedLabel('meta')
         streams = V(spacing=6)
         for n in ('Hesai raw packets', 'Livox points', 'Livox IMU'):
             tick = QLabel()
@@ -214,10 +217,10 @@ class LiveScreen(QWidget):
 
     def refresh_path(self):
         if self.v['mode'] == 'record' and self.v['session_dir']:
-            self.path.setText(f"Saving to {tilde(self.v['session_dir'])}")
+            self.path.set_full(f"Saving to {tilde(self.v['session_dir'])}")
         else:
             stamp = datetime.now(timezone.utc).strftime('%Y-%m-%d_%H-%M-%S')
-            self.path.setText(f"Saved to {tilde(Path(self.settings.recordings_root) / f'{stamp}_{safe_name(self.name.text())}')}")
+            self.path.set_full(f"Saved to {tilde(Path(self.settings.recordings_root) / f'{stamp}_{safe_name(self.name.text())}')}")
 
     def toggle_preview(self):
         if self.v['mode'] == 'preview':
@@ -246,6 +249,8 @@ class LiveScreen(QWidget):
         run = state == 'running'
 
         # sensor cards
+        self.h_addr.setText(f'{self.settings.hesai_ip}   ·   UDP 2368')
+        self.l_addr.setText(f'{self.settings.livox_ip}   ·   POINTS + IMU')
         for k, tag in (('hesai', self.h_tag), ('livox', self.l_tag)):
             lvl, text = self.hl[k]
             tag.setText(text if run else '—')
@@ -326,9 +331,10 @@ class LiveScreen(QWidget):
         if getattr(w, 'rates', None):
             hz = self.last['hz'] if self.last else {}
             lost = sum((raw.get(k) or {}).get('lost', 0) for k in ('hesai', 'livox'))
+            est = ' (ESTIMATED)' if any(s and not s.get('loss_exact') for s in (raw.get('hesai'), raw.get('livox'))) else ''
             f = lambda k: f"{hz[k]:.1f}" if k in hz and v['state'] == 'running' else '—'
             w.rates.setText(f"HESAI {f('hes')} HZ   |   LIVOX {f('liv')} HZ   |   IMU {hz.get('imu', 0):.0f} HZ   |   "
-                            f"{lost:,} PACKETS LOST" if hz and v['state'] == 'running' else
+                            f"{lost:,} PACKETS LOST{est}" if hz and v['state'] == 'running' else
                             'HESAI — HZ   |   LIVOX — HZ   |   IMU — HZ   |   — PACKETS LOST')
 
     def refresh_view(self):
@@ -343,6 +349,7 @@ class LiveScreen(QWidget):
                 view.set_layers([], np.empty(0, VERTEX))
                 self.imu.set_data(None, 0)
             return
+        skip = self.skipping() or self.grew['tap']
         reds = [(k, t) for k, (lvl, t) in self.hl.items() if lvl == 'red']
         no_corr = raw.get('hesai') and self.last and self.last['no_correction'] and self.tap.source != 2
         if reds:
@@ -351,7 +358,7 @@ class LiveScreen(QWidget):
             view.set_tag('HESAI', 'NO CORRECTION FILE', 'warn')
         elif self.layers_uncal and self.tap.source != HESAI:
             view.set_tag('FUSION', 'UNCALIBRATED', 'warn')
-        elif self.grew['tap']:
+        elif skip:
             view.set_tag('LIVE VIEW', 'PREVIEW SKIPPING FRAMES', 'fg3')
         else:
             view.tag = None
@@ -360,6 +367,12 @@ class LiveScreen(QWidget):
         view.set_readout(timecode(self.last['t_ns']) if self.last and self.last['t_ns'] else '—',
                          'LAST FRAME  ·  NO DATA' if reds else f'UTC · {sync}' if hs else 'NO HESAI',
                          'acc_ink' if sync == 'PTP LOCKED' and not reds else 'fg3')
+
+    def skipping(self):
+        """The in-app tap dropped datagrams within the last SKIP_TAG_S (its worker fell behind)."""
+        if self.tap.lost > self.tap_lost:
+            self.tap_lost, self.skip_t = self.tap.lost, time.monotonic()
+        return time.monotonic() - self.skip_t < SKIP_TAG_S
 
     def on_frame(self, f):
         """A fused frame from the tap (at most 10 Hz)."""

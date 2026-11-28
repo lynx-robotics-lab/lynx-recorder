@@ -326,3 +326,65 @@ def test_tap_error_reaches_the_alert(qapp, xdg, replay):
         assert 'LIVE VIEW UNAVAILABLE' in live(w).alert.text()
     finally:
         w.close()
+
+
+def test_our_own_stop_killed_by_sigint_is_clean_and_keeps_the_pending_launch(qapp, xdg, tmp_path, monkeypatch):
+    fake = tmp_path / 'fake_rigd'
+    fake.write_text('#!/bin/sh\nexec sleep 30\n')  # no handler: SIGINT kills it, as when it arrives before rigd's handler is up
+    fake.chmod(0o755)
+    monkeypatch.setenv('LYNX_RIGD', str(fake))
+    monkeypatch.setenv('LYNX_RIGD_EXTRA_ARGS', '')
+    c = RigdClient(Settings(), interval=50)
+    try:
+        c.start('preview')
+        c.start('record', 'x')  # preview is stopped, then record starts
+        wait_until(qapp, lambda: c.mode == 'record' and c.pid is not None and c.stop_t is None)
+        assert c.view()['message'] == '' and c.view()['state'] != 'failed'
+        c.stop(False)
+        wait_until(qapp, lambda: c.view()['state'] == 'idle')
+        assert c.view()['message'] == ''
+    finally:
+        c.close()
+        if c.proc:
+            c.proc.kill()
+
+
+def test_footer_says_estimated_loss_and_live_card_follows_the_ips(qapp, win):
+    scr = live(win)
+    scr.last = {'hz': {'hes': 10.0, 'liv': 10.0, 'imu': 200.0}}
+    hs = {'lost': 3, 'loss_exact': False}
+    raw = {'hesai': hs, 'livox': {'lost': 0, 'loss_exact': True}}
+    v = {'state': 'running', 'mode': 'preview', 'raw': raw, 'message': '', 'detail': '', 'pid': 1, 'session_dir': None}
+    scr.header(v)
+    assert win.rates.text().endswith('3 PACKETS LOST (ESTIMATED)')
+    hs['loss_exact'] = True
+    scr.header(v)
+    assert win.rates.text().endswith('3 PACKETS LOST')
+    win.settings.hesai_ip, win.settings.livox_ip = '10.9.9.2', '10.9.9.3'
+    scr.on_view(win.rigd.view())
+    assert '10.9.9.2' in scr.h_addr.text() and '10.9.9.3' in scr.l_addr.text()
+
+
+def test_long_save_path_is_elided_in_the_middle_with_a_tooltip(qapp, win):
+    scr = live(win)
+    scr.path.set_full('Saved to ~/' + 'very_long_folder/' * 12 + '2026-11-26_session')
+    scr.path.resize(240, 20)
+    assert '…' in scr.path.text() and scr.path.text().startswith('Saved to') and scr.path.text().endswith('session')
+    assert scr.path.toolTip() == scr.path.full
+    scr.path.set_full('Saved to ~/x')
+    assert scr.path.text() == 'Saved to ~/x' and scr.path.toolTip() == ''
+
+
+def test_in_app_tap_drops_raise_the_skipping_tag(qapp, win):
+    scr = live(win)
+    v = {'state': 'running', 'mode': 'preview', 'raw': {'hesai': None, 'livox': None}, 'message': '', 'detail': '', 'pid': 1, 'session_dir': None}
+    scr.v = v
+    scr.hl = {'hesai': ('ok', ''), 'livox': ('ok', '')}
+    scr.refresh_view()
+    assert scr.view.tag is None
+    win.tap.lost += 5
+    scr.refresh_view()
+    assert scr.view.tag and scr.view.tag[1] == 'PREVIEW SKIPPING FRAMES'
+    scr.skip_t -= S.SKIP_TAG_S + 1  # long ago
+    scr.refresh_view()
+    assert scr.view.tag is None

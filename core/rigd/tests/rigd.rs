@@ -618,6 +618,25 @@ fn preview_writes_hesai_correction_file() {
     assert_eq!(r.wait().code(), Some(0), "stderr: {}", r.stderr());
 }
 
+/// The status carries a compact `sensors` entry per running sensor (replay: model "replay", unknown fields null).
+#[test]
+fn status_carries_sensor_meta() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pcap = mini_pcap(tmp.path());
+    std::fs::create_dir(tmp.path().join("run")).unwrap();
+    let status_file = tmp.path().join("run/status.json");
+    let args = ["preview", "--loop", "--status-file", status_file.to_str().unwrap(), "--replay-pcap", pcap.to_str().unwrap()];
+    let mut r = Rigd::spawn(tmp.path(), &[&args[..], &["--replay-correction", CORRECTION]].concat());
+    let v = wait_status(&status_file, |v| v["state"] == "running");
+    let s = &v["sensors"];
+    assert_eq!(s["hesai"]["model"], "replay", "{v}");
+    assert_eq!(s["livox"]["model"], "replay", "{v}");
+    assert!(s["hesai"]["firmware"].is_null() && s["hesai"]["spin_rpm"].is_null() && s["livox"]["serial"].is_null(), "{v}");
+    assert!(s["hesai"].get("correction_csv").is_none(), "the status line must stay small: {v}");
+    sigterm(&r.child);
+    assert_eq!(r.wait().code(), Some(0), "stderr: {}", r.stderr());
+}
+
 #[test]
 fn failed_start_leaves_failed_status() {
     let tmp = tempfile::tempdir().unwrap();

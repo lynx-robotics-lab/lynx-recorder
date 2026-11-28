@@ -9,6 +9,41 @@ os.environ["LYNX_TESTING"] = "1"  # honours LYNX_RIGD_EXTRA_ARGS (the --replay-p
 CORE = pathlib.Path(__file__).resolve().parents[2] / "core"
 
 
+@pytest.fixture(scope="session", autouse=True)
+def fresh_binaries():
+    """Tests spawn the release rigd (and the mini_session generator): never run them against a stale build."""
+    subprocess.run(["cargo", "build", "--release", "-p", "rigd", "-p", "rig-tools"], cwd=CORE, check=True, capture_output=True)
+
+
+RIG_NET = "192.168.1."  # the lidars' subnet: no test may talk to it
+
+
+@pytest.fixture(autouse=True)
+def no_lidar_traffic(monkeypatch):
+    """`system_checks` probes (ping, HTTP) say "unreachable" for the rig subnet, and any socket connect or send there raises."""
+    import socket
+
+    from lynx_recorder import system_checks as sc
+
+    def hit(addr):
+        if isinstance(addr, tuple) and str(addr[0]).startswith(RIG_NET):
+            raise OSError(f"test tried to reach the lidar subnet: {addr}")
+
+    def guard(real, addr_of):
+        def wrapped(self, *a, **kw):
+            hit(addr_of(a))
+            return real(self, *a, **kw)
+        return wrapped
+
+    if "LYNX_RIGD_EXTRA_ARGS" not in os.environ:  # a rigd started without a replay would talk to the lidars: this makes it refuse to start
+        monkeypatch.setenv("LYNX_RIGD_EXTRA_ARGS", "--no-hesai --no-livox")
+    real_ping, real_http = sc.ping, sc.http_reachable
+    monkeypatch.setattr(sc, "ping", lambda ip, *a, **k: False if ip.startswith(RIG_NET) else real_ping(ip, *a, **k))
+    monkeypatch.setattr(sc, "http_reachable", lambda ip, *a, **k: False if ip.startswith(RIG_NET) else real_http(ip, *a, **k))
+    for name, addr_of in (("connect", lambda a: a[0]), ("connect_ex", lambda a: a[0]), ("sendto", lambda a: a[-1])):
+        monkeypatch.setattr(socket.socket, name, guard(getattr(socket.socket, name), addr_of))
+
+
 def _build(out: pathlib.Path, *args: str) -> dict:
     """Runs the generator; returns {"pcap": Path, "session": Path}."""
     r = subprocess.run(

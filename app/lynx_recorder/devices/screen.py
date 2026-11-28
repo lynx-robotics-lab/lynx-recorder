@@ -1,22 +1,19 @@
 """Devices screen: one tile per sensor (configured IPs, ports, and what rigd reports), IP configuration dialog.
 
 The IPs are the ones rigd gets at its next start (`RigdClient.command`), so the tiles always show the *configured*
-values; connection state comes from rigd's status. Firmware, spin, clock settings, Livox serial and fw_type are not in
-the status line: rigd only records them in `session.json`, so they show while a recording runs and read `—` otherwise
-(never a value from an older session).
+values; connection state and what each sensor reports (firmware, spin, clock, Livox serial and fw_type) come from rigd's
+status line (`sensors`), in preview and recording alike; unknown values read `—`, never a guess.
 """
 import ipaddress
 
 from PySide6.QtWidgets import QDialog, QFrame, QGridLayout, QLineEdit, QPushButton, QWidget
 
-from ..live.rigd_client import read_json
 from ..theme import T
 from ..widgets import H, L, V, panel
 
 NOTE = 'Livox install attitude is reset to zero on connect; mounting offsets live in calibration.'
 APPLY = 'Changed addresses apply the next time rigd starts.'
-# SpinSpeed code -> label. Only the code seen on this rig's 10 Hz recordings is mapped; others show as codes, never guessed.
-SPIN = {'2': '600 RPM'}
+# ClockSource code -> label. Only the code seen on this rig is mapped; others show as codes, never guessed.
 CLOCK = {'1': 'PTP'}
 LATER = (('GPS + PPS', 'TIME + POSITION  ·  LATER BUILD', (('LINK', 'SERIAL / USB'), ('PPS', 'GPIO / DCD'))),
          ('Stereo / depth camera', 'CAMERA  ·  LATER BUILD', (('TIMING', 'HOST-STAMPED'), ('E.G.', 'ZED, REALSENSE'))))
@@ -43,31 +40,24 @@ def check_ips(hesai, livox, host):
     return tuple(out), None
 
 
-def session_meta(view):
-    """{sensor id: its entry in session.json} for the recording rigd is writing now, else {}."""
-    sd = view.get('session_dir')
-    if view.get('mode') != 'record' or view.get('state') != 'running' or not sd:
-        return {}
-    ss = read_json(f'{sd}/session.json') or {}
-    return {s.get('id'): s for s in ss.get('sensors') or [] if isinstance(s, dict)}
-
-
-def tile_info(sid, view, meta, settings):
+def tile_info(sid, view, settings):
     """(status text, is connected, [(label, value)]) for sensor `sid` ('hesai' or 'livox')."""
-    st = (view['raw'] or {}).get(sid) if view['state'] == 'running' else None
+    raw = view['raw'] or {}
+    st = raw.get(sid) if view['state'] == 'running' else None
     status = '● CONNECTED' if st and st.get('connected') else 'NO DATA' if st else 'NOT CONNECTED'
-    m = (meta or {}).get(sid) or {}
-    cfg = m.get('settings') or {}
+    m = (raw.get('sensors') or {}).get(sid) or {} if st else {}
     if sid == 'hesai':
-        body = (cfg.get('config_after') or cfg.get('lidar_config') or {}).get('Body') or {}
-        spin, clock = body.get('SpinSpeed'), body.get('ClockSource')
+        spin, clock = m.get('spin_code'), m.get('clock_source')
+        rpm = m.get('spin_rpm')
         rows = [('IP', settings.hesai_ip), ('DATA', 'UDP 2368'), ('CONTROL', 'PTC 9347'),
-                ('SPIN', '—' if spin is None else SPIN.get(str(spin), f'CODE {spin}')), ('FIRMWARE', m.get('firmware') or '—'),
+                ('SPIN', f'{rpm} RPM' if rpm else '—' if spin is None else f'CODE {spin}'), ('FIRMWARE', m.get('firmware') or '—'),
                 ('CLOCK', '—' if clock is None else CLOCK.get(str(clock), f'CODE {clock}'))]
+        if m.get('return_mode') is not None:
+            rows.append(('RETURN', str(m['return_mode'])))
     else:
-        fw = cfg.get('fw_type')
+        fw = m.get('fw_type')
         rows = [('IP', settings.livox_ip), ('HOST', settings.host_ip), ('POINTS', 'UDP 56301'), ('IMU', 'UDP 56401'),
-                ('SERIAL', (cfg.get('discovery') or {}).get('serial') or '—'), ('FW TYPE', '—' if fw is None else str(fw))]
+                ('SERIAL', m.get('serial') or '—'), ('FW TYPE', '—' if fw is None else str(fw))]
     return status, status.startswith('●'), rows
 
 
@@ -125,7 +115,6 @@ class DevicesScreen(QWidget):
     def __init__(self, win):
         super().__init__()
         self.win, self.rigd, self.settings = win, win.rigd, win.settings
-        self.meta_dir, self.meta = None, {}
         self.tiles = {}
         grid = QGridLayout()
         grid.setSpacing(1)
@@ -149,11 +138,8 @@ class DevicesScreen(QWidget):
         self.on_view(self.rigd.view())
 
     def on_view(self, v):
-        sd = v.get('session_dir') if v.get('mode') == 'record' else None
-        if sd != self.meta_dir or (sd and not self.meta):  # one read per recording (the file is written before rigd reports it)
-            self.meta_dir, self.meta = sd, session_meta(v)
         for sid, t in self.tiles.items():
-            t.set_rows(*tile_info(sid, v, self.meta, self.settings))
+            t.set_rows(*tile_info(sid, v, self.settings))
         stale = v['pid'] is not None and v['pid'] == getattr(self.win, 'ips_pending_pid', None)
         self.pending.setText('NEW ADDRESSES APPLY WHEN RIGD RESTARTS' if stale else '')
 
@@ -179,6 +165,7 @@ class Tile(QFrame):
         super().__init__()
         self.setObjectName('tile')
         self.setMinimumHeight(230)
+        self.shown = None
         self.status = L('', 'meta')
         self.rows = V(spacing=6)
         cfg = QPushButton('Configure')
@@ -196,6 +183,10 @@ class Tile(QFrame):
         self.status.setText(status)
         self.status.setObjectName('status' if live else 'meta')
         self.status.setStyle(self.status.style())  # re-polish: the role (and so its colour) changed
+        kvs = tuple(kvs)
+        if kvs == self.shown:  # status arrives every 500 ms: rebuild the rows only when they changed
+            return
+        self.shown = kvs
         while self.rows.count():
             it = self.rows.takeAt(0)
             lay = it.layout()

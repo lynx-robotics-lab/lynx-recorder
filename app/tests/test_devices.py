@@ -1,5 +1,4 @@
 """Devices screen: IP validation, settings round-trip, tiles with and without rigd, the configure dialog."""
-import json
 
 from PySide6.QtWidgets import QDialog, QLabel, QPushButton
 
@@ -48,22 +47,33 @@ def test_idle_shows_configured_ips_and_not_connected(qapp, xdg):
     win.close()
 
 
-def test_recording_shows_meta_from_its_session(qapp, xdg, tmp_path):
-    sd = tmp_path / 'sess'
-    sd.mkdir()
-    (sd / 'session.json').write_text(json.dumps({'sensors': [
-        {'id': 'hesai', 'firmware': '4.51', 'settings': {'config_after': {'Body': {'SpinSpeed': '2', 'ClockSource': '1'}}}},
-        {'id': 'livox', 'firmware': None, 'settings': {'fw_type': 1, 'discovery': {'serial': '47MDN6D0030771'}}}]}))
+def test_tiles_show_rigd_sensor_meta_in_preview_and_record(qapp, xdg):
     win, scr = build(qapp, xdg)
-    raw = {'hesai': {'connected': True}, 'livox': {'connected': False}}
-    scr.on_view(view('running', 'record', raw, str(sd), 7))
-    h, l = (texts(scr.tiles[k]) for k in ('hesai', 'livox'))
-    assert '● CONNECTED' in h and '4.51' in h and '600 RPM' in h and 'PTP' in h
-    assert 'NO DATA' in l and '47MDN6D0030771' in l and '1' in l
-    scr.on_view(view('running', 'preview', raw, None, 8))  # a preview writes no session: the old values must go
-    assert '4.51' not in texts(scr.tiles['hesai']) and '47MDN6D0030771' not in texts(scr.tiles['livox'])
-    scr.on_view(view())
-    assert 'NOT CONNECTED' in texts(scr.tiles['hesai'])
+    raw = {'hesai': {'connected': True}, 'livox': {'connected': False},
+           'sensors': {'hesai': {'firmware': '4.51', 'spin_code': '2', 'spin_rpm': 600, 'clock_source': '1', 'return_mode': None},
+                       'livox': {'serial': '47MDN6D0030771', 'fw_type': 1}}}
+    for mode in ('preview', 'record'):
+        scr.on_view(view('running', mode, raw, None, 7))
+        h, l = (texts(scr.tiles[k]) for k in ('hesai', 'livox'))
+        assert '● CONNECTED' in h and '4.51' in h and '600 RPM' in h and 'PTP' in h and 'RETURN' not in h
+        assert 'NO DATA' in l and '47MDN6D0030771' in l and '1' in l
+    raw['sensors']['hesai'].update(spin_rpm=None, spin_code='3', return_mode='Last')
+    scr.on_view(view('running', 'preview', raw, None, 7))
+    assert 'CODE 3' in texts(scr.tiles['hesai']) and 'Last' in texts(scr.tiles['hesai'])
+    scr.on_view(view())  # nothing running: no value is kept from before
+    assert 'NOT CONNECTED' in texts(scr.tiles['hesai']) and '4.51' not in texts(scr.tiles['hesai'])
+    win.close()
+
+
+def test_tile_rebuilds_rows_only_when_they_change(qapp, xdg):
+    win, scr = build(qapp, xdg)
+    t = scr.tiles['hesai']
+    t.set_rows('NO DATA', False, (('A', '1'),))
+    first = t.findChildren(QLabel)
+    t.set_rows('● CONNECTED', True, [('A', '1')])
+    assert t.findChildren(QLabel) == first and t.status.text() == '● CONNECTED'
+    t.set_rows('● CONNECTED', True, [('A', '2')])
+    assert t.findChildren(QLabel) != first
     win.close()
 
 

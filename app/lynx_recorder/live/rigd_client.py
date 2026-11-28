@@ -208,6 +208,8 @@ class RigdClient(QObject):
         failed = raw and raw.get('state') == 'failed'
         session = (raw or {}).get('session_dir') or (self.last or {}).get('session_dir')
         code = rc if rc is not None else (raw.get('exit_code') if failed else 0 if raw is None else -1)
+        if self.stop_t is not None and code in (-signal.SIGINT, 128 + signal.SIGINT):  # our own stop, killed by the SIGINT before rigd's handler was up
+            code = 0
         if code:
             self.detail = (raw or {}).get('error') or self._log_tail()
             base = EXIT_MESSAGES.get(code) or ('rigd stopped unexpectedly' if code < 0 else f'rigd failed (exit {code})')

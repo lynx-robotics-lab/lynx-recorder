@@ -111,8 +111,16 @@ pub fn preview(l: Live) -> i32 {
 }
 
 fn run_live(l: &Live, rec: Option<&Opts>) -> i32 {
+    // First thing: a SIGINT from the UI right after launch must set the flag, never kill us before the first status.
+    let stop = Arc::new(AtomicBool::new(false));
+    for sig in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
+        if let Err(e) = signal_hook::flag::register(sig, stop.clone()) {
+            diag(format_args!("signal handler: {e}"));
+            return EXIT_OTHER;
+        }
+    }
     let mut files = RunFiles::new(l.pid_file.clone(), l.status_file.clone(), if rec.is_some() { "record" } else { "preview" });
-    let code = match record(l, rec, &files) {
+    let code = match record(l, rec, &files, stop) {
         Ok(code) => code,
         Err(e) => {
             diag(format_args!("{e:#}"));
@@ -149,7 +157,7 @@ fn data_port(kind: u8) -> u16 {
 }
 
 /// `rec` None is preview: no session, nothing written but the status file.
-fn record(o: &Live, rec: Option<&Opts>, files: &RunFiles) -> Result<i32> {
+fn record(o: &Live, rec: Option<&Opts>, files: &RunFiles, stop: Arc<AtomicBool>) -> Result<i32> {
     if o.no_hesai && o.no_livox {
         bail!("--no-hesai and --no-livox: no sensor to run");
     }
@@ -158,10 +166,6 @@ fn record(o: &Live, rec: Option<&Opts>, files: &RunFiles) -> Result<i32> {
         Some(p) => Some(Tap::spawn(p.clone(), tap_dropped.clone()).context("tap socket")?),
         None => None,
     };
-    let stop = Arc::new(AtomicBool::new(false));
-    for sig in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
-        signal_hook::flag::register(sig, stop.clone())?;
-    }
 
     let mut sensors: Vec<Box<dyn Sensor>> = Vec::new();
     let mut hesai_extra = json!({});
@@ -353,6 +357,21 @@ fn record(o: &Live, rec: Option<&Opts>, files: &RunFiles) -> Result<i32> {
     files.note("stop_reason", json!(reason));
     let ok = finish(w, reason);
     Ok(final_exit(reason, ok))
+}
+
+/// The per-sensor `sensors` entry of a status line: what the Devices screen shows, from `meta()` (null = not known yet).
+/// Codes are passed through as the sensor reports them; `spin_rpm` is only known for the code seen on a 10 Hz Pandar40P.
+fn sensor_info(m: &SensorMeta) -> Value {
+    let s = &m.settings;
+    if m.id == "hesai" {
+        let body = if s["config_after"]["Body"].is_object() { &s["config_after"]["Body"] } else { &s["lidar_config"]["Body"] };
+        let spin = body["SpinSpeed"].clone();
+        let spin_rpm = (spin.as_str() == Some("2")).then_some(600);
+        json!({"model": m.model, "ip": m.ip, "firmware": m.firmware, "spin_code": spin, "spin_rpm": spin_rpm,
+               "clock_source": body["ClockSource"], "return_mode": body["ReturnMode"]})
+    } else {
+        json!({"model": m.model, "ip": m.ip, "serial": s["discovery"]["serial"], "fw_type": s["fw_type"]})
+    }
 }
 
 /// With `--status-file`: the started Hesai's correction CSV to `hesai_correction.csv` beside it, for a
@@ -736,6 +755,7 @@ fn main_loop(c: &Loop) -> &'static str {
                 "eta_full_s": eta,
                 "stalled": stalled,
                 "tap_dropped": tap_dropped.load(Relaxed),
+                "sensors": sensors.iter().map(|s| (s.id().to_string(), sensor_info(&s.meta()))).collect::<serde_json::Map<_, _>>(),
             });
             line.as_object_mut().expect("object").extend(meta.as_object().expect("object").clone());
             let line = line.to_string();
@@ -773,6 +793,17 @@ fn main_loop(c: &Loop) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sensor_info_reports_known_meta_and_null_for_the_rest() {
+        let meta = |id: &str, settings| SensorMeta { id: id.into(), model: "m".into(), ip: "10.0.0.2".into(), firmware: Some("4.51".into()), settings, streams: vec![] };
+        let h = sensor_info(&meta("hesai", json!({"lidar_config": {"Body": {"SpinSpeed": "2", "ClockSource": "1"}}, "correction_csv": "x"})));
+        assert_eq!((&h["firmware"], &h["spin_rpm"], &h["spin_code"], &h["clock_source"]), (&json!("4.51"), &json!(600), &json!("2"), &json!("1")));
+        assert!(h["return_mode"].is_null() && h.get("correction_csv").is_none(), "{h}");
+        let l = sensor_info(&meta("livox", json!({"fw_type": 1, "discovery": {"serial": "SN1"}})));
+        assert_eq!((&l["serial"], &l["fw_type"], &l["ip"]), (&json!("SN1"), &json!(1), &json!("10.0.0.2")));
+        assert!(sensor_info(&meta("livox", json!({})))["serial"].is_null());
+    }
+
     #[test]
     fn calibration_path_honours_xdg_config_home() {
         use std::ffi::OsString;

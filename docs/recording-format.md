@@ -170,6 +170,7 @@ first failure to write the file is reported on stderr; later ones are silent.
 | `session_dir` | the session folder being written, null in preview |
 | `started_utc` | when sensors were up and the session (or preview) started, RFC 3339 ms UTC |
 | `hesai_correction` | absolute path of `hesai_correction.csv` (below), or null without a Hesai, a status file of its own, or a correction |
+| `sensors` | per running sensor, a compact summary for the UI (null = not known yet, never guessed): Hesai `{model, ip, firmware, spin_code, spin_rpm, clock_source, return_mode}` (codes as the sensor reports them; `spin_rpm` is set only for `spin_code` `"2"`, 600 RPM; `return_mode` only if the config has `ReturnMode`), Livox `{model, ip, serial, fw_type}`; a replay reports `model: "replay"` and nulls |
 
 With `--status-file`, once the sensors have started rigd writes the Hesai angle-correction CSV it read
 (over PTC; with `--replay-correction` for a replay) to `hesai_correction.csv` in the status file's
@@ -218,3 +219,4 @@ a few tens of milliseconds of Hesai plus Livox traffic. The reader must drain th
   status has `points_last_rx_ns` and `imu_last_rx_ns`.
 - `sensors[].streams` reports stream (file) names as recorded. The drivers used to report
   `hesai_point` or `livox_point`.
+- The status line gained `sensors` (per-sensor meta for the UI), and rigd installs its SIGINT/SIGTERM handler before anything else, so an early stop is clean.
