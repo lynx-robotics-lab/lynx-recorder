@@ -766,6 +766,7 @@ dependencies = [
  "rig-tools",
  "serde_json",
  "signal-hook",
+ "socket2",
  "tempfile",
 ]
 
@@ -778,6 +779,7 @@ dependencies = [
  "rig-proto",
  "rig-rec",
  "serde_json",
+ "socket2",
 ]
 
 [[package]]

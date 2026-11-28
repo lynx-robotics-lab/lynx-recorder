@@ -164,7 +164,8 @@ first failure to write the file is reported on stderr; later ones are silent.
 | `free_bytes` | free bytes on the recordings root's filesystem (0 if it cannot be read, which stops the recording as `disk_full`); null in preview |
 | `eta_full_s` | seconds until the disk stop at the write rate of the last 10 s; null in preview, and while nothing was written in that window |
 | `stalled` | a sensor was blocked on the writer since the previous line, or the writer's queue is 90% full |
-| `tap_dropped` | packets the tap dropped since start (0 without `--tap`) |
+| `tap_dropped` | records (packets) the tap dropped since start (0 without `--tap`) |
+| `tap_sndbuf` | the tap socket's `SO_SNDBUF` in bytes as the kernel granted it (it caps the 4 MiB rigd asks for at `net.core.wmem_max`, then doubles it); null without `--tap` |
 | `pid` | rigd's process id |
 | `mode` | `record` or `preview` |
 | `session_dir` | the session folder being written, null in preview |
@@ -185,24 +186,35 @@ writes it. It is removed at exit whatever the exit code, only while it still hol
 
 A lossy live copy of every packet, for a viewer. The reader binds a Unix `SOCK_DGRAM` socket at
 `<path>`. rigd only sends to that path: it never creates, binds or unlinks it, so the tap starts
-working whenever the reader binds and stops when it goes away. Each datagram is one packet:
+working whenever the reader binds and stops when it goes away. Each datagram is one or more records
+back to back:
 
 ```
-[u64 host_rx_ns][u64 sensor_ts_ns][u8 sync][u8 kind][u16 len][len bytes payload]
+[u64 host_rx_ns][u64 sensor_ts_ns][u8 sync][u8 kind][u16 len][len bytes payload]   x 1..16
 ```
 
-This is the 20-byte `.rpk` record header followed by the raw sensor payload. The fields and the `kind`
-values are as in the `.rpk` file. In record mode a packet goes to the tap after it is written.
+Each record is the 20-byte `.rpk` record header followed by the raw sensor payload; the fields and the
+`kind` values are as in the `.rpk` file. A reader walks the datagram record by record until it is
+used up. A reader that expects one record per datagram only sees the first. In record mode a packet goes
+to the tap after it is written.
 
-Recording never waits on the tap. Packets go to a dedicated sender thread through an 8192-packet
-queue, by a non-blocking send. A full queue, or any send error on the non-blocking socket (EAGAIN
-when the reader is behind, ENOENT or ECONNREFUSED when nobody is bound), drops the packet and counts
-it in `tap_dropped`.
+Batching: the sender thread flushes a datagram when it holds 16 records or 48 KB, or 2 ms after its
+first record, whichever comes first (so at most 2 ms of added latency).
 
-The socket's effective buffer is small: about 93 datagrams in flight, bounded by the sender's
-default `SO_SNDBUF` (212992 bytes, about 2.3 kB per queued datagram), not by the 8192 queue. That is
-a few tens of milliseconds of Hesai plus Livox traffic. The reader must drain the socket in a dedicated tight loop
-(no decoding or GUI work on that thread), or `tap_dropped` grows.
+Recording never waits on the tap. Packets go to the sender thread through an 8192-packet queue, by a
+non-blocking send. A full queue, or any send error on the non-blocking socket (EAGAIN when the reader
+is behind, ENOENT or ECONNREFUSED when nobody is bound), drops the packets and counts every dropped
+*record* (not datagram) in `tap_dropped`; a failed send drops its whole batch.
+
+The socket's buffer is `SO_SNDBUF`: rigd asks for 4 MiB and the kernel caps the request at
+`net.core.wmem_max`, then doubles it; the status field `tap_sndbuf` says what was granted. Each queued
+datagram is charged its full size, so a 22 KB batch of 16 records costs about 23 KB. At the default
+`wmem_max` (212992) the grant is 425984 bytes, about 18 batches (about 290 records, about 50 ms at the
+rig's ~5,800 packets/s). With `wmem_max` at 4 MiB the grant is 8 MiB, about 350 batches (about 1 s;
+`net.unix.max_dgram_qlen`, 512 by default, also caps the queue). The Sync tab's "tap send buffer" check
+raises it. The reader must still drain the socket promptly, and from a thread that does not need the
+Python GIL: a reader that decodes or draws on the same thread will see `tap_dropped` grow.
+`rigpy.TapReader` does this in Rust.
 
 ## Changes made in the final review (still v1)
 

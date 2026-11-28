@@ -279,6 +279,7 @@ fn record(o: &Live, rec: Option<&Opts>, files: &RunFiles, stop: Arc<AtomicBool>)
     });
 
     let bytes = Arc::new(AtomicU64::new(0));
+    let tap_sndbuf = tap.as_ref().map(|t| t.sndbuf);
     let (ev_tx, ev_rx) = unbounded::<Value>();
     let writer = {
         let bytes = bytes.clone();
@@ -298,6 +299,7 @@ fn record(o: &Live, rec: Option<&Opts>, files: &RunFiles, stop: Arc<AtomicBool>)
         rec,
         meta,
         tap_dropped: &tap_dropped,
+        tap_sndbuf,
         sensors: &sensors,
         stop: &stop,
         writer: &writer,
@@ -661,6 +663,8 @@ struct Loop<'a> {
     /// `pid`, `mode`, `session_dir`, `started_utc`: merged into every status line.
     meta: Value,
     tap_dropped: &'a AtomicU64,
+    /// The tap socket's granted `SO_SNDBUF` (None without `--tap`).
+    tap_sndbuf: Option<usize>,
     sensors: &'a [Box<dyn Sensor>],
     stop: &'a AtomicBool,
     writer: &'a JoinHandle<(Option<SessionWriter>, io::Result<()>)>,
@@ -673,7 +677,7 @@ struct Loop<'a> {
 
 /// Runs until a stop condition; returns the stop reason. Writer failure returns "error" (refined by the caller).
 fn main_loop(c: &Loop) -> &'static str {
-    let Loop { o, files, rec, ref meta, tap_dropped, sensors, stop, writer, tx, ev, status, livox_events, bytes } = *c;
+    let Loop { o, files, rec, ref meta, tap_dropped, tap_sndbuf, sensors, stop, writer, tx, ev, status, livox_events, bytes } = *c;
     let t0 = Instant::now();
     let start_ns = now_ns();
     let mut next_sec = t0;
@@ -755,6 +759,7 @@ fn main_loop(c: &Loop) -> &'static str {
                 "eta_full_s": eta,
                 "stalled": stalled,
                 "tap_dropped": tap_dropped.load(Relaxed),
+                "tap_sndbuf": tap_sndbuf,
                 "sensors": sensors.iter().map(|s| (s.id().to_string(), sensor_info(&s.meta()))).collect::<serde_json::Map<_, _>>(),
             });
             line.as_object_mut().expect("object").extend(meta.as_object().expect("object").clone());

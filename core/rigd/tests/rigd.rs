@@ -413,9 +413,17 @@ fn imu_only_dropout_raised() {
     assert!(!ev.iter().any(|e| e["event"] == "dropout_start" && e["sensor"] == "livox_points"), "points never stopped: {ev:?}");
 }
 
-fn tap_header(d: &[u8]) -> (u64, u64, u8, u8, usize) {
-    let u64_at = |i: usize| u64::from_le_bytes(d[i..i + 8].try_into().unwrap());
-    (u64_at(0), u64_at(8), d[16], d[17], u16::from_le_bytes([d[18], d[19]]) as usize)
+/// Splits one tap datagram into records `(host_rx_ns, sensor_ts_ns, sync, kind, payload)`; panics on a torn record.
+fn tap_records(d: &[u8]) -> Vec<(u64, u64, u8, u8, &[u8])> {
+    let (mut v, mut off) = (Vec::new(), 0);
+    while off < d.len() {
+        let u64_at = |i: usize| u64::from_le_bytes(d[off + i..off + i + 8].try_into().unwrap());
+        let len = u16::from_le_bytes([d[off + 18], d[off + 19]]) as usize;
+        assert!(off + 20 + len <= d.len(), "torn record at {off} of {}", d.len());
+        v.push((u64_at(0), u64_at(8), d[off + 16], d[off + 17], &d[off + 20..off + 20 + len]));
+        off += 20 + len;
+    }
+    v
 }
 
 #[test]
@@ -428,21 +436,56 @@ fn tap_receives_packets() {
     let (h1, h2) = (fixture("hesai_real_1262.bin"), fixture("hesai_real_1266.bin"));
     let mut buf = vec![0u8; 65536];
     let mut kinds = std::collections::BTreeSet::new();
-    for _ in 0..300 {
+    let mut records = 0;
+    while records < 300 {
         let n = sock.recv(&mut buf).expect("tap datagram");
-        let d = &buf[..n];
-        let (host_rx_ns, _, sync, kind, len) = tap_header(d);
-        assert_eq!(n, 20 + len, "datagram is header + payload");
-        assert!(host_rx_ns > T0 && sync <= 2 && kind <= 2, "{:?}", tap_header(d));
-        if kind == 0 {
-            assert!(d[20..] == h1[..] || d[20..] == h2[..], "Hesai payload is the raw datagram");
+        let recs = tap_records(&buf[..n]);
+        assert!(!recs.is_empty());
+        for (host_rx_ns, _, sync, kind, pay) in recs {
+            assert!(host_rx_ns > T0 && sync <= 2 && kind <= 2, "{host_rx_ns} {sync} {kind}");
+            if kind == 0 {
+                assert!(pay == &h1[..] || pay == &h2[..], "Hesai payload is the raw datagram");
+            }
+            kinds.insert(kind);
+            records += 1;
         }
-        kinds.insert(kind);
     }
     assert_eq!(kinds.into_iter().collect::<Vec<_>>(), [0, 1, 2]);
     sigterm(&r.child);
     assert_eq!(r.wait().code(), Some(0), "stderr: {}", r.stderr());
     assert!(sock_path.exists(), "rigd never unlinks the tap path");
+}
+
+/// A fast source fills batches (up to 16 records, ~48 KB) and no record is lost or torn: host_rx_ns only
+/// goes up per sensor, and the status reports the granted send buffer.
+#[test]
+fn tap_batches_records() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sock_path = tmp.path().join("tap.sock");
+    let sock = UnixDatagram::bind(&sock_path).unwrap();
+    sock.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let mut r = Rigd::replay(tmp.path(), &["--loop", "--tap", sock_path.to_str().unwrap()]);
+    let mut buf = vec![0u8; 65536];
+    let (mut sizes, mut last) = (Vec::new(), std::collections::HashMap::new());
+    for _ in 0..200 {
+        let n = sock.recv(&mut buf).expect("tap datagram");
+        assert!(n <= 48 * 1024 + 2048, "{n}");
+        let recs = tap_records(&buf[..n]);
+        assert!(recs.len() <= 16, "{}", recs.len());
+        for (host_rx_ns, _, _, kind, _) in &recs {
+            let prev = last.insert(*kind, *host_rx_ns).unwrap_or(0);
+            assert!(*host_rx_ns >= prev, "kind {kind} went back in time");
+        }
+        sizes.push(recs.len());
+    }
+    assert!(sizes.iter().any(|&n| n > 1), "no datagram carried more than one record: {sizes:?}");
+    let sndbuf = std::iter::from_fn(|| r.lines.recv_timeout(TIMEOUT).ok())
+        .map(|l| serde_json::from_str::<Value>(&l).unwrap())
+        .find_map(|v| v["tap_sndbuf"].as_u64())
+        .expect("status reports tap_sndbuf");
+    assert!(sndbuf >= 4096, "{sndbuf}");
+    sigterm(&r.child);
+    assert_eq!(r.wait().code(), Some(0), "stderr: {}", r.stderr());
 }
 
 /// The tap reader never reads: the tap drops and counts, the recording keeps every packet.
