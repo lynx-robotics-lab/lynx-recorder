@@ -1,6 +1,7 @@
 """Live & Record: rigd process control, reattach, the tap and the screen, driven by rigd's hidden --replay-pcap (no lidars)."""
 import os
 import shlex
+import socket
 import signal
 import time
 
@@ -206,11 +207,10 @@ def test_tap_replaces_stale_socket_but_not_a_live_one(qapp, xdg):
     from lynx_recorder.live.tap import Tap
 
     stale = Tap()
-    stale.start()
-    assert stale.error is None
-    stale.stop_ev.set()  # a crashed UI leaves the file behind
-    stale.thread.join()
-    stale.sock.close()
+    dead = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    dead.bind(str(stale.path))  # a crashed UI leaves its socket file behind
+    dead.close()
+    assert stale.path.exists()
     fresh = Tap()
     fresh.start()
     assert fresh.error is None and fresh.path.exists()
@@ -218,6 +218,9 @@ def test_tap_replaces_stale_socket_but_not_a_live_one(qapp, xdg):
     other.start()  # `fresh` is alive and bound: do not steal its socket
     assert 'in use' in other.error
     fresh.stop()
+    assert not fresh.path.exists()  # closing unbinds
+    assert other.reader is None
+    other.stop()
     stale.stop()
 
 
@@ -375,16 +378,19 @@ def test_long_save_path_is_elided_in_the_middle_with_a_tooltip(qapp, win):
     assert scr.path.text() == 'Saved to ~/x' and scr.path.toolTip() == ''
 
 
-def test_in_app_tap_drops_raise_the_skipping_tag(qapp, win):
+def test_skipping_tag_follows_rigd_tap_dropped_only(qapp, win):
     scr = live(win)
-    v = {'state': 'running', 'mode': 'preview', 'raw': {'hesai': None, 'livox': None}, 'message': '', 'detail': '', 'pid': 1, 'session_dir': None}
+    raw = {'pid': 1, 'hesai': None, 'livox': None, 'tap_dropped': 5}
+    v = {'state': 'running', 'mode': 'preview', 'raw': raw, 'message': '', 'detail': '', 'pid': 1, 'session_dir': None}
     scr.v = v
     scr.hl = {'hesai': ('ok', ''), 'livox': ('ok', '')}
+    scr.grew = S.growth(raw, None)
     scr.refresh_view()
     assert scr.view.tag is None
-    win.tap.lost += 5
+    scr.grew = S.growth({**raw, 'tap_dropped': 9}, raw)  # rigd dropped packets into the preview
     scr.refresh_view()
     assert scr.view.tag and scr.view.tag[1] == 'PREVIEW SKIPPING FRAMES'
-    scr.skip_t -= S.SKIP_TAG_S + 1  # long ago
+    scr.grew = S.growth(raw, raw)
     scr.refresh_view()
     assert scr.view.tag is None
+    assert not hasattr(win.tap, 'lost')  # frames the UI skips on its own are not shown as loss

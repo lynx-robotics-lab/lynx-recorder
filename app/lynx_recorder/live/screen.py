@@ -21,7 +21,6 @@ from .tap import IMU_WINDOW_NS
 
 DROPOUT_S = 1.0  # no data for longer than this is a dropout (rigd's own event threshold is 250 ms)
 STALE_STATUS_S = 3.0  # a status older than this is not "now": the gap is measured to the wall clock instead
-SKIP_TAG_S = 3.0  # "preview skipping frames" stays this long after the last drop (rigd's `tap_dropped` or the app's own `Tap.lost`)
 UNSYNCED_WARNING = 'Lidars are not synced yet; timestamps will be marked unsynced'
 
 
@@ -135,7 +134,6 @@ class LiveScreen(QWidget):
         self.win, self.rigd, self.tap, self.settings = win, win.rigd, win.tap, win.settings
         self.v, self.prev, self.grew, self.last = self.rigd.view(), None, growth({}, None), None
         self.layers_uncal = False
-        self.tap_lost, self.skip_t = self.tap.lost, -SKIP_TAG_S  # frames the in-app tap dropped (its queue overflowed)
         self.view = PointViewport(sources=['Fused', 'Hesai', 'Livox'], source=self.tap.source, settings=self.settings, decay=True)
         self.view.colorChanged.connect(win.set_sensor_color)
         self.view.sourceChanged.connect(lambda i: setattr(self.tap, 'source', i))
@@ -350,7 +348,7 @@ class LiveScreen(QWidget):
                 view.set_layers([], np.empty(0, VERTEX))
                 self.imu.set_data(None, 0)
             return
-        skip = self.skipping() or self.grew['tap']
+        skip = self.grew['tap']  # rigd's tap_dropped grew: real packet loss into the preview
         reds = [(k, t) for k, (lvl, t) in self.hl.items() if lvl == 'red']
         no_corr = raw.get('hesai') and self.last and self.last['no_correction'] and self.tap.source != 2
         if reds:
@@ -368,12 +366,6 @@ class LiveScreen(QWidget):
         view.set_readout(timecode(self.last['t_ns']) if self.last and self.last['t_ns'] else '—',
                          'LAST FRAME  ·  NO DATA' if reds else f'UTC · {sync}' if hs else 'NO HESAI',
                          'acc_ink' if sync == 'PTP LOCKED' and not reds else 'fg3')
-
-    def skipping(self):
-        """The in-app tap dropped datagrams within the last SKIP_TAG_S (its worker fell behind)."""
-        if self.tap.lost > self.tap_lost:
-            self.tap_lost, self.skip_t = self.tap.lost, time.monotonic()
-        return time.monotonic() - self.skip_t < SKIP_TAG_S
 
     def on_frame(self, f):
         """A fused frame from the tap (at most 10 Hz)."""
