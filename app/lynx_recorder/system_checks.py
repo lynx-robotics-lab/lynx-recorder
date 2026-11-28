@@ -15,7 +15,7 @@ from typing import NamedTuple, Optional
 WANT_RCVBUF = 16 << 20  # what the sensors ask for (SO_RCVBUF, see rig-sensors); the kernel clamps it to rmem_max
 FIX_RMEM = 134_217_728  # the value the fix command sets (design.md: raised, 128 MB)
 RMEM_PATH = '/proc/sys/net/core/rmem_max'
-RIG_NIC_FILE = '/etc/lynx-recorder/rig-nic'  # written by `install.sh --rig-nic`
+RIG_NIC_FILE = '/etc/lynx-recorder/rig-nic'  # optional pin (root-owned, one NIC name); the helper accepts any physical NIC without it
 
 
 class Check(NamedTuple):

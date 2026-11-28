@@ -12,9 +12,9 @@ from PySide6.QtCore import QProcess
 
 from .. import system_checks
 
-HELPER = '/usr/local/libexec/lynx-rig-helper'
+HELPER = '/usr/libexec/lynx-recorder/lynx-rig-helper'
 PKEXEC = '/usr/bin/pkexec'
-NOT_INSTALLED = 'Install Lynx Recorder (sudo ./install.sh) to fix this from the app'
+NOT_INSTALLED = 'Install the Lynx Recorder .deb package to fix this from the app'
 ROLES = {'MASTER': 'master', 'SLAVE': 'slave'}  # helper portState -> subtitle role; anything else says nothing
 _live = set()  # running QProcesses (keeps them referenced; `settle` waits for them)
 

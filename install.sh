@@ -59,8 +59,8 @@ install -o root -g root -m 0755 "$T/rigd" "$T/rig-dump" "$T/rig-pcap2rec" "$T/ex
 
 log "5/8 helper, polkit, systemd, linuxptp"
 I="install -o root -g root"
-$I -d -m 0755 /usr/local/libexec /etc/linuxptp
-$I -m 0755 "$REPO/install/helper/lynx-rig-helper" /usr/local/libexec/lynx-rig-helper
+$I -d -m 0755 /usr/libexec/lynx-recorder /etc/linuxptp
+$I -m 0755 "$REPO/install/helper/lynx-rig-helper" /usr/libexec/lynx-recorder/lynx-rig-helper
 $I -m 0644 "$REPO/install/polkit/com.lynxrobotics.recorder.policy" /usr/share/polkit-1/actions/
 $I -m 0644 "$REPO/install/linuxptp/lynx-ptp4l.conf" /etc/linuxptp/lynx-ptp4l.conf
 $I -m 0644 "$REPO/install/systemd/lynx-ptp4l@.service" /etc/systemd/system/lynx-ptp4l@.service
@@ -80,7 +80,7 @@ usermod -aG lynx-recorder "$U"
 log "7/8 launcher, desktop entry, icon"
 $I -m 0755 "$REPO/install/lynx-recorder" /usr/local/bin/lynx-recorder
 $I -m 0644 "$REPO/install/lynx-recorder.desktop" /usr/share/applications/lynx-recorder.desktop
-$I -D -m 0644 "$REPO/install/icon.svg" /usr/share/icons/hicolor/scalable/apps/lynx-recorder.svg
+$I -D -m 0644 "$REPO/docs/brand/lynx-recorder-icon.svg" /usr/share/icons/hicolor/scalable/apps/lynx-recorder.svg
 command -v update-desktop-database >/dev/null && update-desktop-database -q /usr/share/applications || true
 command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -q -t /usr/share/icons/hicolor || true
 
@@ -92,8 +92,8 @@ fi
 if [ -n "$NIC" ]; then
   $I -d -m 0755 /etc/lynx-recorder
   echo "$NIC" > /etc/lynx-recorder/rig-nic; chown root:root /etc/lynx-recorder/rig-nic; chmod 0644 /etc/lynx-recorder/rig-nic
-  /usr/local/libexec/lynx-rig-helper sysctl rmem 16777216
-  /usr/local/libexec/lynx-rig-helper net ensure "$NIC" 192.168.1.100/24
+  /usr/libexec/lynx-recorder/lynx-rig-helper sysctl rmem 16777216
+  /usr/libexec/lynx-recorder/lynx-rig-helper net ensure "$NIC" 192.168.1.100/24
 else
   echo "skipped (re-run with --rig-nic <nic>)"
 fi

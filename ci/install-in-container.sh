@@ -22,7 +22,7 @@ docker run --rm \
     SUDO_USER=builder ./install.sh --no-rig
     echo "== self-test as builder =="
     runuser -u builder -- env HOME='$H' /usr/local/bin/lynx-recorder --self-test
-    test -x /usr/local/libexec/lynx-rig-helper && test -f /usr/share/polkit-1/actions/com.lynxrobotics.recorder.policy
+    test -x /usr/libexec/lynx-recorder/lynx-rig-helper && test -f /usr/share/polkit-1/actions/com.lynxrobotics.recorder.policy
     SUDO_USER=builder ./install.sh --no-rig >/dev/null   # idempotent re-run
     ./uninstall.sh
     ! test -e /opt/lynx-recorder && ! test -e /usr/local/bin/lynx-recorder

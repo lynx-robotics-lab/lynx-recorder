@@ -204,6 +204,6 @@ def test_helper_missing_keeps_copy_and_says_how_to_install(qapp, xdg, monkeypatc
     assert not [b for w in live for b in w.findChildren(QPushButton) if b.text() == 'Fix']
     assert len([b for w in live for b in w.findChildren(QPushButton) if b.text() == 'Copy']) == 5  # address, ptp, rcvbuf, both lidars
     texts = [lab.text() for w in live for lab in w.findChildren(S.QLabel)]
-    assert texts.count('Install Lynx Recorder (sudo ./install.sh) to fix this from the app') == 3  # the three with a helper fix
+    assert texts.count(helper.NOT_INSTALLED) == 3  # the three with a helper fix
     win.close()
 
