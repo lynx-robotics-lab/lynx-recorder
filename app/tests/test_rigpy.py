@@ -1,5 +1,8 @@
+import heapq
 import math
+import os
 import pathlib
+import socket
 import struct
 import time
 
@@ -128,6 +131,141 @@ def test_live_assembler_edge_cases():
     assert la.push(bytes(20)) == []  # Hesai, no correction: ignored
     with pytest.raises(ValueError):
         rigpy.LiveAssembler("not a csv")
+
+
+def merged_records(path):
+    """Every record of the session, in host-receive order across streams (what rigd's tap would send)."""
+    key = lambda d: struct.unpack_from("<Q", d)[0]
+    return list(heapq.merge(*(records(path / f"{st}.rpk") for st in ("hesai", "livox_points", "livox_imu")), key=key))
+
+
+def test_live_assembler_batched_datagrams(mini_session):
+    corr = (mini_session / "hesai_correction.dat").read_text()
+    recs = merged_records(mini_session)
+    one, batched = rigpy.LiveAssembler(corr), rigpy.LiveAssembler(corr)
+    a = [f for r in recs for f in one.push(r)]
+    b = [f for i in range(0, len(recs), 16) for f in batched.push(b"".join(recs[i:i + 16]))]
+    frames = lambda out: [f for f in out if f["stream"] != "livox_imu"]
+    assert len(frames(a)) == len(frames(b)) > 0
+    for x, y in zip(frames(a), frames(b)):
+        assert x["stream"] == y["stream"] and x["start_ns"] == y["start_ns"]
+        assert all(np.array_equal(x[k], y[k]) for k in FRAME_KEYS)
+    imu = lambda out: np.concatenate([f["t_ns"] for f in out if f["stream"] == "livox_imu"])
+    assert np.array_equal(imu(a), imu(b))
+    batched.push(recs[0] + b"xyz")  # a torn tail is dropped, not an error
+    with pytest.raises(ValueError):
+        batched.push(b"xyz")
+
+
+class Feeder:
+    """A TapReader bound in tmp_path, and a socket sending it batched datagrams."""
+
+    def __init__(self, tmp_path, corr):
+        self.path = str(tmp_path / "tap.sock")
+        self.r = rigpy.TapReader(self.path, corr)
+        self.tx = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        self.sent = 0
+
+    def send(self, recs, per=16):
+        for i in range(0, len(recs), per):
+            self.tx.sendto(b"".join(recs[i:i + per]), self.path)
+            self.sent += 1
+
+    def wait(self):
+        end = time.monotonic() + 20
+        while self.r.stats()["packets"] < self.sent:
+            assert time.monotonic() < end, (self.r.stats(), self.sent)
+            time.sleep(0.001)
+
+
+def tap_threads():
+    names = (open(f"/proc/self/task/{t}/comm").read().strip() for t in os.listdir("/proc/self/task"))
+    return sum(n == "tap-reader" for n in names)
+
+
+@pytest.mark.parametrize("which", ["mini_session", "mini_session_gap"])
+def test_tap_reader_reproduces_read_frame(which, request, tmp_path):
+    path = request.getfixturevalue(which)
+    s = rigpy.Session(path)
+    f = Feeder(tmp_path, (path / "hesai_correction.dat").read_text())
+    recs = merged_records(path)
+    got = {"hesai": [], "livox_points": []}
+    imu = []
+    for i in range(0, len(recs), 64):  # a poll every 4 datagrams: well inside the 3 frames kept
+        f.send(recs[i:i + 64])
+        f.wait()
+        for x in f.r.poll():
+            (imu if x["stream"] == "livox_imu" else got[x["stream"]]).append(x)
+    st = f.r.stats()
+    assert st["records"] == len(recs) and st["packets"] == f.sent and st["recv_errors"] == 0 and st["ui_skipped"] == 0
+    assert st["bytes"] == sum(map(len, recs))
+    for stream, out in got.items():
+        assert len(out) == s.frame_count(stream) - 1  # the last frame never completes live
+        times = s.frame_times(stream)
+        for i, fr in enumerate(out):
+            ref = s.read_frame(stream, i)
+            for k in FRAME_KEYS:
+                assert np.array_equal(fr[k], ref[k]), (stream, i, k)
+            check_frame(fr)
+            assert fr["start_ns"] == (times[i] // 100_000_000 * 100_000_000 if stream == "livox_points" else times[i])
+    t = np.concatenate([x["t_ns"] for x in imu])
+    assert np.array_equal(t, s.read_imu(0, 2**64 - 1)["t_ns"])
+    assert all(x["gyro"].shape == (len(x["t_ns"]), 3) for x in imu)
+    f.r.close()
+
+
+def test_tap_reader_slow_consumer_skips_frames_not_records(mini_session, tmp_path):
+    corr = (mini_session / "hesai_correction.dat").read_text()
+    recs = merged_records(mini_session)
+    ref = rigpy.LiveAssembler(corr)
+    completed = [x for r in recs for x in ref.push(r) if x["stream"] != "livox_imu"]
+    f = Feeder(tmp_path, corr)
+    f.send(recs)
+    f.wait()  # nobody polled during the whole session
+    out = f.r.poll()
+    frames = [x for x in out if x["stream"] != "livox_imu"]
+    assert sorted(x["stream"] for x in frames) == ["hesai"] * 3 + ["livox_points"] * 3
+    st = f.r.stats()
+    assert st["ui_skipped"] == len(completed) - 6 > 0
+    assert st["records"] == len(recs) and st["recv_errors"] == 0  # a slow UI loses no packets
+    for stream in ("hesai", "livox_points"):  # the newest ones survive, oldest first
+        mine = [x for x in frames if x["stream"] == stream]
+        want = [x for x in completed if x["stream"] == stream][-3:]
+        assert [x["start_ns"] for x in mine] == [x["start_ns"] for x in want]
+    assert out[-1]["stream"] == "livox_imu" and len(out[-1]["t_ns"]) == sum(1 for r in recs if r[17] == 2)
+    assert f.r.poll() == []  # taken
+    f.r.close()
+
+
+def test_tap_reader_close_joins_and_unbinds(tmp_path):
+    before = tap_threads()
+    r = rigpy.TapReader(str(tmp_path / "t.sock"), None)
+    assert tap_threads() == before + 1 and os.path.exists(tmp_path / "t.sock")
+    with pytest.raises(OSError):  # the address is taken
+        rigpy.TapReader(str(tmp_path / "t.sock"), None)
+    t = time.monotonic()
+    r.close()
+    assert time.monotonic() - t < 1 and tap_threads() == before
+    assert not os.path.exists(tmp_path / "t.sock")
+    r.close()  # idempotent
+    assert r.poll() == [] and r.stats()["packets"] == 0
+    r2 = rigpy.TapReader(str(tmp_path / "t.sock"), None)
+    del r2  # dropping it also stops the thread
+    assert tap_threads() == before
+
+
+def test_tap_reader_bad_input(tmp_path):
+    with pytest.raises(ValueError):
+        rigpy.TapReader(str(tmp_path / "a.sock"), "not a csv")
+    f = Feeder(tmp_path, None)
+    f.tx.sendto(b"short", f.path)
+    f.sent += 1
+    f.wait()
+    assert f.r.stats()["recv_errors"] == 1 and f.r.poll() == []
+    f.r.set_correction(None)
+    with pytest.raises(ValueError):
+        f.r.set_correction("not a csv")
+    f.r.close()
 
 
 def rot_xyz(roll, pitch, yaw):

@@ -9,8 +9,16 @@ use rig_proto::{
     LivoxFramer, Point,
 };
 use rig_rec::{RecHeader, SessionReader, KIND_HESAI, KIND_LIVOX_IMU, KIND_LIVOX_POINTS, STREAMS};
+use socket2::{Domain, SockAddr, Socket, Type};
+use std::collections::VecDeque;
+use std::io::ErrorKind;
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixDatagram;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 const HDR: usize = 20;
 const LIVOX_PERIOD_NS: u64 = 100_000_000;
@@ -249,10 +257,19 @@ struct Acc {
     start_ns: u64,
 }
 
-/// Builds frames from tap datagrams (20-byte record header + payload) with the same framing and
-/// decoding as a recorded session's index and `Session.read_frame`.
-#[pyclass]
-struct LiveAssembler {
+/// What one datagram produced: completed frames `(slot, frame)`, IMU samples, and how many records it held.
+/// `err` is set when a record was cut short or malformed: it and everything after it were dropped.
+#[derive(Default)]
+struct Fed {
+    frames: Vec<(usize, Acc)>,
+    imu: Imu,
+    records: u64,
+    err: Option<&'static str>,
+}
+
+/// Builds frames from tap datagrams with the same framing and decoding as a recorded session's index
+/// and `Session.read_frame`. A datagram is one or more records, each a 20-byte header + payload.
+struct Assembler {
     corr: Option<HesaiCorrection>,
     hesai: HesaiFramer,
     livox: LivoxFramer,
@@ -260,7 +277,44 @@ struct LiveAssembler {
     tmp: Vec<Point>,
 }
 
-impl LiveAssembler {
+impl Assembler {
+    fn new(corr: Option<HesaiCorrection>) -> Self {
+        Self {
+            corr,
+            hesai: HesaiFramer::new(0),
+            livox: LivoxFramer::new(LIVOX_PERIOD_NS),
+            acc: [None, None],
+            tmp: Vec::with_capacity(400),
+        }
+    }
+
+    /// Feeds one datagram (one or more records back to back).
+    fn feed(&mut self, d: &[u8]) -> Fed {
+        let mut fed = Fed::default();
+        let mut off = 0;
+        while off < d.len() {
+            let Some(h) = d.get(off..off + HDR) else {
+                fed.err = Some("datagram shorter than header");
+                break;
+            };
+            let u = |o: usize| u64::from_le_bytes(h[o..o + 8].try_into().unwrap());
+            let len = u16::from_le_bytes([h[18], h[19]]);
+            let h = RecHeader { host_rx_ns: u(0), sensor_ts_ns: u(8), sync: h[16], kind: h[17], len };
+            let Some(pay) = d.get(off + HDR..off + HDR + len as usize) else {
+                fed.err = Some("datagram shorter than its record length");
+                break;
+            };
+            off += HDR + len as usize;
+            fed.records += 1;
+            if h.kind == KIND_LIVOX_IMU {
+                fed.imu.push(pay);
+            } else if let Some(f) = self.record(&h, pay) {
+                fed.frames.push(f);
+            }
+        }
+        fed
+    }
+
     /// Returns the finished frame (slot, frame) if this record starts a new one.
     fn record(&mut self, h: &RecHeader, pay: &[u8]) -> Option<(usize, Acc)> {
         let (slot, starts, start_ns) = match h.kind {
@@ -285,51 +339,238 @@ impl LiveAssembler {
     }
 }
 
+const STREAM_OF_SLOT: [&str; 2] = ["hesai", "livox_points"];
+
+fn frame_dict<'py>(py: Python<'py>, slot: usize, a: Acc) -> PyResult<Bound<'py, PyDict>> {
+    let d = a.cols.into_dict(py)?;
+    d.set_item("stream", STREAM_OF_SLOT[slot])?;
+    d.set_item("start_ns", a.start_ns)?;
+    Ok(d)
+}
+
+fn imu_dict<'py>(py: Python<'py>, imu: Imu) -> PyResult<Bound<'py, PyDict>> {
+    let d = imu.into_dict(py)?;
+    d.set_item("stream", "livox_imu")?;
+    Ok(d)
+}
+
+fn parse_correction(csv: Option<&str>) -> PyResult<Option<HesaiCorrection>> {
+    csv.map(HesaiCorrection::from_csv).transpose().map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
+/// Builds frames from tap datagrams (one or more records each, 20-byte header + payload).
+#[pyclass]
+struct LiveAssembler(Assembler);
+
 #[pymethods]
 impl LiveAssembler {
     /// `correction_csv`: Hesai angle-correction CSV text; without it Hesai datagrams are ignored.
     #[new]
     #[pyo3(signature = (correction_csv=None))]
     fn new(correction_csv: Option<&str>) -> PyResult<Self> {
-        let corr = correction_csv
-            .map(HesaiCorrection::from_csv)
-            .transpose()
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
-        Ok(Self {
-            corr,
-            hesai: HesaiFramer::new(0),
-            livox: LivoxFramer::new(LIVOX_PERIOD_NS),
-            acc: [None, None],
-            tmp: Vec::with_capacity(400),
-        })
+        Ok(Self(Assembler::new(parse_correction(correction_csv)?)))
     }
 
     /// Feeds one datagram. Returns completed frames (`stream`, `start_ns` plus the `read_frame`
-    /// keys) and, for IMU, `{"stream": "livox_imu", "t_ns", "gyro", "acc"}`.
+    /// keys) and, for IMU, one `{"stream": "livox_imu", "t_ns", "gyro", "acc"}` per datagram. A
+    /// datagram whose first record is malformed raises ValueError; a malformed tail is dropped.
     fn push<'py>(&mut self, py: Python<'py>, datagram: &[u8]) -> PyResult<Bound<'py, PyList>> {
-        let h = datagram.get(..HDR).ok_or_else(|| PyValueError::new_err("datagram shorter than header"))?;
-        let u = |o: usize| u64::from_le_bytes(h[o..o + 8].try_into().unwrap());
-        let len = u16::from_le_bytes([h[18], h[19]]);
-        let h = RecHeader { host_rx_ns: u(0), sensor_ts_ns: u(8), sync: h[16], kind: h[17], len };
-        let pay = datagram
-            .get(HDR..HDR + len as usize)
-            .ok_or_else(|| PyValueError::new_err("datagram shorter than its record length"))?;
+        let fed = py.detach(|| self.0.feed(datagram));
+        if let Some(e) = fed.err.filter(|_| fed.records == 0) {
+            return Err(PyValueError::new_err(e));
+        }
         let out = PyList::empty(py);
-        if h.kind == KIND_LIVOX_IMU {
-            let mut imu = Imu::default();
-            imu.push(pay);
-            if !imu.t_ns.is_empty() {
-                let d = imu.into_dict(py)?;
-                d.set_item("stream", "livox_imu")?;
-                out.append(d)?;
-            }
-        } else if let Some((slot, a)) = py.detach(|| self.record(&h, pay)) {
-            let d = a.cols.into_dict(py)?;
-            d.set_item("stream", ["hesai", "livox_points"][slot])?;
-            d.set_item("start_ns", a.start_ns)?;
-            out.append(d)?;
+        for (slot, a) in fed.frames {
+            out.append(frame_dict(py, slot, a)?)?;
+        }
+        if !fed.imu.t_ns.is_empty() {
+            out.append(imu_dict(py, fed.imu)?)?;
         }
         Ok(out)
+    }
+}
+
+/// Newest frames kept per stream between `poll()`s; older ones count as `ui_skipped`.
+const TAP_KEEP: usize = 3;
+/// IMU samples kept between `poll()`s (200 Hz: about 80 s).
+const IMU_RING: usize = 16_384;
+const RCVBUF: usize = 8 << 20;
+
+type ImuSample = (u64, [f32; 3], [f32; 3]);
+
+#[derive(Default)]
+struct Out {
+    frames: [VecDeque<Acc>; 2],
+    imu: VecDeque<ImuSample>,
+}
+
+#[derive(Default)]
+struct Counters {
+    packets: AtomicU64,
+    records: AtomicU64,
+    bytes: AtomicU64,
+    ui_skipped: AtomicU64,
+    recv_errors: AtomicU64,
+}
+
+struct TapShared {
+    asm: Mutex<Assembler>,
+    out: Mutex<Out>,
+    n: Counters,
+    stop: AtomicBool,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The tap's `recv` loop, with no GIL: datagram in, records split, frames assembled, newest kept.
+fn drain(sock: UnixDatagram, sh: Arc<TapShared>) {
+    let mut buf = vec![0u8; 1 << 17];
+    while !sh.stop.load(Relaxed) {
+        let n = match sock.recv(&mut buf) {
+            Ok(n) => n,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => continue,
+            Err(_) => {
+                sh.n.recv_errors.fetch_add(1, Relaxed);
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+        };
+        let fed = lock(&sh.asm).feed(&buf[..n]);
+        let c = &sh.n;
+        c.packets.fetch_add(1, Relaxed);
+        c.records.fetch_add(fed.records, Relaxed);
+        c.bytes.fetch_add(n as u64, Relaxed);
+        if fed.err.is_some() {
+            c.recv_errors.fetch_add(1, Relaxed);
+        }
+        if fed.frames.is_empty() && fed.imu.t_ns.is_empty() {
+            continue;
+        }
+        let mut o = lock(&sh.out);
+        for (slot, a) in fed.frames {
+            let q = &mut o.frames[slot];
+            if q.len() == TAP_KEEP {
+                q.pop_front();
+                c.ui_skipped.fetch_add(1, Relaxed);
+            }
+            q.push_back(a);
+        }
+        for (i, &t) in fed.imu.t_ns.iter().enumerate() {
+            if o.imu.len() == IMU_RING {
+                o.imu.pop_front();
+            }
+            o.imu.push_back((t, fed.imu.gyro[3 * i..3 * i + 3].try_into().unwrap(), fed.imu.acc[3 * i..3 * i + 3].try_into().unwrap()));
+        }
+    }
+}
+
+/// Binds the tap's Unix datagram socket and drains it on a Rust thread, so a busy Python (GIL) can
+/// never make rigd's tap drop packets. `poll()` hands over what completed since the last call.
+#[pyclass(frozen)]
+struct TapReader {
+    sh: Arc<TapShared>,
+    path: PathBuf,
+    th: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl TapReader {
+    fn shutdown(&self) {
+        self.sh.stop.store(true, Relaxed);
+        if let Some(t) = lock(&self.th).take() {
+            let _ = t.join();
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+impl Drop for TapReader {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+#[pymethods]
+impl TapReader {
+    /// Binds `path` (it must not exist: the caller removes a stale one) and starts the thread.
+    #[new]
+    #[pyo3(signature = (path, correction_csv=None))]
+    fn new(path: PathBuf, correction_csv: Option<&str>) -> PyResult<Self> {
+        let corr = parse_correction(correction_csv)?;
+        let s = Socket::new(Domain::UNIX, Type::DGRAM, None).map_err(PyIOError::new_err)?;
+        let _ = s.set_recv_buffer_size(RCVBUF); // best effort: the kernel clamps it to rmem_max
+        s.bind(&SockAddr::unix(&path).map_err(PyIOError::new_err)?).map_err(PyIOError::new_err)?;
+        let sock = UnixDatagram::from(OwnedFd::from(s));
+        sock.set_read_timeout(Some(Duration::from_millis(50))).map_err(PyIOError::new_err)?; // lets `close()` join
+        let sh = Arc::new(TapShared {
+            asm: Mutex::new(Assembler::new(corr)),
+            out: Mutex::default(),
+            n: Counters::default(),
+            stop: AtomicBool::new(false),
+        });
+        let th = std::thread::Builder::new()
+            .name("tap-reader".into())
+            .spawn({
+                let sh = sh.clone();
+                move || drain(sock, sh)
+            })
+            .map_err(PyIOError::new_err)?;
+        Ok(Self { sh, path, th: Mutex::new(Some(th)) })
+    }
+
+    /// Completed frames since the last call (oldest first, at most 3 per stream: `stream`,
+    /// `start_ns` plus the `read_frame` keys), then one IMU dict (`stream` "livox_imu", `t_ns`,
+    /// `gyro`, `acc`) if any samples arrived.
+    fn poll<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let (frames, samples) = py.detach(|| {
+            let mut o = lock(&self.sh.out);
+            (std::mem::take(&mut o.frames), std::mem::take(&mut o.imu))
+        });
+        let out = PyList::empty(py);
+        for (slot, q) in frames.into_iter().enumerate() {
+            for a in q {
+                out.append(frame_dict(py, slot, a)?)?;
+            }
+        }
+        if !samples.is_empty() {
+            let mut imu = Imu::default();
+            for (t, g, a) in samples {
+                imu.t_ns.push(t);
+                imu.gyro.extend_from_slice(&g);
+                imu.acc.extend_from_slice(&a);
+            }
+            out.append(imu_dict(py, imu)?)?;
+        }
+        Ok(out)
+    }
+
+    /// Swaps the Hesai correction (None: ignore Hesai) and restarts framing, e.g. for a new rigd run.
+    /// Frames not yet polled are discarded.
+    #[pyo3(signature = (correction_csv=None))]
+    fn set_correction(&self, py: Python<'_>, correction_csv: Option<&str>) -> PyResult<()> {
+        let corr = parse_correction(correction_csv)?;
+        py.detach(|| {
+            *lock(&self.sh.asm) = Assembler::new(corr);
+            lock(&self.sh.out).frames = Default::default();
+        });
+        Ok(())
+    }
+
+    /// `{packets, records, bytes, ui_skipped, recv_errors}`. `packets` counts datagrams;
+    /// `ui_skipped` frames that were replaced before `poll()` took them (not packet loss).
+    fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let n = &self.sh.n;
+        let d = PyDict::new(py);
+        for (k, v) in [("packets", &n.packets), ("records", &n.records), ("bytes", &n.bytes), ("ui_skipped", &n.ui_skipped), ("recv_errors", &n.recv_errors)] {
+            d.set_item(k, v.load(Relaxed))?;
+        }
+        Ok(d)
+    }
+
+    /// Stops the thread (joined), closes the socket and removes the socket file. Idempotent.
+    fn close(&self, py: Python<'_>) {
+        py.detach(|| self.shutdown());
     }
 }
 
@@ -377,6 +618,7 @@ fn fuse_transform<'py>(
 fn rigpy(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Session>()?;
     m.add_class::<LiveAssembler>()?;
+    m.add_class::<TapReader>()?;
     m.add_function(wrap_pyfunction!(fuse_transform, m)?)?;
     Ok(())
 }
