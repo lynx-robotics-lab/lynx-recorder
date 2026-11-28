@@ -1,4 +1,6 @@
-"""`python -m lynx_recorder [--shots DIR]`.
+"""`python -m lynx_recorder [--shots DIR | --self-test]`.
+
+--self-test is the installer's check: rigpy opens a generated mini session. No GUI, no rig, exits 0 on success.
 
 --shots renders every tab in both modes to DIR/<mode>_<n>_<tab>.png and exits. GL viewports are
 pasted in from grabFramebuffer(), because window.grab() leaves them blank under the offscreen
@@ -109,6 +111,24 @@ def shots(app, win, out):
     win.build(first)
 
 
+def self_test():
+    """Generate a mini session with the `mini_session` example (next to rigd), open it with rigpy and read a frame."""
+    os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+    import open3d, rigpy, scipy  # noqa: F401  (the calibration's dependencies)
+    rigd = Path(os.environ.get('LYNX_RIGD') or REPO / 'core/target/release/rigd').parent
+    ms = next((p for p in (rigd / 'mini_session', rigd / 'examples/mini_session') if p.exists()), None)
+    if ms is None:
+        raise SystemExit(f'self-test: mini_session not found next to {rigd}/rigd')
+    with tempfile.TemporaryDirectory(prefix='lynx-selftest-') as t:
+        out = subprocess.run([str(ms), t], check=True, capture_output=True, text=True).stdout.splitlines()
+        s = rigpy.Session(out[-1])
+        counts = {k: s.frame_count(k) for k in s.streams}
+        k = next((k for k, n in counts.items() if n), None)
+        if k is None or len(s.read_frame(k, 0)['xyz']) == 0:
+            raise SystemExit(f'self-test: no frames in the mini session ({counts})')
+    print(f'OK: rigpy {counts}')
+
+
 def instance_lock():
     """A held QLockFile in the runtime dir, or None when another Lynx Recorder already runs."""
     lock = QLockFile(str(runtime_dir() / 'app.lock'))
@@ -119,7 +139,11 @@ def instance_lock():
 def main(argv=None):
     ap = argparse.ArgumentParser(prog='lynx-recorder')
     ap.add_argument('--shots', type=Path, metavar='DIR', help='render every tab in both modes to PNG and exit')
+    ap.add_argument('--self-test', action='store_true', help='check the install (rigpy opens a generated session) and exit')
     args, qt_args = ap.parse_known_args(argv)
+    if args.self_test:
+        self_test()
+        return 0
     tmp = None
     if args.shots:
         from . import system_checks  # the Sync tab probes the rig subnet: the shots never contact it (the lidars are a replay here)
