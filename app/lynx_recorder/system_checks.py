@@ -1,7 +1,7 @@
 """System checks for the Sync screen: pure functions over command output, and `probe`, which runs the commands.
 
-This build only detects; each failed check carries the exact command that fixes it (the Fix buttons arrive with the
-Plan 3 helper). `probe` talks to a PC whose lidars may be off, so every call has a short timeout; run it in a worker.
+Each failed check carries the exact command that fixes it (shown with a Copy button) and, where the root helper can do it,
+the helper arguments (`fix`) the Fix button runs. `probe` talks to a PC whose lidars may be off, so every call has a short timeout; run it in a worker.
 """
 import json
 import os
@@ -15,12 +15,14 @@ from typing import NamedTuple, Optional
 WANT_RCVBUF = 16 << 20  # what the sensors ask for (SO_RCVBUF, see rig-sensors); the kernel clamps it to rmem_max
 FIX_RMEM = 134_217_728  # the value the fix command sets (design.md: raised, 128 MB)
 RMEM_PATH = '/proc/sys/net/core/rmem_max'
+RIG_NIC_FILE = '/etc/lynx-recorder/rig-nic'  # written by `install.sh --rig-nic`
 
 
 class Check(NamedTuple):
     ok: bool
     text: str
     cmd: Optional[str] = None  # shown with a Copy button when the check fails
+    fix: Optional[tuple] = None  # lynx-rig-helper arguments that fix it (the Fix button), when it can
 
 
 def mb(n):
@@ -49,12 +51,27 @@ def guess_nic(ip_json, host_ip, ptp_nic=None):
     return up[0] if up else 'enp5s0'
 
 
+def rig_nic(settings, ip_json=None, ptp_nic=None):
+    """The rig NIC: the setting, else `RIG_NIC_FILE`, else the interface holding the host IP."""
+    if settings.nic:
+        return settings.nic
+    try:
+        with open(RIG_NIC_FILE) as f:
+            nic = f.read().strip()
+    except OSError:
+        nic = ''
+    if nic:
+        return nic
+    return guess_nic(sh(['ip', '-j', 'addr']) if ip_json is None else ip_json, settings.host_ip, ptp_nic)
+
+
 def check_address(ip_json, host_ip, nic):
     """The rig address (`host_ip`) is configured on some interface."""
     for n, a, plen in addresses(ip_json):
         if a == host_ip:
             return Check(True, f'Rig address {a}/{plen} on {n}')
-    return Check(False, f'Rig address {host_ip} not on any interface', f'sudo ip addr add {host_ip}/24 dev {nic}')
+    return Check(False, f'Rig address {host_ip} not on any interface', f'sudo ip addr add {host_ip}/24 dev {nic}',
+                 ('net', 'ensure', nic, f'{host_ip}/24'))
 
 
 def parse_pgrep(out):
@@ -75,23 +92,24 @@ def parse_pmc_role(out):
 
 
 def check_ptp(procs, unit_active, nic):
-    """ptp4l runs. 'By the app' means the `ptp4l@<nic>` unit the app starts through rig-helper is active."""
+    """ptp4l runs. 'By the app' means the `lynx-ptp4l@<nic>` unit the app starts through the root helper is active."""
     if not procs:
-        return Check(False, 'PTP not running', f'sudo ptp4l -i {nic} -m -S')
+        return Check(False, 'PTP not running', f'sudo ptp4l -i {nic} -m -S', ('ptp', 'start', nic))
     return Check(True, f"PTP running ({'started by the app' if unit_active else 'started outside the app'})")
 
 
 def check_rcvbuf(rmem_max, actual):
     """`rmem_max` caps what rigd can get; `actual` is rigd's real SO_RCVBUF (None when rigd is not running)."""
     fix = f'sudo sysctl -w net.core.rmem_max={FIX_RMEM}'
+    helper = ('sysctl', 'rmem', str(FIX_RMEM))
     if rmem_max is None:
         return Check(False, 'Receive buffer limit unreadable', f'cat {RMEM_PATH}')
     if rmem_max < WANT_RCVBUF // 2:  # Linux doubles the requested size, so half of it as the cap is enough
-        return Check(False, f'Receive buffer limit {mb(rmem_max)}, sensors want {mb(WANT_RCVBUF // 2)}', fix)
+        return Check(False, f'Receive buffer limit {mb(rmem_max)}, sensors want {mb(WANT_RCVBUF // 2)}', fix, helper)
     if actual is None:
         return Check(True, f'Receive buffer limit {mb(rmem_max)}')
     if actual < WANT_RCVBUF:  # (rigd logs the same shortfall)
-        return Check(False, f'Receive buffer {mb(actual)}, sensors want {mb(WANT_RCVBUF)}', fix)
+        return Check(False, f'Receive buffer {mb(actual)}, sensors want {mb(WANT_RCVBUF)}', fix, helper)
     return Check(True, f'Receive buffer {mb(actual)}')
 
 
@@ -151,8 +169,8 @@ def probe(settings, raw):
     """Run every check. Returns {'checks': [Check x5], 'ptp': {'running', 'nic', 'by_app'}}. `raw` is rigd's status dict."""
     ip_json = sh(['ip', '-j', 'addr'])
     procs = parse_pgrep(sh(['pgrep', '-a', 'ptp4l']))
-    nic = guess_nic(ip_json, settings.host_ip, procs[0]['nic'] if procs else None)
-    unit = bool(procs) and sh(['systemctl', 'is-active', f'ptp4l@{nic}']).strip() == 'active'
+    nic = rig_nic(settings, ip_json, procs[0]['nic'] if procs else None)
+    unit = bool(procs) and sh(['systemctl', 'is-active', f'lynx-ptp4l@{nic}']).strip() == 'active'
     actual = [(raw.get(k) or {}).get('rcvbuf_actual') or None for k in ('hesai', 'livox')]
     actual = min((a for a in actual if a), default=None)
     checks = [

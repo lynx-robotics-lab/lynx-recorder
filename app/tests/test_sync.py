@@ -115,7 +115,7 @@ def test_probe_with_nothing_running(monkeypatch):
     monkeypatch.setattr(sc, 'http_reachable', lambda ip, timeout=1.0: False)
     monkeypatch.setattr(sc, 'ping', lambda ip: False)
     monkeypatch.setattr(sc, 'read_rmem_max', lambda path=None: 134217728)
-    r = sc.probe(SimpleNamespace(host_ip='192.168.1.100', hesai_ip='192.168.1.201', livox_ip='192.168.1.3'), {})
+    r = sc.probe(SimpleNamespace(nic='', host_ip='192.168.1.100', hesai_ip='192.168.1.201', livox_ip='192.168.1.3'), {})
     ok = [c.ok for c in r['checks']]
     assert ok == [True, False, True, False, False] and r['ptp']['running'] is False
     assert r['checks'][1].cmd == 'sudo ptp4l -i enp5s0 -m -S'

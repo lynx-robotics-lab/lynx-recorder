@@ -17,6 +17,7 @@ from .live.screen import LiveScreen
 from .live.tap import Tap
 from .replay.library import Library
 from .replay.screen import ReplayScreen
+from .system.helper import Ptp
 from .sync.screen import SyncScreen
 from .theme import T
 from .widgets import H, L, ibtn, panel
@@ -60,6 +61,8 @@ class MainWindow(QMainWindow):
         self.rigd, self.tap, self.live_name = RigdClient(settings), Tap(), 'session'
         self.rigd.changed.connect(self.tap.on_status)
         self.tap.start()
+        self.ptp = Ptp(settings)  # starts ptp4l when nothing runs it; closeEvent stops it again (design.md section 9)
+        self.ptp.open()
         self.build(settings.theme)
         # ponytail: disk_usage runs on the GUI thread; a hung network mount would stall it. Move to a
         # worker if recordings ever live on NFS/SMB. U4 may also feed this from rigd status.
@@ -169,6 +172,10 @@ class MainWindow(QMainWindow):
         auto.setCheckable(True)
         auto.setChecked(self.settings.autostart_preview)
         auto.toggled.connect(lambda on: setattr(self.settings, 'autostart_preview', on))
+        keep = m.addAction('Keep PTP running after closing')
+        keep.setCheckable(True)
+        keep.setChecked(self.settings.keep_ptp)
+        keep.toggled.connect(lambda on: setattr(self.settings, 'keep_ptp', on))
         m.exec(anchor.mapToGlobal(anchor.rect().bottomLeft()))
         m.deleteLater()
 
@@ -194,6 +201,7 @@ class MainWindow(QMainWindow):
     def closeEvent(self, e):
         """A recording may outlive the app (rigd is detached); a preview is stopped to free the sensor ports."""
         v = self.rigd.view()
+        keep_bg = False
         if v['mode'] == 'record':
             choice = self.ask_quit()
             if choice == 'cancel':
@@ -201,6 +209,7 @@ class MainWindow(QMainWindow):
                 return
             if choice == 'stop':
                 self.rigd.stop_sync()
+            keep_bg = choice == 'keep'
         elif v['mode'] == 'preview':
             self.rigd.stop_sync()
         st = getattr(self, 'calib_state', None)
@@ -208,4 +217,5 @@ class MainWindow(QMainWindow):
             st.job.cancel()
         self.tap.stop()
         self.rigd.close()
+        self.ptp.close(keep_running=keep_bg)  # a recording left running keeps its clock
         super().closeEvent(e)

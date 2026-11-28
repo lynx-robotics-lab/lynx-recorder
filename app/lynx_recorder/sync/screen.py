@@ -17,6 +17,7 @@ from ..fonts import MONO
 from ..icons import icon
 from ..live.screen import hesai_sync, livox_sync, tint
 from ..replay.player import submit
+from ..system import helper
 from ..theme import T
 from ..widgets import H, V, div, L, panel, polyline, readout, toggles
 
@@ -24,6 +25,7 @@ TRACE_S = 300  # the offset trace shows the last 5 minutes
 SKEW_WINDOW_NS = 10_000_000_000
 SKEW_MAX_NS = 50_000_000  # half a frame: a farther Livox frame is not the match (an unsynced Livox stamps boot time)
 CHECK_EVERY_MS = 5000
+SPIN = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
 
 
 def frame_skew_ns(hes, liv, window_ns=SKEW_WINDOW_NS, max_ns=SKEW_MAX_NS):
@@ -61,6 +63,8 @@ class History:
         self.trace = deque()  # (monotonic s, Hesai offset in µs)
         self.hes, self.liv = deque(maxlen=200), deque(maxlen=200)  # frame start times, sensor ns (~20 s)
         self.res = None  # the last probe() result
+        self.fixing = set()  # Fix actions (helper args) running now
+        self.fix_err = {}  # helper args -> why the last try failed
         self.pid = None  # the rigd run the frame times belong to
 
 
@@ -104,7 +108,7 @@ class SyncScreen(QWidget):
         if not hasattr(win, 'sync_hist'):
             win.sync_hist = History()
         self.hist = win.sync_hist
-        self.pool, self.busy = QThreadPool(self), False
+        self.pool, self.busy, self.again = QThreadPool(self), False, False
         self.pool.setMaxThreadCount(1)
         self.probed.connect(self.on_probed)
 
@@ -195,13 +199,18 @@ class SyncScreen(QWidget):
             self.trace.update()
 
     def tick(self):
+        self.spin = getattr(self, 'spin', 0) + 1
+        for b in self.findChildren(QPushButton, 'fixing'):
+            b.setText(f"{SPIN[self.spin % len(SPIN)]} Fixing…")
         if self.isVisible() or not self.clock.text()[:1].isdigit():
             self.clock.setText(timecode())
 
     # ---------------------------------------------------------------- system checks (worker)
-    def refresh(self):
+    def refresh(self, force=False):
         """Run the checks off the GUI thread (they may wait on a lidar that is off); one at a time."""
-        if self.busy or not (self.isVisible() or self.hist.res is None):
+        if self.isVisible():
+            self.win.ptp.refresh_role(self.show_role)  # the role comes from the root helper (pmc needs root)
+        if self.busy or not (force or self.isVisible() or self.hist.res is None):
             return
         self.busy = True
         submit(self.pool, self.probed, None, system_checks.probe, self.settings, self.rigd.view()['raw'])
@@ -214,14 +223,26 @@ class SyncScreen(QWidget):
         self.busy = False
         if not isinstance(msg[1], Exception):
             self.show_result(msg[1])
+        if self.again:  # a Fix finished while this probe ran: its answer may predate the fix
+            self.again = False
+            self.refresh(force=True)
 
     @property
     def res(self):
         return self.hist.res
 
+    def show_role(self):
+        self.sub.setText(subtitle(self.ptp_info(self.hist.res)))
+
+    def ptp_info(self, r):
+        """probe()['ptp'] with the helper's role (when it reported MASTER or SLAVE) in place of pmc's."""
+        ptp = r and r['ptp']
+        role = helper.ROLES.get(self.win.ptp.role)
+        return {**ptp, 'role': role} if ptp and role else ptp
+
     def show_result(self, r):
         self.hist.res = r
-        self.sub.setText(subtitle(r and r['ptp']))
+        self.sub.setText(subtitle(self.ptp_info(r)))
         if r is None:
             return
         while self.checks.count():
@@ -245,6 +266,42 @@ class SyncScreen(QWidget):
             cmd.setTextInteractionFlags(Qt.TextSelectableByMouse)
             b = QPushButton('Copy')
             b.clicked.connect(lambda _=False, t=c.cmd: QApplication.clipboard().setText(t))
-            v.addLayout(H(L('RUN', 'meta'), cmd, b, None, spacing=10, margins=(22, 0, 0, 0)))
+            btns = [b]
+            if c.fix and helper.installed():
+                f = QPushButton('Fixing…' if c.fix in self.hist.fixing else 'Fix')
+                if c.fix in self.hist.fixing:
+                    f.setObjectName('fixing')
+                    f.setEnabled(False)
+                else:
+                    f.clicked.connect(lambda _=False, c=c: self.fix(c))
+                btns.insert(0, f)
+            v.addLayout(H(L('RUN', 'meta'), cmd, *btns, None, spacing=10, margins=(22, 0, 0, 0)))
+            if c.fix and not helper.installed():
+                v.addLayout(H(L(helper.NOT_INSTALLED, 'meta'), None, margins=(22, 0, 0, 0)))
+            if self.hist.fix_err.get(c.fix):
+                v.addLayout(H(L(f'Fix failed: {self.hist.fix_err[c.fix]}', 'meta', color=T['warn']), None, margins=(22, 0, 0, 0)))
         w.setLayout(v)
         return w
+
+    def fix(self, c):
+        """Run the check's helper action; show a spinner meanwhile and re-run the checks when it is done."""
+        h, win = self.hist, self.win
+        h.fixing.add(c.fix)
+        h.fix_err.pop(c.fix, None)
+        self.show_result(h.res)
+
+        def done(r):
+            h.fixing.discard(c.fix)
+            if not r.get('ok'):
+                h.fix_err[c.fix] = str(r.get('detail'))
+            elif c.fix[:2] == ('ptp', 'start'):
+                win.ptp.started = True  # we started it, so closing stops it
+            try:
+                self.show_result(h.res)
+                if self.busy:
+                    self.again = True
+                else:
+                    self.refresh(force=True)
+            except RuntimeError:  # the screen was rebuilt (theme change) meanwhile
+                pass
+        helper.run(c.fix, done)

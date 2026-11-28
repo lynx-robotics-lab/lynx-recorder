@@ -13,6 +13,7 @@ DEFAULTS = {
     'sensors/hesai_ip': '192.168.1.201',
     'sensors/livox_ip': '192.168.1.3',
     'sensors/host_ip': '192.168.1.100',
+    'sensors/nic': '',  # empty: /etc/lynx-recorder/rig-nic, else the interface holding host_ip
 }
 
 
@@ -50,6 +51,17 @@ class Settings:
     hesai_ip = property(lambda s: s._get('sensors/hesai_ip'), lambda s, v: s._set('sensors/hesai_ip', v))
     livox_ip = property(lambda s: s._get('sensors/livox_ip'), lambda s, v: s._set('sensors/livox_ip', v))
     host_ip = property(lambda s: s._get('sensors/host_ip'), lambda s, v: s._set('sensors/host_ip', v))
+
+    nic = property(lambda s: s._get('sensors/nic'), lambda s, v: s._set('sensors/nic', v))
+
+    @property
+    def keep_ptp(self):
+        """Leave ptp4l running when the app closes (default off)."""
+        return str(self.q.value('ptp/keep', False)).lower() == 'true'
+
+    @keep_ptp.setter
+    def keep_ptp(self, v):
+        self._set('ptp/keep', bool(v))
 
     @property
     def autostart_preview(self):
