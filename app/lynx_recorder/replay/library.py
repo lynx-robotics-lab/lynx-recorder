@@ -1,6 +1,6 @@
 """Recording library: scans the recordings root in a worker, reading only each folder's `session.json`."""
 import json
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from PySide6.QtCore import QSize, QThreadPool, Signal
@@ -8,7 +8,7 @@ from PySide6.QtWidgets import QFileDialog, QLineEdit, QListWidget, QListWidgetIt
 
 from ..theme import T
 from ..widgets import H, L, V, ibtn
-from .player import submit
+from .player import ptp_band, submit
 
 STREAM_LABELS = {'hesai': 'HESAI', 'livox_points': 'LIVOX', 'livox_imu': 'IMU'}
 SYNCED = ('ptp_synced', 'ptp_locked')
@@ -37,41 +37,61 @@ def sync_badge(meta):
 
 
 def describe(folder, now=None):
-    """Row data for a session folder, or None if it has no readable `session.json`."""
+    """Row data for a session folder. A missing, unreadable or malformed `session.json` gives a DAMAGED row named
+    after the folder, so the operator sees the recording exists (opening it says why it fails)."""
     try:
         meta = json.loads((Path(folder) / 'session.json').read_text())
-    except (OSError, ValueError):
-        return None
-    try:
         return _describe(folder, meta, now)
-    except (ValueError, TypeError, AttributeError):  # one malformed session.json must not empty the whole list
-        return None
+    except (OSError, ValueError, TypeError, AttributeError):
+        name = Path(folder).name
+        return {'path': str(folder), 'name': name, 'date': '—', 'duration': '—', 'size': '—',
+                'badge': ('DAMAGED', 'warn'), 'streams': [], 'sort': name}
 
 
 def _describe(folder, meta, now):
+    # UTC, like the folder names and the Replay HUD: one clock for one recording
     start, end = _utc(meta.get('created_utc')), _utc(meta.get('ended_utc'))
-    now = now or datetime.now().astimezone()
+    now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     if start:
-        local = start.astimezone(now.tzinfo)
-        day = {now.date(): 'TODAY', (now - timedelta(days=1)).date(): 'YESTERDAY'}.get(local.date(),
-                                                                                       local.strftime('%d %b %Y').upper())
-        date = f"{day} {local.strftime('%H:%M')}"
+        start = start.astimezone(timezone.utc)
+        day = {now.date(): 'TODAY', (now - timedelta(days=1)).date(): 'YESTERDAY'}.get(start.date(),
+                                                                                       start.strftime('%d %b %Y').upper())
+        date = f"{day} {start.strftime('%H:%M')} UTC"
     else:
         date = '—'
     streams = meta.get('streams') or {}
     size = sum(int(s.get('bytes') or 0) for s in streams.values() if isinstance(s, dict))
     size_s = f'{size / 1e9:.1f} GB' if size >= 1e9 else f'{size / 1e6:.0f} MB'
     badge = sync_badge(meta)
+    if badge[0] == 'PTP' and lock_lost(folder):
+        badge = ('PTP (GAPS)', 'warn')
     return {'path': str(folder), 'name': str(meta.get('name') or Path(folder).name), 'date': date,
             'duration': _clock((end - start).total_seconds()) if start and end else '—', 'size': size_s,
             'badge': badge, 'streams': [v for k, v in STREAM_LABELS.items() if k in streams],
             'sort': meta.get('created_utc') or ''}
 
 
+def lock_lost(folder):
+    """Did the Hesai lock band (the timeline's, from `events.jsonl`) drop after it first held?"""
+    ev = []
+    try:
+        with open(Path(folder) / 'events.jsonl') as f:
+            for line in f:
+                if '"ptp_status"' in line or '"sync_change"' in line:
+                    try:
+                        ev.append(json.loads(line))
+                    except ValueError:  # a line cut short by a crash
+                        pass
+    except OSError:
+        return False
+    oks = [ok for _, _, ok in ptp_band([e for e in ev if isinstance(e, dict)], 1 << 63)[0]]
+    return True in oks and False in oks[oks.index(True):]
+
+
 def scan(root):
     """Rows for every session folder directly under `root`, newest first. Runs in a worker."""
     rows = [describe(d) for d in Path(root).iterdir() if (d / 'session.json').is_file()] if Path(root).is_dir() else []
-    return sorted((r for r in rows if r), key=lambda r: r['sort'], reverse=True)
+    return sorted(rows, key=lambda r: r['sort'], reverse=True)
 
 
 class Library(QWidget):
@@ -90,6 +110,8 @@ class Library(QWidget):
         self.search.setPlaceholderText('Search recordings')
         self.search.textChanged.connect(self.filter)
         self.list = QListWidget()
+        # the highlight marks the open recording only: clicks and arrow keys don't move it (select() sets it)
+        self.list.setSelectionMode(QListWidget.NoSelection)
         self.list.itemClicked.connect(self._clicked)
         self.empty = L('NO RECORDINGS FOUND', 'meta')
         self.empty.hide()
@@ -139,8 +161,15 @@ class Library(QWidget):
     def select(self, path):
         """Mark `path` as the open recording (no signal)."""
         self.current = path
-        rows = [i for i, r in enumerate(self.rows) if r['path'] == path]
-        self.list.setCurrentRow(rows[0] if rows else -1)  # an outside folder: nothing highlighted
+        self.list.clearSelection()  # an outside folder: nothing highlighted
+        for i, r in enumerate(self.rows):
+            if r['path'] == path:
+                sm = self.list.selectionModel()  # item.setSelected() is a no-op under NoSelection
+                sm.select(self.list.model().index(i, 0), sm.SelectionFlag.Select)
+
+    def marked(self):
+        """Row index of the open recording, or -1."""
+        return next((i for i in range(self.list.count()) if self.list.item(i).isSelected()), -1)
 
     def set_busy(self, busy):
         self.busy_lbl.setText('OPENING…' if busy else '')

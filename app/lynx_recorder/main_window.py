@@ -124,6 +124,9 @@ class MainWindow(QMainWindow):
     def go(self, i):
         if i != 1 and getattr(self, 'replay_player', None):  # leaving Replay pauses it (a rebuild doesn't)
             self.replay_player.play(False)
+        if i == 1 and getattr(self, 'cur', 1) != 1:  # recordings made since the last look appear
+            for lib in self.findChildren(Library):
+                lib.rescan()
         self.cur = i
         self.group.button(i).setChecked(True)
         self.stack.setCurrentIndex(i)

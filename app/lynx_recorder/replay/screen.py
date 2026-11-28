@@ -106,7 +106,8 @@ class ReplayScreen(QWidget):
         elif self.player.ix and self.player.ix.no_correction:
             self.view.set_tag('HESAI', 'NO CORRECTION FILE', 'warn')
         elif self.player.source == LIVOX and not f['layers']:  # before the clock tag, which would read as the cause
-            self.view.set_tag('LIVOX', 'NO DATA IN THIS FRAME', 'fg3')
+            recorded = not self.player.ix or 'livox_points' in self.player.ix.streams
+            self.view.set_tag('LIVOX', 'NO DATA IN THIS FRAME' if recorded else 'NOT RECORDED', 'fg3')
         elif liv and self.player.ix and not self.player.ix.aligned:  # also says UNCALIBRATED: one tag slot
             self.view.set_tag('LIVOX · PAIRED BY RECEIVE TIME', 'CLOCKS NOT ALIGNED' +
                               (' · UNCALIBRATED' if f['uncalibrated'] else ''), 'warn')

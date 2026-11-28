@@ -97,7 +97,7 @@ def test_library_opens_in_worker(qapp, win, mini_session, monkeypatch):
     assert seen and seen[0] is not threading.main_thread()
     assert not pl.busy and lib.list.isEnabled() and lib.busy_lbl.text() == ''
     wait_until(qapp, lambda: pl.shown is not None)
-    assert lib.list.currentRow() == 0
+    assert lib.marked() == 0
 
 
 # ---------------------------------------------------------------- player
@@ -316,7 +316,7 @@ def test_failed_open_clears_session_and_names_folder(qapp, win, mini_session, tm
     assert not pl.busy and pl.shown[0] == 1
     lib.list.itemClicked.emit(lib.list.item(row[str(bad)]))
     wait_until(qapp, lambda: not pl.busy)
-    assert pl.ix is None and pl.last is None and lib.list.currentRow() == -1  # nothing loaded, nothing marked
+    assert pl.ix is None and pl.last is None and lib.marked() == -1  # nothing loaded, nothing marked
     assert sc.view.tag == ('COULD NOT OPEN', bad.name, 'warn') and sc.view.readout[2] == 'warn'
     assert len(sc.view.data) == 0 and sc.timeline.ix is None
     assert not sc.transport.next.isEnabled() and not sc.transport.play.isEnabled()
@@ -328,7 +328,7 @@ def test_failed_open_clears_session_and_names_folder(qapp, win, mini_session, tm
     wait_until(qapp, lambda: lib.list.count() == 2)
     lib.list.itemClicked.emit(lib.list.item(row[str(good)]))
     wait_until(qapp, lambda: pl.ix is not None and pl.shown is not None)
-    assert pl.error is None and screen(win).transport.next.isEnabled() and lib.list.currentRow() == row[str(good)]
+    assert pl.error is None and screen(win).transport.next.isEnabled() and lib.marked() == row[str(good)]
 
 
 def test_no_correction_is_said_and_clock_not_utc(qapp, win, mini_session, tmp_path):
@@ -407,7 +407,8 @@ def test_describe_survives_bad_fields(tmp_path, mini_session):
     nm = tmp_path / 'numname'
     nm.mkdir()
     (nm / 'session.json').write_text(json.dumps({**json.loads((mini_session / 'session.json').read_text()), 'name': 7}))
-    assert sorted(r['name'] for r in library.scan(tmp_path)) == ['7', 'mini']
+    rows = {r['name']: r['badge'][0] for r in library.scan(tmp_path)}
+    assert rows == {'7': 'IMPORTED', 'mini': 'IMPORTED', 'date': 'DAMAGED', 'list': 'DAMAGED', 'bytes': 'DAMAGED'}
 
 
 def test_calibration_rejects_bad_values(xdg, tmp_path, monkeypatch):
@@ -444,13 +445,16 @@ def test_unsynced_livox_pairs_by_host_time(qapp, win, mini_session, mini_session
     assert pl.ix.aligned and pl.last['clock'] == 'SENSOR CLOCK'  # Livox master: its boot time claims nothing
 
 
-def test_ptp_band_from_sync_change():
-    ev = [{'event': 'ptp_status', 'host_rx_ns': 0, 'sensor': 'hesai', 'state': 'Tracking'},
-          {'event': 'sync_change', 'host_rx_ns': 0, 'sensor': 'hesai', 'state': 'unsynced'},
+def test_ptp_band_from_ptp_status():
+    ev = [{'event': 'ptp_status', 'host_rx_ns': 0, 'sensor': 'hesai', 'state': 'Tracking', 'offset_ns': 2_000_000},
+          {'event': 'ptp_status', 'host_rx_ns': 2, 'sensor': 'hesai', 'state': 'Tracking', 'offset_ns': -900_000},
           {'event': 'sync_change', 'host_rx_ns': 3, 'sensor': 'livox', 'state': 'ptp'},
+          {'event': 'ptp_status', 'host_rx_ns': 5, 'sensor': 'hesai', 'state': 'Frozen', 'offset_ns': 5},
+          {'event': 'ptp_status', 'host_rx_ns': 6, 'sensor': 'hesai', 'state': 'LOCKED', 'offset_ns': None}]
+    assert P.ptp_band(ev, 9) == ([(0, 2, False), (2, 5, True), (5, 6, False), (6, 9, True)], True)
+    sc = [{'event': 'sync_change', 'host_rx_ns': 0, 'sensor': 'hesai', 'state': 'unsynced'},
           {'event': 'sync_change', 'host_rx_ns': 5, 'sensor': 'hesai', 'state': 'ptp_locked'}]
-    assert P.ptp_band(ev, 9) == [(0, 5, False), (5, 9, True)]  # Tracking is not yet locked (5 s, 1 ms rule)
-    assert P.ptp_band(ev[:1], 9) == [(0, 9, True)]  # older sessions: ptp_status only
+    assert P.ptp_band(sc, 9) == ([(0, 5, False), (5, 9, True)], False)  # sessions without ptp_status
 
 
 def test_timeline_empty_imu_stream(qapp, win):
@@ -510,3 +514,118 @@ def test_livox_source_says_no_data_in_gap(qapp, win, mini_session_gap):
     wait_until(qapp, lambda: pl.shown == pl.wanted and pl.shown == pl.ix.key(15))
     assert pl.last['layers'] == [] and sc.view.tag == ('LIVOX', 'NO DATA IN THIS FRAME', 'fg3')
     sc.view.sourceChanged.emit(P.FUSED)
+
+
+# ---------------------------------------------------------------- review round 3
+def soak_like(tmp_path, mini_session):
+    """Copy of the fixture with soak30's pattern: Hesai `sync_change` says unsynced while `ptp_status` is Locked
+    within 1 ms (pre-fix lock rule), and Hesai record codes all 2."""
+    d = tmp_path / mini_session.name
+    shutil.copytree(mini_session, d)
+    t = rigpy.Session(d).frame_host_times('hesai').astype(np.int64)
+    ev = [{'event': 'ptp_status', 'host_rx_ns': int(t[0]) - 1, 'sensor': 'hesai', 'state': 'Locked', 'offset_ns': 130_000},
+          {'event': 'sync_change', 'host_rx_ns': int(t[0]) - 1, 'sensor': 'hesai', 'state': 'ptp_locked'},
+          {'event': 'sync_change', 'host_rx_ns': int(t[10]), 'sensor': 'hesai', 'state': 'unsynced'},
+          {'event': 'ptp_status', 'host_rx_ns': int(t[10]), 'sensor': 'hesai', 'state': 'Locked', 'offset_ns': -800_000},
+          {'event': 'sync_change', 'host_rx_ns': int(t[20]), 'sensor': 'hesai', 'state': 'ptp_locked'}]
+    (d / 'events.jsonl').write_text(''.join(json.dumps(e) + '\n' for e in ev))
+    return d, t
+
+
+def test_band_and_clock_follow_ptp_status_not_prefix_sync_change(qapp, win, mini_session, tmp_path):
+    d, t = soak_like(tmp_path, mini_session)
+    ix = P.Index(d)
+    assert ix.ptp_status and all(ok for _, _, ok in ix.ptp)  # green throughout, despite the unsynced sync_change
+    pl = open_session(qapp, win, d)
+    pl.go(pl.ix.key(15))  # inside the false unlock; the fixture's codes are 0, so only the band can say PTP
+    wait_until(qapp, lambda: pl.shown == pl.wanted == pl.ix.key(15))
+    assert pl.last['clock'] == 'UTC · PTP' and screen(win).view.readout[1].endswith('UTC · PTP')
+    assert library.describe(d)['badge'][0] == 'IMPORTED'
+
+
+def test_livox_source_skips_hesai_read_when_band_decides(mini_session, tmp_path):
+    d, _ = soak_like(tmp_path, mini_session)
+    ix = P.Index(d)
+    real, read = ix.session, []
+
+    class Spy:
+        def __getattr__(self, k):
+            return getattr(real, k)
+
+        def read_frame(self, stream, i):
+            read.append(stream)
+            return real.read_frame(stream, i)
+    ix.session = Spy()
+    f = P.decode(ix, ix.key(5), None, P.LIVOX, {})
+    assert read and 'hesai' not in read and f['clock'] == 'UTC · PTP'
+
+
+@pytest.mark.parametrize('jump_s', [3600, -3600])
+def test_play_survives_master_clock_jump(qapp, win, mini_session, jump_s):
+    pl = open_session(qapp, win, mini_session)
+    pl.ix.tm = pl.ix.tm.copy()
+    pl.ix.tm[15:] += jump_s * 10 ** 9  # the master clock steps (e.g. Hesai locks mid-recording)
+    seen = []
+    pl.frameShown.connect(lambda f: seen.append(f['h']))
+    pl.set_speed(P.SPEEDS.index(8.0))
+    pl.play(True)
+    wait_until(qapp, lambda: not pl.playing, timeout=8)
+    assert shown_h(pl) == 30 and seen == sorted(seen) and len(seen) > 5  # paced, in order, to the end
+
+
+def test_livox_source_says_not_recorded(qapp, win, mini_session, tmp_path):
+    d = tmp_path / mini_session.name
+    shutil.copytree(mini_session, d)
+    meta = json.loads((d / 'session.json').read_text())
+    del meta['streams']['livox_points']
+    (d / 'session.json').write_text(json.dumps(meta))
+    for f in d.glob('livox_points.*'):
+        f.unlink()
+    pl = open_session(qapp, win, d)
+    assert 'livox_points' not in pl.ix.streams
+    sc = screen(win)
+    sc.view.sourceChanged.emit(P.LIVOX)
+    wait_until(qapp, lambda: pl.shown == pl.wanted and pl.last['layers'] == [])
+    assert sc.view.tag == ('LIVOX', 'NOT RECORDED', 'fg3')
+    sc.view.sourceChanged.emit(P.FUSED)
+
+
+def test_library_dates_in_utc_and_ptp_gaps(tmp_path, mini_session):
+    from datetime import datetime, timezone
+    d = tmp_path / 's'
+    shutil.copytree(mini_session, d)
+    meta = json.loads((d / 'session.json').read_text())
+    meta.update(created_utc='2026-11-25T23:30:00Z', ended_utc='2026-11-25T23:40:00Z', stop_reason='user',
+                sensors=[{'settings': {'final_status': {'sync': {'state': 'ptp_locked'}}}}])
+    (d / 'session.json').write_text(json.dumps(meta))
+    now = datetime(2026, 11, 26, 1, 0, tzinfo=timezone.utc).astimezone()  # local zone, whatever it is
+    assert library.describe(d, now)['date'] == 'YESTERDAY 23:30 UTC'
+    assert library.describe(d)['badge'][0] == 'PTP'  # no events
+    st = lambda t, s: {'event': 'ptp_status', 'host_rx_ns': t, 'sensor': 'hesai', 'state': s, 'offset_ns': 10}
+    (d / 'events.jsonl').write_text(''.join(json.dumps(e) + '\n' for e in (st(1, None), st(2, 'Locked'))) + '{"cut')
+    assert library.describe(d)['badge'][0] == 'PTP'  # unknown before the first lock is not a gap
+    (d / 'events.jsonl').write_text(''.join(json.dumps(e) + '\n' for e in (st(1, 'Locked'), st(2, 'Frozen'), st(3, 'Locked'))))
+    assert library.describe(d)['badge'] == ('PTP (GAPS)', 'warn')
+
+
+def test_open_marker_ignores_arrow_keys_and_rescans_on_show(qapp, win, mini_session, tmp_path, monkeypatch):
+    root = tmp_path / 'root'
+    for n in ('a', 'b'):
+        shutil.copytree(mini_session, root / n)
+    lib = screen(win).library
+    lib.rescan(str(root))
+    wait_until(qapp, lambda: lib.list.count() == 2)
+    pl = open_session(qapp, win, root / 'a')
+    a = [r['path'] for r in lib.rows].index(str(root / 'a'))
+    assert lib.marked() == a
+    lib.list.setFocus()
+    QTest.keyClick(lib.list, Qt.Key_Down)
+    QTest.keyClick(lib.list, Qt.Key_Up)
+    QTest.mouseClick(lib.list.viewport(), Qt.LeftButton, pos=lib.list.visualItemRect(lib.list.item(1 - a)).center())
+    assert lib.marked() == a  # the marker moves only once the other recording is open
+    wait_until(qapp, lambda: pl.ix.path == root / ('b' if a == 0 else 'a') or lib.marked() != a)
+    wait_until(qapp, lambda: lib.marked() == 1 - a)
+    shutil.copytree(mini_session, root / 'c')  # a recording finished while another tab was up
+    win.go(0)
+    win.go(1)
+    wait_until(qapp, lambda: lib.list.count() == 3)

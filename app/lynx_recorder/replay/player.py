@@ -82,19 +82,30 @@ def dropouts(events, host, t_end):
     return {k: merge(v) for k, v in out.items()}
 
 
-def ptp_band(events, t_end):
-    """[(a_ns, b_ns, ok)] of the Hesai lock state. Each state holds to the next.
+PTP_TOL_NS = 1_000_000  # rigd's HESAI_PTP_TOLERANCE_NS
 
-    From Hesai `sync_change` (ok = ptp_locked: the record codes' own rule, debounced), else from the 1 Hz `ptp_status`
-    samples (ok = Tracking/Locked) for sessions without them."""
+
+def status_ok(e):
+    """A Hesai `ptp_status` sample is good: `Tracking`/`Locked` (case-insensitive prefix) within 1 ms, the rule of the
+    lock-fixed rigd (a null offset leaves it to the state)."""
+    off = e.get('offset_ns')
+    return (str(e.get('state') or '').lower().startswith(('tracking', 'locked'))
+            and (not isinstance(off, (int, float)) or abs(off) <= PTP_TOL_NS))
+
+
+def ptp_band(events, t_end):
+    """([(a_ns, b_ns, ok)], from_status): the Hesai lock state, each state holding to the next.
+
+    From the 1 Hz `ptp_status` samples (UI truth: soak30's `sync_change` and record codes come from the pre-fix lock
+    rule), else from Hesai `sync_change` (ok = ptp_locked) for sessions without them."""
     def stamped(kind):
         return [e for e in events if e.get('event') == kind and e.get('sensor', 'hesai') == 'hesai'
                 and isinstance(e.get('host_rx_ns'), int)]
-    sc = stamped('sync_change')
-    st = ([(e['host_rx_ns'], e.get('state') == 'ptp_locked') for e in sc] if sc else
-          [(e['host_rx_ns'], str(e.get('state')).lower() in ('tracking', 'locked')) for e in stamped('ptp_status')])
+    ps = stamped('ptp_status')
+    st = ([(e['host_rx_ns'], status_ok(e)) for e in ps] if ps else
+          [(e['host_rx_ns'], e.get('state') == 'ptp_locked') for e in stamped('sync_change')])
     st.sort()
-    return [(a, b, ok) for (a, ok), (b, _) in zip(st, st[1:] + [(t_end, None)]) if b > a]
+    return [(a, b, ok) for (a, ok), (b, _) in zip(st, st[1:] + [(t_end, None)]) if b > a], bool(ps)
 
 
 class Index:
@@ -129,7 +140,7 @@ class Index:
         self.t1 = max(int(t[-1]) + FRAME_NS for t in ts) if ts else 1
         ev = s.events()
         self.dropouts = dropouts(ev, self.host, self.t1)
-        self.ptp = ptp_band(ev, self.t1)
+        self.ptp, self.ptp_status = ptp_band(ev, self.t1)
         self.calibration = calibration.valid(s.calibration)
 
     @property
@@ -157,9 +168,13 @@ def agree(ta, ha, tb, hb):
 
 
 def ptp_ok(spans, t_host):
-    """False if a not-ok span of the Hesai lock band covers `t_host`. PTP is claimed only when the band and the
-    record codes both say so; without events, the codes stand."""
+    """False if a not-ok span of the Hesai lock band covers `t_host` (with no events, the record codes stand)."""
     return all(ok for a, b, ok in spans if a <= t_host < b)
+
+
+def band_ok(spans, t_host):
+    """True only if an ok span covers `t_host`: before the first `ptp_status` sample nothing is claimed."""
+    return any(ok for a, b, ok in spans if a <= t_host < b)
 
 
 def decode(ix, key, extrinsic, source, colors):
@@ -179,9 +194,12 @@ def decode(ix, key, extrinsic, source, colors):
         layers.append(('liv', xyz, np.concatenate([f['intensity'] for f in fs]), None))
         if not ix.hesai:
             sync = np.concatenate([f['sync'] for f in fs])
-    if sync is None:  # the clock word is about the master's time, whatever the view shows
-        sync = s.read_frame('hesai' if ix.hesai else 'livox_points', h)['sync']
-    ptp = bool(len(sync)) and bool((sync == 2).all()) and (not ix.hesai or ptp_ok(ix.ptp, t_host))
+    if ix.hesai and ix.ptp_status:  # the clock word is about the master's time, whatever the view shows
+        ptp = band_ok(ix.ptp, t_host)  # the band alone: pre-fix sessions' codes are not UI truth
+    else:
+        if sync is None:
+            sync = s.read_frame('hesai' if ix.hesai else 'livox_points', h)['sync']
+        ptp = bool(len(sync)) and bool((sync == 2).all()) and (not ix.hesai or ptp_ok(ix.ptp, t_host))
     ti = ix.imu_time(h)
     return {'key': key, 'h': h, 'n': ix.n, 't_ns': t, 't_host': t_host, 'clock': clock(ix, ptp),
             'ptp': ptp, 'layers': layers, 'packed': pack(layers, colors),
@@ -357,14 +375,15 @@ class Player(QObject):
         if self.ix and self.ix.n:
             self._user_go(self.ix.key(np.searchsorted(self.ix.master_host, t_ns, 'right') - 1))
 
-    # ---------------------------------------------------------------- playback, paced by sensor time
+    # ---------------------------------------------------------------- playback, paced by host receive time
+    # (only moves forward, keeps gaps; a master clock that steps when it locks would stall or skip sensor-time pacing)
     def set_speed(self, i):
         self.speed_i = i
         self._anchor()
 
     def _anchor(self):
         if self.ix and self.wanted:
-            self.anchor = (time.monotonic(), int(self.ix.tm[self.wanted[0]]))
+            self.anchor = (time.monotonic(), int(self.ix.master_host[self.wanted[0]]))
 
     def play(self, on=True):
         on = bool(on and self.ix and self.ix.n)
@@ -380,13 +399,13 @@ class Player(QObject):
             self.playingChanged.emit(on)
 
     def _tick(self):
-        if self.wanted is None or self.shown != self.wanted:  # never faster than decode: wait, then jump to where sensor time is now
+        if self.wanted is None or self.shown != self.wanted:  # never faster than decode: wait, then jump to where host time is now
             return
         if self.wanted[0] >= self.ix.n - 1:
             self.play(False)
             return
         wall, t = self.anchor
         target = t + (time.monotonic() - wall) * SPEEDS[self.speed_i] * 1e9
-        h = int(np.searchsorted(self.ix.tm, target, 'right')) - 1
+        h = int(np.searchsorted(self.ix.master_host, target, 'right')) - 1
         if h > self.wanted[0]:
             self.go(self.ix.key(h))  # skips frames when decode can't keep up with the speed

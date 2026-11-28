@@ -1,5 +1,6 @@
 """Replay timeline on void: a hairline lane per stream with frame ticks, dropout blocks, the Hesai PTP band and the
-playhead. The axis is host time, because events (dropouts, `ptp_status`) are stamped with `host_rx_ns`."""
+playhead. The axis is host time, because events (dropouts, `ptp_status`) are stamped with `host_rx_ns`. The band comes
+from Hesai `ptp_status` (Tracking/Locked within 1 ms), or from `sync_change` in sessions without it."""
 import numpy as np
 from PySide6.QtCore import QLineF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen

@@ -66,6 +66,10 @@ def xdg(tmp_path, monkeypatch) -> pathlib.Path:
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     (tmp_path / "run").mkdir(mode=0o700)
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+    from lynx_recorder import settings
+
+    (tmp_path / "LidarRecordings").mkdir()  # default root: never this PC's real recordings
+    monkeypatch.setitem(settings.DEFAULTS, "recordings_root", str(tmp_path / "LidarRecordings"))
     return tmp_path / "config"
 
 
