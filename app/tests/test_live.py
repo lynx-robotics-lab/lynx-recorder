@@ -242,3 +242,87 @@ def test_health_and_growth():
     assert g['tap'] and g['stalled']['hesai'] and not g['stalled']['livox'] and g['pps']['hesai'] == 3600
     assert S.health(nxt, g, t + 1)['hesai'][1].startswith('STALLED')
     assert not S.growth({**nxt, 'pid': 2}, raw)['tap']  # a new rigd run is not "growth"
+
+
+def test_adopts_starting_rigd_despite_stale_pid_file(qapp, xdg, replay):
+    import subprocess
+
+    rt = replay.rt / 'lynx-recorder'
+    replay('--replay-start-delay', '3')  # rigd writes `starting`, then waits before its pid file
+    c = RigdClient(Settings())
+    cmd = c.command('preview')
+    c.close()
+    (rt / 'rigd.pid').write_text('999999\n')  # a dead pid left by a crash
+    p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    try:
+        wait_until(qapp, lambda: (rt / 'status.json').exists())
+        b = RigdClient(Settings())
+        assert b.pid == p.pid and b.view()['state'] == 'starting'
+        b.close()
+    finally:
+        p.send_signal(signal.SIGINT)
+        p.wait(10)
+
+
+def test_second_record_is_ignored_and_log_appends(qapp, win):
+    win.rigd.start('record', 'one')
+    wait_until(qapp, lambda: win.rigd.view()['state'] == 'running')
+    pid = win.rigd.pid
+    win.rigd.start('record', 'two')
+    assert win.rigd.pid == pid and win.rigd.pending is None and win.rigd.view()['state'] == 'running'
+    win.rigd.stop(False)
+    wait_until(qapp, lambda: win.rigd.view()['state'] == 'idle')
+    win.rigd.start('preview')
+    wait_until(qapp, lambda: win.rigd.view()['state'] == 'running')
+    assert win.rigd.log.read_text().count('=== rigd launch') == 2  # appended, one separator per launch
+
+
+def test_extra_args_only_under_testing_flag(xdg, monkeypatch):
+    monkeypatch.setenv('LYNX_RIGD_EXTRA_ARGS', '--replay-pcap /x.pcap')
+    c = RigdClient(Settings())
+    assert '--replay-pcap' in c.command('preview')
+    monkeypatch.delenv('LYNX_TESTING')
+    assert '--replay-pcap' not in c.command('preview')
+    c.close()
+
+
+def test_stuck_rigd_reads_not_responding(qapp, win, monkeypatch):
+    from lynx_recorder.live import rigd_client
+
+    monkeypatch.setattr(rigd_client, 'RESPONSE_S', 1.5)
+    win.rigd.start('preview')
+    wait_until(qapp, lambda: win.rigd.view()['state'] == 'running')
+    pid = win.rigd.pid
+    os.kill(pid, signal.SIGSTOP)  # alive, but its status file stops being rewritten
+    try:
+        wait_until(qapp, lambda: win.rigd.view()['message'] == 'rigd not responding', 10)
+        assert 'NOT RESPONDING' in live(win).alert.text() and 'NOT RESPONDING' in win.status.text()
+    finally:
+        os.kill(pid, signal.SIGCONT)
+    wait_until(qapp, lambda: win.rigd.view()['message'] == '')
+
+
+def test_autostart_setting_and_menu(qapp, xdg):
+    s = Settings()
+    assert s.autostart_preview is True
+    s.autostart_preview = False
+    assert Settings().autostart_preview is False
+
+
+def test_instance_lock(qapp, xdg):
+    from lynx_recorder.__main__ import instance_lock
+
+    first = instance_lock()
+    assert first is not None and instance_lock() is None  # a second app finds the lock held
+    first.unlock()
+    assert instance_lock() is not None
+
+
+def test_tap_error_reaches_the_alert(qapp, xdg, replay):
+    w = MainWindow(Settings())
+    try:
+        w.tap.error = 'live view unavailable: x'
+        w.rigd.changed.emit(w.rigd.view())
+        assert 'LIVE VIEW UNAVAILABLE' in live(w).alert.text()
+    finally:
+        w.close()

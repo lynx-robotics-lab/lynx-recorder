@@ -52,6 +52,15 @@ class Settings:
     host_ip = property(lambda s: s._get('sensors/host_ip'), lambda s, v: s._set('sensors/host_ip', v))
 
     @property
+    def autostart_preview(self):
+        """Start the live preview when the app opens (default on)."""
+        return str(self.q.value('live/autostart', True)).lower() != 'false'
+
+    @autostart_preview.setter
+    def autostart_preview(self, v):
+        self._set('live/autostart', bool(v))
+
+    @property
     def rigd_path(self):
         """`$LYNX_RIGD`, else the saved path, else the repo's release build."""
         return os.environ.get('LYNX_RIGD') or self.q.value('rigd_path') or str(REPO / 'core/target/release/rigd')

@@ -12,12 +12,15 @@ import shlex
 import signal
 import subprocess
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
 from ..settings import runtime_dir
 
+RESPONSE_S = 5  # a `running` status file not rewritten for this long (rigd writes it every second) means rigd is stuck
+SEP = '=== rigd launch'
 STOP_WAIT_S = 10  # a stop that takes longer is reported, never forced (a kill could cut a session short)
 EXIT_MESSAGES = {2: 'port busy', 3: 'disk full', 4: 'sensor not found'}
 
@@ -30,6 +33,13 @@ def alive(pid):
     except (OSError, IndexError):
         return False
     return comm == 'rigd' and state != 'Z'
+
+
+def pid_of(path):
+    try:
+        return int(Path(path).read_text().strip())
+    except (OSError, ValueError):
+        return None
 
 
 def read_json(path):
@@ -55,7 +65,7 @@ class RigdClient(QObject):
         rt = self.rt = runtime_dir()
         self.sock, self.status_file, self.pid_file, self.log = (rt / n for n in ('tap.sock', 'status.json', 'rigd.pid', 'rigd.log'))
         self.pid = self.proc = self.pending = self.stop_t = None
-        self.mode, self.message, self.detail, self.last = None, '', '', None
+        self.mode, self.message, self.detail, self.last, self.unresponsive = None, '', '', None, False
         self._adopt()
         self.timer = QTimer(self, interval=interval, timeout=self.poll)
         self.timer.start()
@@ -65,9 +75,8 @@ class RigdClient(QObject):
     def _adopt(self):
         """A rigd left running by an earlier UI (or one still starting): its pid file, else its status file."""
         st = read_json(self.status_file) or {}
-        try:
-            pid = int(self.pid_file.read_text().strip())
-        except (OSError, ValueError):
+        pid = pid_of(self.pid_file)
+        if not (isinstance(pid, int) and alive(pid)):  # a stale pid file must not hide a rigd that is still starting
             pid = st.get('pid')
         if isinstance(pid, int) and alive(pid):
             self.pid = pid
@@ -82,6 +91,11 @@ class RigdClient(QObject):
     def _read(self):
         st = read_json(self.status_file)
         self.last = st if st and st.get('pid') == self.pid else None
+        try:
+            age = time.time() - self.status_file.stat().st_mtime
+        except OSError:
+            age = 0
+        self.unresponsive = bool(self.last and self.last.get('state') == 'running' and age > RESPONSE_S)
 
     def view(self):
         raw = self.last or {}
@@ -91,7 +105,7 @@ class RigdClient(QObject):
             state = 'stopping'
         else:
             state = 'running' if raw.get('state') == 'running' else 'starting'
-        return {'state': state, 'mode': self.mode if self.pid else None, 'raw': raw, 'message': self.message,
+        return {'state': state, 'mode': self.mode if self.pid else None, 'raw': raw, 'message': self.message or ('rigd not responding' if self.unresponsive else ''),
                 'detail': self.detail, 'pid': self.pid, 'session_dir': raw.get('session_dir')}
 
     # ---------------------------------------------------------------- actions
@@ -102,12 +116,12 @@ class RigdClient(QObject):
             cmd += ['--root', s.recordings_root, '--name', safe_name(name or '')]
         cmd += ['--tap', str(self.sock), '--status-file', str(self.status_file), '--pid-file', str(self.pid_file),
                 '--hesai-ip', s.hesai_ip, '--livox-ip', s.livox_ip, '--host-ip', s.host_ip]
-        return cmd + shlex.split(os.environ.get('LYNX_RIGD_EXTRA_ARGS', ''))  # test hook (replay a pcap)
+        return cmd + shlex.split(os.environ.get('LYNX_RIGD_EXTRA_ARGS', '') if os.environ.get('LYNX_TESTING') == '1' else '')  # test hook (replay a pcap), honoured only under LYNX_TESTING=1
 
     def start(self, mode, name=None):
         """Run `mode` ('preview' or 'record'): stops whatever runs now first (async) and then starts it."""
         if self.pid is not None:
-            if self.mode == mode and mode == 'preview':
+            if self.mode == mode and mode in ('preview', 'record'):  # already there (a second Record must not restart it)
                 return
             self.pending = (mode, name)
             self._signal_stop()
@@ -139,10 +153,14 @@ class RigdClient(QObject):
 
     def _launch(self, mode, name):
         self.message = self.detail = ''
-        for f in (self.pid_file, self.status_file):  # a stale `failed` status must not read as this run's
-            f.unlink(missing_ok=True)
+        # a stale `failed` status must not read as this run's, but files naming a live rigd stay
+        for f, pid in ((self.pid_file, pid_of(self.pid_file)), (self.status_file, (read_json(self.status_file) or {}).get('pid'))):
+            if not (isinstance(pid, int) and alive(pid)):
+                f.unlink(missing_ok=True)
         try:
-            with open(self.log, 'wb') as log:
+            with open(self.log, 'ab') as log:
+                log.write(f"{SEP} {datetime.now(timezone.utc).isoformat(timespec='seconds')} ===\n".encode())
+                log.flush()
                 self.proc = subprocess.Popen(self.command(mode, name), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                              stderr=log, start_new_session=True)
         except OSError as e:
@@ -172,7 +190,9 @@ class RigdClient(QObject):
 
     def _log_tail(self):
         try:
-            return '; '.join(self.log.read_text(errors='replace').strip().splitlines()[-3:])
+            lines = self.log.read_text(errors='replace').splitlines()
+            last = max((i for i, l in enumerate(lines) if l.startswith(SEP)), default=-1)  # this launch's lines only
+            return '; '.join(lines[last + 1:][-3:])
         except OSError:
             return ''
 

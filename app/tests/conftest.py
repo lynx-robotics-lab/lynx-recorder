@@ -1,9 +1,11 @@
 """Shared fixtures: small synthetic sessions built by core/rig-tools/examples/mini_session.rs."""
+import os
 import pathlib
 import subprocess
 
 import pytest
 
+os.environ["LYNX_TESTING"] = "1"  # honours LYNX_RIGD_EXTRA_ARGS (the --replay-pcap hook)
 CORE = pathlib.Path(__file__).resolve().parents[2] / "core"
 
 

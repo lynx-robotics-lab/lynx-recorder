@@ -159,6 +159,10 @@ class MainWindow(QMainWindow):
         m = QMenu(self)
         m.addAction(f'RECORDINGS   {self.settings.recordings_root}').setEnabled(False)
         m.addAction('Change recordings folder…').triggered.connect(self.pick_root)
+        auto = m.addAction('Start live preview when the app opens')
+        auto.setCheckable(True)
+        auto.setChecked(self.settings.autostart_preview)
+        auto.toggled.connect(lambda on: setattr(self.settings, 'autostart_preview', on))
         m.exec(anchor.mapToGlobal(anchor.rect().bottomLeft()))
         m.deleteLater()
 

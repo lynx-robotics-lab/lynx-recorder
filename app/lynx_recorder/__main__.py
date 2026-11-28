@@ -8,14 +8,14 @@ import argparse
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QPoint
+from PySide6.QtCore import QLockFile, QPoint
 from PySide6.QtGui import QPainter
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMessageBox
 
 from . import calibration, fonts
 from .main_window import TABS, MainWindow
-from .settings import APP, ORG, Settings
+from .settings import APP, ORG, Settings, runtime_dir
 from .viewport import grab_with_children
 
 
@@ -46,6 +46,13 @@ def shots(app, win, out):
     win.build(first)
 
 
+def instance_lock():
+    """A held QLockFile in the runtime dir, or None when another Lynx Recorder already runs."""
+    lock = QLockFile(str(runtime_dir() / 'app.lock'))
+    lock.setStaleLockTime(0)  # never expire a live holder's lock; a dead holder's is detected by its pid
+    return lock if lock.tryLock(0) else None
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog='lynx-recorder')
     ap.add_argument('--shots', type=Path, metavar='DIR', help='render every tab in both modes to PNG and exit')
@@ -54,10 +61,14 @@ def main(argv=None):
     app.setOrganizationName(ORG)
     app.setApplicationName(APP)
     fonts.load()
+    lock = instance_lock()  # held until exit
+    if lock is None and not args.shots:
+        QMessageBox.warning(None, 'Lynx Recorder', 'Lynx Recorder is already running')
+        return 1
     calibration.load_latest()  # first run: import hesai_livox's extrinsic, so rigd records it from the start
     win = MainWindow(Settings())
     win.show()
-    if not args.shots and win.rigd.view()['state'] == 'idle':
+    if not args.shots and win.settings.autostart_preview and win.rigd.view()['state'] == 'idle':
         win.rigd.start('preview')  # an adopted rigd (a recording that outlived the last UI) is left as it is
     if args.shots:
         shots(app, win, args.shots)

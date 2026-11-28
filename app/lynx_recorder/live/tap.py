@@ -5,7 +5,9 @@ Two stages, so a slow decode never makes rigd drop packets (the kernel queue hol
   2. a 100 ms GUI timer that hands what has queued up to one worker job, which feeds `rigpy.LiveAssembler`, fuses the
      newest Hesai and Livox frames and packs them, and emits at most one frame per tick (10 Hz) with the IMU samples.
 """
+import logging
 import socket
+import sys
 import threading
 import time
 from collections import deque
@@ -120,7 +122,8 @@ class Tap(QObject):
         self.pool.setMaxThreadCount(1)
         self.extrinsic, self.source, self.colors = None, FUSED, {}
         self.corr_path, self.pid, self.busy, self.error = None, None, False, None
-        self.sock = self.thread = None
+        self.sock = self.thread = self.switch = None
+        self.lost = 0  # datagrams the deque dropped because the worker fell behind
         self.stop_ev = threading.Event()
         self.timer = QTimer(self, interval=interval, timeout=self.tick)
         self._done.connect(self._on_done)
@@ -132,6 +135,8 @@ class Tap(QObject):
         except OSError as e:
             self.error = f'live view unavailable: {e}'
             return
+        self.switch = sys.getswitchinterval()
+        sys.setswitchinterval(0.001)  # the drain thread gets the GIL back within 1 ms, not 5 ms, when the GUI is busy
         self.thread = threading.Thread(target=self._drain, args=(self.sock,), name='tap-drain', daemon=True)
         self.thread.start()
         self.timer.start()
@@ -155,9 +160,16 @@ class Tap(QObject):
         # ponytail: no decoding here on purpose (rigd drops what this loop does not take within ~25 ms); upgrade to
         # recvmmsg if the GIL ever makes tap_dropped grow with a busy GUI.
         q, stop = self.q, self.stop_ev
+        buf = bytearray(65535)
+        view = memoryview(buf)
         while not stop.is_set():
             try:
-                q.append(sock.recv(65535))
+                n = sock.recv_into(buf)
+                if len(q) == q.maxlen:  # the append below pushes the oldest datagram out
+                    self.lost += 1
+                    if self.lost % 1000 == 1:
+                        logging.warning('tap queue full: %d datagrams dropped so far (processing is behind)', self.lost)
+                q.append(bytes(view[:n]))
             except socket.timeout:
                 continue
             except OSError:
@@ -172,6 +184,9 @@ class Tap(QObject):
             self.sock.close()
             self.path.unlink(missing_ok=True)
         self.sock = self.thread = None
+        if self.switch:
+            sys.setswitchinterval(self.switch)
+            self.switch = None
 
     def on_status(self, view):
         """From RigdClient.changed: where the Hesai correction is, and which rigd run this is."""

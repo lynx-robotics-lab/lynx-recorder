@@ -295,8 +295,9 @@ class LiveScreen(QWidget):
         self.sensors_btn.setVisible(not rec)
         self.sensors_btn.setEnabled(not busy)
         self.sensors_btn.setText('Stop sensors' if mode == 'preview' else 'Start preview')
-        self.alert.setVisible(bool(v['message']))
-        self.alert.setText(v['message'].upper())
+        msg = v['message'] or self.tap.error or ''
+        self.alert.setVisible(bool(msg))
+        self.alert.setText(msg.upper())
         tint(self.alert, 'rec')
 
         self.header(v)
@@ -306,7 +307,7 @@ class LiveScreen(QWidget):
         """Window header status and footer rates."""
         w, state, raw = self.win, v['state'], v['raw']
         red = [t for lvl, t in self.hl.values() if lvl == 'red']
-        if state == 'failed':
+        if state == 'failed' or (v['message'] and state == 'running'):
             text, col = v['message'].upper(), 'rec'
         elif state == 'idle':
             text, col = 'NO SENSORS RUNNING', None
