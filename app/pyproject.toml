@@ -20,4 +20,4 @@ lynx-recorder = "lynx_recorder.__main__:main"
 include = ["lynx_recorder*"]
 
 [tool.setuptools.package-data]
-lynx_recorder = ["assets/fonts/*.ttf", "assets/icons/*.svg"]
+lynx_recorder = ["assets/fonts/*.ttf", "assets/icons/*.svg", "assets/*.svg"]

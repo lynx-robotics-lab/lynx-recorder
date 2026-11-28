@@ -4,7 +4,7 @@ import shutil
 from pathlib import Path
 
 from PySide6.QtCore import QTimer, QUrl
-from PySide6.QtGui import QColor, QDesktopServices, QPixmap
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QFileDialog, QHBoxLayout, QLabel, QMainWindow, QMenu,
                                QMessageBox, QPushButton, QStackedWidget, QVBoxLayout, QWidget)
 
@@ -19,7 +19,7 @@ from .replay.screen import ReplayScreen
 from .system.helper import Ptp
 from .sync.screen import SyncScreen
 from .theme import T
-from .icons import icon
+from .icons import brand_pixmap, icon
 from .widgets import H, L, fbtn, ibtn, panel
 
 
@@ -86,9 +86,7 @@ class MainWindow(QMainWindow):
         hd.setObjectName('header')
         hd.setFixedHeight(56)
         mark = QLabel()
-        pm = QPixmap(14, 14)
-        pm.fill(QColor(T['acc_fill']))
-        mark.setPixmap(pm)
+        mark.setPixmap(brand_pixmap(22))
         modes = QWidget()
         mh = QHBoxLayout(modes)
         mh.setContentsMargins(0, 0, 0, 0)

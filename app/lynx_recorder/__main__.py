@@ -26,6 +26,7 @@ from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from . import calibration, fonts
+from .icons import app_icon
 from .main_window import TABS, MainWindow
 from .settings import APP, ORG, REPO, Settings, runtime_dir
 from .viewport import grab_with_children
@@ -155,6 +156,7 @@ def main(argv=None):
     app = QApplication([sys.argv[0], *qt_args])
     app.setOrganizationName(ORG)
     app.setApplicationName(APP)
+    app.setWindowIcon(app_icon())
     fonts.load()
     lock = instance_lock()  # held until exit
     if lock is None and not args.shots:

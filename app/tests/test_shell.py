@@ -2,7 +2,7 @@
 import configparser
 
 from PySide6.QtCore import QEvent, QTimer
-from PySide6.QtWidgets import QApplication, QButtonGroup, QMenu, QPushButton
+from PySide6.QtWidgets import QApplication, QButtonGroup, QLabel, QMenu, QPushButton
 
 from lynx_recorder import theme
 from lynx_recorder.main_window import MainWindow
@@ -207,3 +207,16 @@ def test_widget_helpers_smoke(qapp):
     polyline(p, [0, 19], [10, 10])
     p.end()
     assert img.pixelColor(10, 10) == QColor('#ffffff')
+
+
+def test_brand_icon_renders_and_matches_the_brand_master(qapp, xdg):
+    from lynx_recorder.icons import BRAND, app_icon, brand_pixmap
+    from lynx_recorder.settings import REPO
+    master = REPO / 'docs/brand/lynx-recorder-icon.svg'
+    assert not master.exists() or master.read_bytes() == BRAND.read_bytes()  # the packaged copy is not stale
+    img = brand_pixmap(22).toImage()
+    assert img.width() == 44 and img.pixelColor(22, 4).alpha() == 255 and img.pixelColor(0, 0).alpha() == 0  # violet tile, rounded corner
+    assert len(app_icon().availableSizes()) == 7
+    win = MainWindow(Settings())
+    assert any(l.pixmap() and not l.pixmap().isNull() and l.pixmap().width() == 22 for l in win.findChildren(QLabel))
+    win.close()
