@@ -8,5 +8,9 @@ Type=simple
 ExecStart=/usr/sbin/ptp4l -f /etc/linuxptp/lynx-ptp4l.conf -i %i
 Restart=on-failure
 RestartSec=2
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=full
+CapabilityBoundingSet=CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SYS_TIME CAP_NET_ADMIN
 
 # Deliberately no [Install] section: started by the app via lynx-rig-helper, never at boot.

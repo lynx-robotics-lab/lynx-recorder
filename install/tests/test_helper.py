@@ -16,10 +16,17 @@ def h(monkeypatch, tmp_path):
     mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("righelper", loader))
     loader.exec_module(mod)
     net = tmp_path / "net"
-    for n in ("enp5s0", "lo"):
-        (net / n).mkdir(parents=True)
+    (net / "enp5s0" / "device").mkdir(parents=True)  # physical
+    (net / "lo").mkdir()
+    (net / "br0").mkdir()  # virtual: no "device"
     monkeypatch.setattr(mod, "SYS_NET", str(net))
     monkeypatch.setattr(mod, "SYSCTL_CONF", str(tmp_path / "90.conf"))
+    monkeypatch.setattr(mod, "SYSCTL_LOCK", str(tmp_path / "lock"))
+    monkeypatch.setattr(mod, "RIG_NIC_FILE", str(tmp_path / "rig-nic"))
+    monkeypatch.setattr(mod, "ROOT_UID", os.getuid())  # tests can't chown to root
+    monkeypatch.setattr(os, "fchown", lambda fd, u, g: mod.chowns.append((u, g)))
+    mod.chowns = []
+    old_umask = os.umask(0o022)
     mod.calls = []
     mod.replies = {}
 
@@ -28,7 +35,8 @@ def h(monkeypatch, tmp_path):
         return mod.replies.get(tuple(argv[:3]), (0, ""))
 
     monkeypatch.setattr(mod, "run", fake)
-    return mod
+    yield mod
+    os.umask(old_umask)
 
 
 def go(h, capsys, *a):
@@ -36,7 +44,7 @@ def go(h, capsys, *a):
     return rc, json.loads(capsys.readouterr().out)
 
 
-@pytest.mark.parametrize("nic", ["enp5s0;rm", "nope", "..", ".", "a" * 16, "$(id)", "enp5s0 x", ""])
+@pytest.mark.parametrize("nic", ["enp5s0;rm", "nope", "..", ".", "a" * 16, "$(id)", "enp5s0 x", "", "lo", "br0", "-enp5s0", "enp5s0\n", "../net/enp5s0"])
 def test_bad_nic(h, capsys, nic):
     for args in (("ptp", "start", nic), ("net", "ensure", nic, "192.168.1.100/24")):
         rc, out = go(h, capsys, *args)
@@ -46,13 +54,14 @@ def test_bad_nic(h, capsys, nic):
 
 @pytest.mark.parametrize("ip", ["8.8.8.8/24", "192.169.1.1/24", "172.32.0.1/16", "192.168.1.100", "192.168.1.100/33",
                                 "192.168.1.100/255.255.255.0", "192.168.1.100/24;id", "192.168.001.100/24", "127.0.0.1/8",
-                                "192.168.1.1/31", "::1/64"])
+                                "192.168.1.1/31", "::1/64", "172.16.0.1/8", "192.168.1.1/8", "10.0.0.0/8", "192.168.1.0/24",
+                                "192.168.1.255/24", "192.168.1.100/24\n", "172.16.0.1/11"])
 def test_bad_ip(h, capsys, ip):
     rc, out = go(h, capsys, "net", "ensure", "enp5s0", ip)
     assert rc == 1 and not out["ok"] and h.calls == []
 
 
-@pytest.mark.parametrize("n", ["0", "-1", "536870913", "99999999999", "1e6", "16 ", "abc", ""])
+@pytest.mark.parametrize("n", ["0", "-1", "212991", "536870913", "99999999999", "1e6", "16 ", "abc", ""])
 def test_bad_rmem(h, capsys, n):
     rc, out = go(h, capsys, "sysctl", "rmem", n)
     assert rc == 1 and not out["ok"] and h.calls == []
@@ -119,6 +128,66 @@ def test_sysctl_rmem(h, capsys):
     assert Path(h.SYSCTL_CONF).read_text() == "net.core.rmem_max = 16777216\n"
     assert h.calls == [["/usr/sbin/sysctl", "-w", "net.core.rmem_max=16777216"]]
     assert go(h, capsys, "sysctl", "rmem", str(512 * 1024 * 1024))[0] == 0
+    assert go(h, capsys, "sysctl", "rmem", "212992")[0] == 0
+    assert h.chowns[0] == (0, 0)
+
+
+def test_good_private_ranges(h, capsys):
+    h.replies[("/usr/bin/nmcli", "-g", "GENERAL.CON-UUID")] = (0, UUID + "\n")
+    for ip in ("10.1.2.3/8", "172.16.0.5/12", "172.31.0.5/16", "192.168.1.100/24"):
+        assert go(h, capsys, "net", "ensure", "enp5s0", ip)[0] == 0
+
+
+def test_sysctl_umask_and_mode(h, capsys):
+    os.umask(0)  # hostile caller umask
+    assert go(h, capsys, "sysctl", "rmem", "16777216")[0] == 0
+    assert os.umask(0o022) == 0o022  # main reset it
+    assert (os.stat(h.SYSCTL_CONF).st_mode & 0o777) == 0o644
+    assert not [f for f in os.listdir(os.path.dirname(h.SYSCTL_CONF)) if f.endswith(".tmp")]
+
+
+def test_sysctl_failure_writes_nothing(h, capsys):
+    h.replies[("/usr/sbin/sysctl", "-w", "net.core.rmem_max=16777216")] = (255, "")
+    rc, out = go(h, capsys, "sysctl", "rmem", "16777216")
+    assert rc == 1 and not out["ok"] and not os.path.exists(h.SYSCTL_CONF)
+
+
+def test_sysctl_tmp_symlink_not_followed(h, capsys, tmp_path):
+    victim = tmp_path / "victim"
+    victim.write_text("keep")
+    os.symlink(victim, "%s.%d.tmp" % (h.SYSCTL_CONF, os.getpid()))  # attacker-planted
+    os.symlink(victim, h.SYSCTL_CONF + ".99999.tmp")  # stale from another pid
+    assert go(h, capsys, "sysctl", "rmem", "16777216")[0] == 0
+    assert victim.read_text() == "keep"
+    assert Path(h.SYSCTL_CONF).read_text() == "net.core.rmem_max = 16777216\n"
+    assert not os.path.islink(h.SYSCTL_CONF) and not os.path.exists(h.SYSCTL_CONF + ".99999.tmp")
+
+
+def test_sysctl_write_error_is_json(h, capsys, monkeypatch):
+    monkeypatch.setattr(h, "SYSCTL_CONF", "/nonexistent-dir/x.conf")
+    rc, out = go(h, capsys, "sysctl", "rmem", "16777216")
+    assert rc == 1 and not out["ok"]
+
+
+def test_unexpected_exception_is_json(h, capsys, monkeypatch):
+    def boom(*a):
+        raise RuntimeError("kaboom")
+    monkeypatch.setattr(h, "dispatch", boom)
+    rc, out = go(h, capsys, "ptp", "status", "enp5s0")
+    assert rc == 1 and not out["ok"] and "kaboom" in out["detail"]
+
+
+def test_pinned_nic(h, capsys):
+    pin = Path(h.RIG_NIC_FILE)
+    pin.write_text("eth9\n")
+    assert go(h, capsys, "ptp", "start", "enp5s0")[0] == 1 and h.calls == []
+    pin.write_text("enp5s0\n")
+    assert go(h, capsys, "ptp", "start", "enp5s0")[0] == 0
+    pin.chmod(0o666)  # writable by others: untrusted
+    assert go(h, capsys, "ptp", "start", "enp5s0")[0] == 1
+    pin.chmod(0o644)
+    h.ROOT_UID = os.getuid() + 1  # not root-owned
+    assert go(h, capsys, "ptp", "start", "enp5s0")[0] == 1
 
 
 def test_static_files():
@@ -127,3 +196,10 @@ def test_static_files():
     assert "time_stamping\t\tsoftware" in conf and "hardware" not in conf.replace("# ", "").split("time_stamping")[1][:20]
     svc = (root / "systemd/lynx-ptp4l@.service").read_text()
     assert "ExecStart=/usr/sbin/ptp4l -f /etc/linuxptp/lynx-ptp4l.conf -i %i" in svc and "[Install]" not in svc.replace("no [Install]", "")
+    for k in ("NoNewPrivileges=yes", "ProtectHome=yes", "ProtectSystem=full",
+              "CapabilityBoundingSet=CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SYS_TIME CAP_NET_ADMIN"):
+        assert k in svc.splitlines()
+    pkla = (root / "polkit/49-lynx-recorder.pkla").read_text().splitlines()
+    for k in ("Identity=unix-group:lynx-recorder", "Action=com.lynxrobotics.recorder.helper",
+              "ResultActive=yes", "ResultInactive=no", "ResultAny=no"):
+        assert k in pkla

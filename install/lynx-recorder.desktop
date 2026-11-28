@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Lynx Recorder
+Comment=Record, replay and calibrate the Hesai + Livox lidar rig
+Exec=/usr/local/bin/lynx-recorder
+Icon=lynx-recorder
+Terminal=false
+Categories=Science;Utility;
+StartupWMClass=lynx-recorder

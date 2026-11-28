@@ -1,0 +1,6 @@
+#!/bin/sh
+# Lynx Recorder launcher (installed as /usr/local/bin/lynx-recorder).
+P=/opt/lynx-recorder
+export LYNX_RIGD="${LYNX_RIGD:-$P/bin/rigd}"
+export PATH="$P/bin:$PATH"
+exec "$P/venv/bin/python" -m lynx_recorder "$@"

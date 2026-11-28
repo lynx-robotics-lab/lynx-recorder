@@ -1,0 +1,7 @@
+# polkit 0.105 (Ubuntu 22.04) ignores JS .rules; install to /etc/polkit-1/localauthority/50-local.d/
+[Lynx Recorder rig helper]
+Identity=unix-group:lynx-recorder
+Action=com.lynxrobotics.recorder.helper
+ResultAny=no
+ResultInactive=no
+ResultActive=yes
