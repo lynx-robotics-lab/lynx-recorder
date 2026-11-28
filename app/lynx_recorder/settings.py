@@ -21,6 +21,14 @@ def config_dir() -> Path:
     return Path(QStandardPaths.writableLocation(QStandardPaths.GenericConfigLocation)) / 'lynx-recorder'
 
 
+def runtime_dir() -> Path:
+    """`$XDG_RUNTIME_DIR/lynx-recorder` (rigd status, pid and log files, the tap socket); created 0700."""
+    base = os.environ.get('XDG_RUNTIME_DIR') or f'/tmp/lynx-recorder-{os.getuid()}'
+    d = Path(base) / 'lynx-recorder'
+    d.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return d
+
+
 class Settings:
     def __init__(self):
         self.q = QSettings(str(config_dir() / 'settings.ini'), QSettings.IniFormat)

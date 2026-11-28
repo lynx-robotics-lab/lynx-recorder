@@ -57,6 +57,8 @@ def main(argv=None):
     calibration.load_latest()  # first run: import hesai_livox's extrinsic, so rigd records it from the start
     win = MainWindow(Settings())
     win.show()
+    if not args.shots and win.rigd.view()['state'] == 'idle':
+        win.rigd.start('preview')  # an adopted rigd (a recording that outlived the last UI) is left as it is
     if args.shots:
         shots(app, win, args.shots)
         win.close()

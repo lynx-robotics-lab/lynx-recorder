@@ -81,6 +81,7 @@ QPushButton#primary {{ background: {t['acc_fill']}; color: {t['on_acc']}; border
 QPushButton#primary:disabled {{ background: transparent; border-color: {t['line']}; }}
 QPushButton#rec {{ background: {t['void']}; border: 1px solid {t['edge']}; border-radius: 3px; padding: 13px; font-size: 14px; font-weight: 600; }}
 QPushButton#rec:hover {{ border-color: {t['rec']}; }}
+QPushButton#outline {{ padding: 7px 14px; }}
 QPushButton#ib {{ background: transparent; border: none; padding: 3px; }}
 QPushButton#mt {{ background: transparent; border: none; border-bottom: 1px solid transparent; border-radius: 0; color: {t['fg3']};
                  font-family: '{MONO}'; font-size: 11px; letter-spacing: 1px; padding: 3px 0; margin-right: 14px; }}

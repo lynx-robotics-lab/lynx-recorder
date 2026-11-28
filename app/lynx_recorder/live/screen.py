@@ -1,0 +1,379 @@
+"""Live & Record screen (docs/ui-spec/preview2.py page_live): live viewport and IMU strip on the left; sensor cards and the
+recording panel on the right. All numbers come from rigd's status or from frames the tap actually delivered."""
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+import numpy as np
+from PySide6.QtCore import QSize
+from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton, QVBoxLayout, QWidget
+
+from .. import calibration
+from ..icons import icon
+from ..replay.imu_strip import ImuStrip
+from ..replay.player import HESAI
+from ..replay.screen import timecode
+from ..theme import T
+from ..viewport import VERTEX, PointViewport
+from ..widgets import H, L, V, div, panel
+from .rigd_client import safe_name
+from .tap import IMU_WINDOW_NS
+
+DROPOUT_S = 1.0  # no data for longer than this is a dropout (rigd's own event threshold is 250 ms)
+STALE_STATUS_S = 3.0  # a status older than this is not "now": the gap is measured to the wall clock instead
+UNSYNCED_WARNING = 'Lidars are not synced yet; timestamps will be marked unsynced'
+
+
+# ---------------------------------------------------------------- pure helpers (tested directly)
+def growth(raw, prev):
+    """What grew between two consecutive status samples: `tap_dropped`, each sensor's `stalled_ns`, packets per second."""
+    out = {'tap': False, 'stalled': {}, 'pps': {}}
+    if not prev or not raw or raw.get('pid') != prev.get('pid'):
+        return out
+    out['tap'] = (raw.get('tap_dropped') or 0) > (prev.get('tap_dropped') or 0)
+    dt = (raw.get('t') or 0) - (prev.get('t') or 0)
+    for k in ('hesai', 'livox'):
+        a, b = raw.get(k), prev.get(k)
+        if a and b:
+            out['stalled'][k] = a.get('stalled_ns', 0) > b.get('stalled_ns', 0)
+            if dt > 0:
+                out['pps'][k] = max(0, a.get('packets', 0) - b.get('packets', 0)) / dt
+    return out
+
+
+def health(raw, grew, now):
+    """{'hesai'|'livox': (level, text)} with level 'off' (not running), 'ok', 'wait' or 'red'.
+
+    A dropout is no data for more than DROPOUT_S, measured at the status sample's own time (the wall clock when the
+    sample is itself stale, i.e. rigd stopped updating). Livox checks points and IMU separately.
+    """
+    t = raw.get('t') or 0
+    ref = t if 0 <= now - t < STALE_STATUS_S else now
+    out = {}
+    for k, streams in (('hesai', (('', 'last_rx_ns'),)), ('livox', (('POINTS ', 'points_last_rx_ns'), ('IMU ', 'imu_last_rx_ns')))):
+        s = raw.get(k)
+        if not s:
+            out[k] = ('off', '—')
+            continue
+        gaps = [(name, ref - s[f] / 1e9 if s.get(f) else None) for name, f in streams]
+        worst = max((g for _, g in gaps if g is not None), default=None)
+        if worst is not None and worst > DROPOUT_S:
+            name = next(n for n, g in gaps if g == worst)
+            out[k] = ('red', f'{name}NO DATA FOR {worst:.0f} S')
+        elif grew['stalled'].get(k):
+            out[k] = ('red', 'STALLED · WRITER BLOCKED')
+        elif any(g is None for _, g in gaps):
+            out[k] = ('wait', 'WAITING FOR DATA')
+        else:
+            out[k] = ('ok', '● LIVE')
+    return out
+
+
+def hesai_sync(s):
+    """(text, offset in µs or None, locked) from the Hesai status: the CGI offset rigd reports, nothing computed here."""
+    st = (s.get('sync') or {}).get('state')
+    off = (s.get('sync') or {}).get('offset_ns')
+    if off is None and s.get('last_ptp'):
+        off = s['last_ptp'][1]
+    text = {'ptp_locked': 'PTP LOCKED', 'unsynced': 'UNSYNCED'}.get(st, 'SYNC UNKNOWN')
+    return text, None if off is None else off / 1000, st == 'ptp_locked'
+
+
+def livox_sync(s):
+    """(text, synced): the Livox's sync *state* only; it has no offset we can measure."""
+    st = (s.get('sync') or {}).get('state')
+    return {'ptp_synced': 'SYNCED', 'ptp_locked': 'SYNCED', 'unsynced': 'UNSYNCED'}.get(st, 'UNKNOWN'), st in ('ptp_synced', 'ptp_locked')
+
+
+def all_synced(raw):
+    """Every running lidar is locked / synced (false with none running)."""
+    h, l = raw.get('hesai'), raw.get('livox')
+    return bool(h or l) and (not h or hesai_sync(h)[2]) and (not l or livox_sync(l)[1])
+
+
+def hms(seconds):
+    s = max(0, int(seconds))
+    return f'{s // 3600:02d}:{s // 60 % 60:02d}:{s % 60:02d}'
+
+
+def elapsed(raw, now=None):
+    try:
+        t0 = datetime.fromisoformat(raw['started_utc'].replace('Z', '+00:00')).timestamp()
+    except (KeyError, ValueError, AttributeError):
+        return 0
+    return (now or time.time()) - t0
+
+
+def human_bytes(n):
+    return f'{n / 1e9:.1f} GB' if n >= 1e9 else f'{n / 1e6:.0f} MB'
+
+
+def eta_text(s):
+    return None if s is None else f'~{s / 3600:.0f} H LEFT' if s >= 3600 else f'~{max(1, s / 60):.0f} MIN LEFT'
+
+
+def tilde(p):
+    p = str(p)
+    home = str(Path.home())
+    return '~' + p[len(home):] if p == home or p.startswith(home + '/') else p
+
+
+def ro(caption, big='num', color=None):
+    """(layout, value label, caption label): a big mono number over a small caption, both updatable."""
+    val, cap = L('—', big, color=color), L(caption, 'meta')
+    return V(val, cap, spacing=2), val, cap
+
+
+def tint(lab, token):
+    lab.setStyleSheet(f"color: {T[token]};" if token else '')
+
+
+class LiveScreen(QWidget):
+    def __init__(self, win):
+        super().__init__()
+        self.win, self.rigd, self.tap, self.settings = win, win.rigd, win.tap, win.settings
+        self.v, self.prev, self.grew, self.last = self.rigd.view(), None, growth({}, None), None
+        self.layers_uncal = False
+        self.view = PointViewport(sources=['Fused', 'Hesai', 'Livox'], source=self.tap.source)
+        self.view.colorChanged.connect(win.set_sensor_color)
+        self.view.sourceChanged.connect(lambda i: setattr(self.tap, 'source', i))
+        self.imu = ImuStrip(back_ns=IMU_WINDOW_NS, fwd_ns=0)
+        self.tap.colors = dict(self.view.colors)
+        self.tap.extrinsic = calibration.load_latest()
+
+        left = QWidget()
+        lv = QVBoxLayout(left)
+        lv.setContentsMargins(18, 18, 18, 18)
+        lv.setSpacing(1)
+        lv.addWidget(self.view, 1)
+        lv.addWidget(self.imu)
+        h = QHBoxLayout(self)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.setSpacing(0)
+        h.addWidget(left, 1)
+        h.addWidget(div(True))
+        h.addWidget(panel(self.right(), 360))
+
+        self.rigd.changed.connect(self.on_view)
+        self.tap.frame.connect(self.on_frame)
+        self.on_view(self.v)
+
+    # ---------------------------------------------------------------- layout
+    def right(self):
+        s = self.settings
+        self.sensors_btn = QPushButton('Start preview')
+        self.sensors_btn.setObjectName('outline')
+        self.sensors_btn.clicked.connect(self.toggle_preview)
+        self.alert = L('', 'meta', wrap=True)
+        self.alert.hide()
+
+        self.h_tag = L('—', 'meta')
+        (a, self.h_hz, _), (b, self.h_pps, _), (c, self.h_off, self.h_off_cap) = ro('HZ'), ro('PKT/S'), ro('PTP OFFSET')
+        self.h_state, self.h_lost = L('', 'meta'), L('', 'meta')
+        hesai = V(H(L('Hesai Pandar40P', 'h'), None, self.h_tag), L(f'{s.hesai_ip}   ·   UDP 2368', 'meta'), spacing=3)
+        hesai.addSpacing(10)
+        hesai.addLayout(H(a, None, b, c, spacing=18))
+        hesai.addLayout(H(self.h_state, None, self.h_lost))
+
+        self.l_tag = L('—', 'meta')
+        (a, self.l_hz, _), (b, self.l_imu, _), (c, self.l_sync, _) = ro('HZ'), ro('IMU HZ'), ro('SYNC')
+        self.l_lost = L('', 'meta')
+        livox = V(H(L('Livox Mid-360', 'h'), None, self.l_tag), L(f'{s.livox_ip}   ·   POINTS + IMU', 'meta'), spacing=3)
+        livox.addSpacing(10)
+        livox.addLayout(H(a, None, b, c, spacing=18))
+        livox.addLayout(H(self.l_lost, None))
+
+        self.name = QLineEdit(getattr(self.win, 'live_name', 'session'))
+        self.name.setPlaceholderText('session name')
+        self.name.textChanged.connect(self.name_changed)
+        self.path = L('', 'meta', wrap=True)
+        streams = V(spacing=6)
+        for n in ('Hesai raw packets', 'Livox points', 'Livox IMU'):
+            tick = QLabel()
+            tick.setPixmap(icon('check', T['acc_ink'], 14).pixmap(14, 14))
+            streams.addLayout(H(tick, L(n, 'body'), None, L('RECORDED', 'meta')))
+        self.sync_warn = L(UNSYNCED_WARNING, 'meta', wrap=True, color=T['warn'])
+        self.rec = QPushButton('  Record')
+        self.rec.setObjectName('rec')
+        self.rec.setIconSize(QSize(18, 18))
+        self.rec.clicked.connect(self.toggle_record)
+        (a, self.elapsed, _), (b, self.size, self.eta) = ro('ELAPSED'), ro('NOT RECORDING')
+        recording = V(L('Recording', 'h'), self.path, self.name, streams, self.sync_warn, self.rec, H(a, None, b), spacing=10)
+
+        more = QFrame()
+        more.setObjectName('tile')
+        more.setLayout(V(H(L('More sensors', 'h'), None, L('LATER BUILDS', 'meta')),
+                         L('GPS + PPS   ·   stereo / depth camera', 'meta'), spacing=4, margins=(14, 12, 14, 12)))
+        more.setEnabled(False)
+        return V(self.sensors_btn, self.alert, hesai, div(), livox, div(), recording, None, more, spacing=18)
+
+    # ---------------------------------------------------------------- actions
+    def name_changed(self, text):
+        self.win.live_name = text
+        self.refresh_path()
+
+    def refresh_path(self):
+        if self.v['mode'] == 'record' and self.v['session_dir']:
+            self.path.setText(f"Saving to {tilde(self.v['session_dir'])}")
+        else:
+            stamp = datetime.now(timezone.utc).strftime('%Y-%m-%d_%H-%M-%S')
+            self.path.setText(f"Saved to {tilde(Path(self.settings.recordings_root) / f'{stamp}_{safe_name(self.name.text())}')}")
+
+    def toggle_preview(self):
+        if self.v['mode'] == 'preview':
+            self.rigd.stop(False)
+        else:
+            self.rigd.start('preview')
+
+    def toggle_record(self):
+        if self.v['mode'] == 'record':
+            self.rigd.stop()
+        else:
+            self.rigd.start('record', self.name.text())
+
+    # ---------------------------------------------------------------- state
+    def on_view(self, v):
+        """rigd's status (every 500 ms and on every action)."""
+        self.v, raw = v, v['raw']
+        if raw.get('t') and (not self.prev or raw['t'] != self.prev.get('t')):  # a new 1 Hz sample
+            self.grew, self.prev = growth(raw, self.prev), raw
+        elif not raw:
+            self.prev, self.grew = None, growth({}, None)
+        self.hl = health(raw, self.grew, time.time())
+        state, mode = v['state'], v['mode']
+        rec = mode == 'record'
+        busy = state in ('starting', 'stopping')
+        run = state == 'running'
+
+        # sensor cards
+        for k, tag in (('hesai', self.h_tag), ('livox', self.l_tag)):
+            lvl, text = self.hl[k]
+            tag.setText(text if run else '—')
+            tint(tag, {'red': 'rec', 'ok': 'acc_ink', 'wait': 'warn'}.get(lvl) if run else None)
+        pps = self.grew['pps']
+        hs, ls = raw.get('hesai'), raw.get('livox')
+        self.h_pps.setText(f"{pps['hesai']:.0f}" if 'hesai' in pps else '—')
+        if hs:
+            text, off, locked = hesai_sync(hs)
+            self.h_state.setText(text)
+            tint(self.h_state, 'acc_ink' if locked else 'warn')
+            self.h_off.setText('—' if off is None else f'{off:+.2f}')
+            self.h_off_cap.setText('µS PTP' if off is not None else 'PTP OFFSET')
+            self.h_lost.setText(f"LOST {hs['lost']:,} ({'EXACT' if hs.get('loss_exact') else 'ESTIMATED'})")
+        else:
+            self.h_state.setText('')
+            self.h_off.setText('—')
+            self.h_lost.setText('')
+        if ls:
+            text, synced = livox_sync(ls)
+            self.l_sync.setText(text)
+            self.l_sync.setStyleSheet(f"font-size: 18px; color: {T['acc_ink' if synced else 'warn']};")
+            self.l_lost.setText(f"LOST {ls['lost']:,} ({'EXACT' if ls.get('loss_exact') else 'ESTIMATED'})")
+        else:
+            self.l_sync.setText('—')
+            self.l_sync.setStyleSheet('')
+            self.l_lost.setText('')
+        if not run:
+            self.h_pps.setText('—')
+
+        # recording panel
+        self.name.setEnabled(not rec and not busy)
+        self.rec.setIcon(icon('circle-dot', T['rec'], 18, fill=T['rec']))
+        self.rec.setText('  Stop recording' if rec else '  Record')
+        self.rec.setEnabled(not busy)
+        self.sync_warn.setVisible(not rec and not all_synced(raw))
+        self.elapsed.setText(hms(elapsed(raw)) if rec and run else '00:00:00')
+        if rec and run:
+            self.size.setText(human_bytes(raw.get('bytes') or 0))
+            self.eta.setText(eta_text(raw.get('eta_full_s')) or 'WRITTEN')
+        else:
+            self.size.setText('—')
+            self.eta.setText('NOT RECORDING')
+        self.refresh_path()
+
+        # top of the column: start / stop preview, and why rigd failed
+        self.sensors_btn.setVisible(not rec)
+        self.sensors_btn.setEnabled(not busy)
+        self.sensors_btn.setText('Stop sensors' if mode == 'preview' else 'Start preview')
+        self.alert.setVisible(bool(v['message']))
+        self.alert.setText(v['message'].upper())
+        tint(self.alert, 'rec')
+
+        self.header(v)
+        self.refresh_view()
+
+    def header(self, v):
+        """Window header status and footer rates."""
+        w, state, raw = self.win, v['state'], v['raw']
+        red = [t for lvl, t in self.hl.values() if lvl == 'red']
+        if state == 'failed':
+            text, col = v['message'].upper(), 'rec'
+        elif state == 'idle':
+            text, col = 'NO SENSORS RUNNING', None
+        elif state != 'running':
+            text, col = 'STARTING SENSORS…' if state == 'starting' else 'STOPPING…', None
+        elif v['mode'] == 'record':
+            text, col = f'● RECORDING · {hms(elapsed(raw))}' + ('  ·  DATA DROPOUT' if red else ''), 'rec' if red else None
+        else:
+            n = sum(1 for lvl, _ in self.hl.values() if lvl != 'off')
+            sync = 'PTP LOCKED' if all_synced(raw) else 'NOT SYNCED'
+            text = (f'{n} SENSORS LIVE  ·  {sync}  ·  READY TO RECORD') if not red else 'PREVIEW  ·  DATA DROPOUT'
+            col = 'rec' if red else None
+        if getattr(w, 'status', None):
+            w.status.setText(text)
+            tint(w.status, col)
+        if getattr(w, 'rates', None):
+            hz = self.last['hz'] if self.last else {}
+            lost = sum((raw.get(k) or {}).get('lost', 0) for k in ('hesai', 'livox'))
+            f = lambda k: f"{hz[k]:.1f}" if k in hz and v['state'] == 'running' else '—'
+            w.rates.setText(f"HESAI {f('hes')} HZ   |   LIVOX {f('liv')} HZ   |   IMU {hz.get('imu', 0):.0f} HZ   |   "
+                            f"{lost:,} PACKETS LOST" if hz and v['state'] == 'running' else
+                            'HESAI — HZ   |   LIVOX — HZ   |   IMU — HZ   |   — PACKETS LOST')
+
+    def refresh_view(self):
+        """The viewport's tag and readout, from rigd's state and the newest frame."""
+        v, raw, view = self.v, self.v['raw'], self.view
+        if v['state'] != 'running':
+            view.set_readout('—', {'starting': 'STARTING SENSORS', 'stopping': 'STOPPING', 'failed': 'SENSORS NOT RUNNING'}
+                             .get(v['state'], 'NO SENSORS RUNNING'), 'warn' if v['state'] == 'failed' else 'fg3')
+            view.tag = None
+            if self.last is not None:
+                self.last = None
+                view.set_layers([], np.empty(0, VERTEX))
+                self.imu.set_data(None, 0)
+            return
+        reds = [(k, t) for k, (lvl, t) in self.hl.items() if lvl == 'red']
+        no_corr = raw.get('hesai') and self.last and self.last['no_correction'] and self.tap.source != 2
+        if reds:
+            view.set_tag(' · '.join(k.upper() for k, _ in reds), reds[0][1], 'rec')
+        elif no_corr:
+            view.set_tag('HESAI', 'NO CORRECTION FILE', 'warn')
+        elif self.layers_uncal and self.tap.source != HESAI:
+            view.set_tag('FUSION', 'UNCALIBRATED', 'warn')
+        elif self.grew['tap']:
+            view.set_tag('LIVE VIEW', 'PREVIEW SKIPPING FRAMES', 'fg3')
+        else:
+            view.tag = None
+        hs = raw.get('hesai')
+        sync = hesai_sync(hs)[0] if hs else ''
+        view.set_readout(timecode(self.last['t_ns']) if self.last and self.last['t_ns'] else '—',
+                         'LAST FRAME  ·  NO DATA' if reds else f'UTC · {sync}' if hs else 'NO HESAI',
+                         'acc_ink' if sync == 'PTP LOCKED' and not reds else 'fg3')
+
+    def on_frame(self, f):
+        """A fused frame from the tap (at most 10 Hz)."""
+        self.last = f
+        if f['layers'] is not None:
+            self.view.set_layers(f['layers'], f['packed'])
+            self.layers_uncal = f['uncalibrated']
+        self.imu.set_data(f['imu'], f['imu_t'])
+        hz = f['hz']
+        if self.v['state'] == 'running':
+            self.h_hz.setText(f"{hz['hes']:.1f}")
+            self.l_hz.setText(f"{hz['liv']:.1f}")
+            self.l_imu.setText(f"{hz['imu']:.0f}")
+        else:
+            for lab in (self.h_hz, self.l_hz, self.l_imu):
+                lab.setText('—')
+        self.refresh_view()
+        self.header(self.v)

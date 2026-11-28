@@ -7,9 +7,12 @@ from PySide6.QtCore import QTimer
 
 from PySide6.QtGui import QColor, QPixmap
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QFileDialog, QHBoxLayout, QLabel, QMainWindow, QMenu,
-                               QPushButton, QStackedWidget, QVBoxLayout, QWidget)
+                               QMessageBox, QPushButton, QStackedWidget, QVBoxLayout, QWidget)
 
 from . import __version__, theme
+from .live.rigd_client import RigdClient
+from .live.screen import LiveScreen
+from .live.tap import Tap
 from .replay.library import Library
 from .replay.screen import ReplayScreen
 from .theme import T
@@ -24,6 +27,7 @@ def placeholder(name):
 
 # (tab name, factory(main_window) -> QWidget). Each screen task replaces its placeholder.
 TABS = [(n, placeholder(n)) for n in ('Live', 'Replay', 'Calibrate', 'Sync', 'Devices')]
+TABS[0] = ('Live', LiveScreen)
 TABS[1] = ('Replay', ReplayScreen)
 
 
@@ -46,6 +50,10 @@ class MainWindow(QMainWindow):
         avail = self.screen().availableGeometry()
         self.resize(min(1600, avail.width()), min(960, avail.height()))
         self.cur = 0
+        # rigd's client and the tap live on the window, so a theme rebuild keeps them (and a recording running in rigd)
+        self.rigd, self.tap, self.live_name = RigdClient(settings), Tap(), 'session'
+        self.rigd.changed.connect(self.tap.on_status)
+        self.tap.start()
         self.build(settings.theme)
         # ponytail: disk_usage runs on the GUI thread; a hung network mount would stall it. Move to a
         # worker if recordings ever live on NFS/SMB. U4 may also feed this from rigd status.
@@ -120,6 +128,7 @@ class MainWindow(QMainWindow):
         outer.addWidget(ft)
         self.group.idClicked.connect(self.go)
         self.go(self.cur)
+        self.rigd.changed.emit(self.rigd.view())  # header status and footer rates, which the Live screen owns
 
     def go(self, i):
         if i != 1 and getattr(self, 'replay_player', None):  # leaving Replay pauses it (a rebuild doesn't)
@@ -160,3 +169,30 @@ class MainWindow(QMainWindow):
             self.refresh_disk()
             for lib in self.findChildren(Library):
                 lib.rescan(d)
+
+    def ask_quit(self):
+        """'keep' | 'stop' | 'cancel': what to do with a recording in progress when the app closes."""
+        b = QMessageBox(self)
+        b.setWindowTitle('Lynx Recorder')
+        b.setText('Recording in progress')
+        keep = b.addButton('Keep recording in background', QMessageBox.AcceptRole)
+        stop = b.addButton('Stop recording', QMessageBox.DestructiveRole)
+        b.addButton('Cancel', QMessageBox.RejectRole)
+        b.exec()
+        return {keep: 'keep', stop: 'stop'}.get(b.clickedButton(), 'cancel')
+
+    def closeEvent(self, e):
+        """A recording may outlive the app (rigd is detached); a preview is stopped to free the sensor ports."""
+        v = self.rigd.view()
+        if v['mode'] == 'record':
+            choice = self.ask_quit()
+            if choice == 'cancel':
+                e.ignore()
+                return
+            if choice == 'stop':
+                self.rigd.stop_sync()
+        elif v['mode'] == 'preview':
+            self.rigd.stop_sync()
+        self.tap.stop()
+        self.rigd.close()
+        super().closeEvent(e)

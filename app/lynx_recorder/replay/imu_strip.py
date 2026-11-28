@@ -13,9 +13,12 @@ ROWS = (('GYRO', 'gyro', 0.25), ('ACCEL', 'acc', 0.15))  # (label, key, units pe
 
 
 class ImuStrip(QWidget):
-    def __init__(self, h=80):
+    """`back_ns` / `fwd_ns`: the window before and after `center` (the playhead). Live uses 10 s back, none forward."""
+
+    def __init__(self, h=80, back_ns=IMU_HALF_NS, fwd_ns=IMU_HALF_NS):
         super().__init__()
         self.setFixedHeight(h)
+        self.back, self.fwd = back_ns, fwd_ns
         self.imu, self.center = None, 0
 
     def set_data(self, imu, center_ns):
@@ -32,7 +35,7 @@ class ImuStrip(QWidget):
         nodata = imu is None
         if imu is not None:
             t = imu['t_ns'].astype(np.int64)
-            xs = 70 + (t - (self.center - IMU_HALF_NS)) / (2 * IMU_HALF_NS) * (W - 86)
+            xs = 70 + (t - (self.center - self.back)) / (self.back + self.fwd) * (W - 86)
             runs = np.split(np.arange(len(t)), np.flatnonzero(np.diff(t) > GAP_NS) + 1)  # never bridge a dropout
             i = int(np.searchsorted(t, self.center))  # playhead between samples further apart than a dropout?
             nodata = (self.center - t[i - 1] if i else 0) + (t[i] - self.center if i < len(t) else 0) > GAP_NS
@@ -55,7 +58,7 @@ class ImuStrip(QWidget):
         if not self.center:  # nothing open
             p.end()
             return
-        x = 70 + (W - 86) / 2
+        x = 70 + self.back / (self.back + self.fwd) * (W - 86)
         if nodata:
             p.setPen(QColor(T['fg4']))
             p.drawText(QRectF(x + 12, 0, W, Hh), Qt.AlignLeft | Qt.AlignVCenter, 'NO IMU DATA HERE')
