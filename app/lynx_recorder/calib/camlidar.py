@@ -125,7 +125,9 @@ def _residuals(x, poses, W, H, w):
 
 def solve(poses, width_m, height_m=None, sig_cam=0.002):
     """poses: [(R_cam_board, t_cam_board, lidar_pts Nx3)]. Returns a dict with R, t, T
-    (lidar -> camera) and per-pose quality. sig_cam: camera board-distance noise (m)."""
+    (lidar -> camera) and per-pose quality. sig_cam: camera board-distance noise (m).
+    Lidar rays are taken to start at the lidar_pts frame origin (points merged from a second
+    lidar ~0.2 m away cost ~0.02° in synthetic tests)."""
     W, H = _dims(width_m, height_m)
     poses = [(np.asarray(R, float), np.asarray(t, float).ravel(), np.asarray(p, float)[:, :3])
              for R, t, p in poses]

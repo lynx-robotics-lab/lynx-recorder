@@ -51,7 +51,7 @@ def test_recovers_known_extrinsics():
     # Single 40-ring scans (85-580 hits/board) leave 2 cm range noise too strong for 0.15°
     # (about 0.2° mean over seeds), so this uses accumulated Mid-360 density: 3000 hits/board.
     # Camera pose noise is per axis: 0.1° and 2 mm std. Over 30 seeds: 0.10° / 4.3 mm mean,
-    # 0.20° / 9.3 mm worst; that noise is what limits it.
+    # 0.20° / 9.3 mm worst; lidar range noise and camera rotation noise contribute about equally.
     rng = np.random.default_rng(0)
     rays = rings()
     poses = []
@@ -101,6 +101,8 @@ def test_segment_board_ignores_floor_and_wall():
     assert pts is not None, score
     assert np.linalg.norm(pts.mean(0) - centre) < 0.03
     assert len(pts) > 2000
+    pts, _ = camlidar.segment_board(cloud, W, H, hint=centre + 0.1)
+    assert np.linalg.norm(pts.mean(0) - centre) < 0.03
     # a board-like object works for the dims, and a wrong size is explained in words
     class B:
         width_m, height_m = 1.0, 0.8
