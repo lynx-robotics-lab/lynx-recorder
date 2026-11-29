@@ -208,3 +208,16 @@ def test_helper_missing_keeps_copy_and_says_how_to_install(qapp, xdg, monkeypatc
     assert texts.count(helper.NOT_INSTALLED) == 4  # the four with a helper fix
     win.close()
 
+
+
+def test_denied_pkexec_stops_background_role_polls(monkeypatch):
+    """A pkexec 126/127 (not yet in the group: no re-login since install) must not re-prompt every few seconds."""
+    from lynx_recorder.system import helper
+    calls = []
+    monkeypatch.setattr(helper, 'installed', lambda: True)
+    monkeypatch.setattr(helper, 'run', lambda args, done=None: calls.append(args))
+    monkeypatch.setattr(helper, 'denied', True)
+    p = helper.Ptp.__new__(helper.Ptp)
+    p._asking = False
+    p.refresh_role(lambda: None)
+    assert calls == []

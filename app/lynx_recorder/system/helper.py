@@ -20,6 +20,12 @@ ROLES = {'MASTER': 'master', 'SLAVE': 'slave'}  # helper portState -> subtitle r
 SERIAL_ROLES = ('sbg', 'vectornav', 'witmotion', 'gnss2', 'imu2')  # /dev/lynx-<role>; keep in step with the helper's ROLES
 SERIAL_TTY = re.compile(r'tty(USB|ACM)[0-9]{1,3}')
 _live = set()  # running QProcesses (keeps them referenced; `settle` waits for them)
+# pkexec exit codes for "auth dialog dismissed" and "not authorized". After one, background polls (the Sync tab's PTP role)
+# stop calling the helper, so a user not yet in the lynx-recorder group (no re-login since install) is not asked for a
+# password every few seconds; buttons the user clicks still ask.
+PKEXEC_DENIED = (126, 127)
+NO_AUTH = 'Not authorized without a password: log out and back in once after installing (the lynx-recorder group applies at login)'
+denied = False
 
 
 def _program():
@@ -64,6 +70,10 @@ def run(args, done=None):
         _live.discard(p)
         r = parse(bytes(p.readAllStandardOutput()).decode(errors='replace'), code, bytes(p.readAllStandardError()).decode(errors='replace'))
         p.deleteLater()
+        if prog[0] == PKEXEC and code in PKEXEC_DENIED and 'action' not in r:
+            global denied
+            denied = True
+            r['detail'] = NO_AUTH
         if done:
             done(r)
 
@@ -119,7 +129,7 @@ class Ptp:
 
     def refresh_role(self, done):
         """Ask for the role again (the Sync tab, while visible); `done()` after it is stored. One call at a time."""
-        if self._asking or not installed():
+        if self._asking or not installed() or denied:
             return
         self._asking = True
 

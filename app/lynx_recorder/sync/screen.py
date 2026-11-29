@@ -234,6 +234,9 @@ class SyncScreen(QWidget):
     def show_role(self):
         self.sub.setText(subtitle(self.ptp_info(self.hist.res)))
 
+    def subtitle_text(self, r):
+        return helper.NO_AUTH.upper() if helper.denied else subtitle(self.ptp_info(r))
+
     def ptp_info(self, r):
         """probe()['ptp'] with the helper's role (when it reported MASTER or SLAVE) in place of pmc's."""
         ptp = r and r['ptp']
@@ -242,7 +245,7 @@ class SyncScreen(QWidget):
 
     def show_result(self, r):
         self.hist.res = r
-        self.sub.setText(subtitle(self.ptp_info(r)))
+        self.sub.setText(self.subtitle_text(r))
         if r is None:
             return
         while self.checks.count():
