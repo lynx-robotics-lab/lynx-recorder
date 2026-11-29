@@ -402,6 +402,12 @@ def test_streams_args():
     assert streams_args(['livox_imu', 'hesai']) == ['--streams', 'hesai,livox_imu']  # rigd's order
     assert streams_args(['livox_points', 'sbg', 'zed']) == ['--streams', 'livox_points,sbg']  # unknown names dropped
     assert streams_args(['hesai', 'livox_points', 'livox_imu']) == ['--streams', 'hesai,livox_points,livox_imu']
+    cams = [{'serial': 7, 'resolution': 'HD720', 'fps': 30, 'enabled': True}, {'serial': 8, 'resolution': 'VGA', 'fps': 60, 'enabled': False}]
+    a = streams_args(['zed_7_frame', 'hesai', 'zed_7_imu', 'zed_8_imu', 'zed_9_imu'], cams)
+    assert a[:4] == ['--streams', 'hesai,zed_7_frame,zed_7_imu', '--zed', '7:HD720:30']  # disabled / unconfigured cameras dropped
+    assert a[4] == '--zed-python' and a[6] == '--zed-app-dir' and os.path.isfile(os.path.join(a[7], 'lynx_recorder/zed/capture.py'))
+    assert streams_args(['hesai'], cams) == ['--streams', 'hesai']  # a camera with no stream selected does not run
+    assert streams_args(['zed_8_imu'], cams) == ['--streams', 'hesai,livox_points,livox_imu,sbg']  # never an empty --streams
 
 
 def test_streams_panel_persists_and_reaches_rigd(qapp, win):
@@ -423,3 +429,48 @@ def test_streams_panel_persists_and_reaches_rigd(qapp, win):
     wait_until(qapp, lambda: win.rigd.view()['state'] == 'idle')
     assert all(b.isEnabled() for n, b in lv.stream_boxes.items() if n != 'sbg')
     assert lv.stream_boxes['sbg'].isEnabled() == S.sbg_detected({})  # only with a USB serial port to look on
+
+
+def test_zed_camera_on_the_record_screen(qapp, win):
+    """An enabled camera gets a stream box (its two streams, and --zed for rigd) and an image view fed from shared memory."""
+    import numpy as np
+
+    from lynx_recorder.live.camera import CameraView, overlay
+    from lynx_recorder.zed import shm
+
+    serial = 99000077
+    win.settings.cameras = [{'serial': serial, 'resolution': 'VGA', 'fps': 60, 'enabled': True}]
+    lv = live(win)
+    lv.sync_cameras()
+    box = lv.zed_boxes[serial]
+    assert not box.isChecked() and list(lv.cam_views) == [serial]
+    box.setChecked(True)
+    assert f'zed_{serial}_imu' in win.settings.streams
+    cmd = win.rigd.command('preview')
+    assert cmd[cmd.index('--zed') + 1] == f'{serial}:VGA:60' and f'zed_{serial}_frame' in cmd[cmd.index('--streams') + 1]
+    for n in ('hesai', 'livox_points', 'livox_imu', 'sbg'):  # the camera alone is a valid selection
+        lv.stream_boxes[n].setChecked(False)
+    assert win.settings.streams == [f'zed_{serial}_frame', f'zed_{serial}_imu']
+    box.setChecked(False)
+    assert box.isChecked(), 'the last stream cannot be unticked'
+
+    view = CameraView(serial)
+    w = shm.ShmWriter(shm.shm_path(serial), 64 * 36 * 3)
+    try:
+        img = np.zeros((36, 64, 3), np.uint8)
+        img[..., 2] = 255  # BGR: red
+        w.publish(img, 1)
+        view.poll()
+        assert view.img is None  # not running: no image, never a stale one
+        view.set_status({'state': 'running', 'fps': 59.9, 'dropped': 1})
+        view.poll()
+        assert view.img.width() == 64 and view.img.pixelColor(3, 3).red() == 255 and view.img.pixelColor(3, 3).blue() == 0
+        view.resize(320, 180)
+        assert view.grab().width() == 320
+        view.set_status({'state': 'failed', 'error': 'camera not found'})
+        assert view.img is None
+    finally:
+        w.close()
+    assert overlay(serial, {'state': 'running', 'fps': 59.94, 'dropped': 3}) == (f'ZED 2I  {serial}', '59.9 FPS  ·  3 DROPPED', True)
+    assert overlay(serial, None)[1:] == ('NOT RUNNING', False)
+    assert overlay(serial, {'state': 'stale', 'error': None, 'last_exit': 'exited unexpectedly'})[1] == 'STALE: exited unexpectedly'

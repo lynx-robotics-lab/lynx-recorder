@@ -2,7 +2,8 @@
 
 Fed by what the live screen already has: rigd's 1 Hz status sample (`on_status`, with the tap's frame and IMU rates) and the
 tap's Livox IMU samples (`on_imu`). The SBG row and marker come from rigd's `sbg` status (IMU rate, link errors, satellites
-used, mean C/N0, EKF Euler angles). The ZED markers are greyed until their driver exists.
+used, mean C/N0, EKF Euler angles). Up to two ZED rows and markers come from rigd's `zed` status (lynx-zed's fps, drop count,
+IMU rate and IMU orientation quaternion), cameras in serial order; a slot with no camera is hidden (row) or greyed (marker).
 """
 import time
 from collections import deque
@@ -26,9 +27,19 @@ STREAMS = (('hesai', 'HESAI POINTS', 'hes', 'hesai', True), ('livox_points', 'LI
 METRICS = (('rate', 'RATE HZ'), ('drops', 'DROPS /S'), ('sync', 'SYNC'))
 SBG_METRICS = (('rate', 'IMU HZ'), ('drops', 'LINK ERR /S'), ('sats', 'SATS USED'), ('cn0', 'C/N0 DB-HZ'))
 GOOD_SATS, GOOD_CN0 = 4, 37  # below these the sparkline turns warn: no fix possible / weak signals (rigd's own thresholds)
-MARKERS = (('livox', 'LIVOX', False), ('sbg', 'SBG', True), ('zed1', 'ZED 1', True), ('zed2', 'ZED 2', True))
+ZED_METRICS = (('rate', 'FPS'), ('drops', 'DROPS /S'), ('imu', 'IMU HZ'))
+ZED_SLOTS = ('zed1', 'zed2')
+MARKERS = (('livox', 'LIVOX', False), ('sbg', 'SBG', True), ('zed1', 'ZED 1', False), ('zed2', 'ZED 2', False))
 MARKER_TIPS = {'livox': 'Livox Mid-360: accelerometer tilt, no heading', 'sbg': 'SBG Ellipse-D: EKF orientation',
-               'zed1': 'ZED 2i 1: SDK fused orientation', 'zed2': 'ZED 2i 2: SDK fused orientation'}
+               'zed1': 'ZED 2i 1: SDK IMU orientation, heading not referenced', 'zed2': 'ZED 2i 2: SDK IMU orientation, heading not referenced'}
+
+
+def zed_quat(xyzw):
+    """lynx-zed's IMU quaternion (x, y, z, w) in the camera frame (x right, y down, z forward) as the marker's (w, x, y, z) in
+    its body frame (x forward, y left, z up): the frames differ by the fixed rotation C (body = C cam), and C q C^-1 is q
+    with its vector part rotated by C: (w, z, -x, -y)."""
+    x, y, z, w = xyzw
+    return (w, z, -x, -y)
 
 
 class Spark(QWidget):
@@ -57,9 +68,9 @@ class Spark(QWidget):
         if len(self.pts) > 1:
             now = time.monotonic()
             t, v = (np.array(a) for a in zip(*self.pts))
-            hi = {'sync': 1.0, 'drops': max(1.0, v.max()), 'cn0': 55.0}.get(self.kind, max(1.0, v.max() * 1.25))
+            hi = {'sync': 1.0, 'drops': max(1.0, v.max()), 'cn0': 55.0}.get(self.kind, max(1.0, v.max() * 1.25))  # rate, imu, sats
             last = v[-1]
-            col = {'rate': 'acc_ink', 'drops': 'rec' if last > 0 else 'fg3', 'sync': 'acc_ink' if last > 0 else 'warn',
+            col = {'rate': 'acc_ink', 'imu': 'acc_ink', 'drops': 'rec' if last > 0 else 'fg3', 'sync': 'acc_ink' if last > 0 else 'warn',
                    'sats': 'acc_ink' if last >= GOOD_SATS else 'warn', 'cn0': 'acc_ink' if last >= GOOD_CN0 else 'warn'}[self.kind]
             p.setPen(QPen(QColor(T[col]), 1.3))
             polyline(p, 2 + np.clip(1 - (now - t) / WINDOW_S, 0, 1) * (W - 4), Hh - 3 - v / hi * (Hh - 7))
@@ -69,16 +80,21 @@ class Spark(QWidget):
 class QualityPanel(QWidget):
     def __init__(self):
         super().__init__()
-        self.prev, self.rows, self.markers = None, {}, {}
+        self.prev, self.rows, self.markers, self.zed_titles, self.zed_serials = None, {}, {}, {}, {}
         grid = QGridLayout()
         grid.setContentsMargins(0, 0, 0, 0)
         grid.setHorizontalSpacing(10)
         grid.setVerticalSpacing(3)
         grid.setColumnStretch(2, 1)
         r = 0
-        for key, title, metrics in [(k, t, METRICS) for k, t, *_ in STREAMS] + [('sbg', 'SBG ELLIPSE-D', SBG_METRICS)]:
-            grid.addWidget(L(title, 'metaw'), r, 0, 1, 3)
-            grid.setRowMinimumHeight(r, 22)
+        zeds = [(k, f'ZED {i + 1}', ZED_METRICS) for i, k in enumerate(ZED_SLOTS)]
+        for key, title, metrics in [(k, t, METRICS) for k, t, *_ in STREAMS] + [('sbg', 'SBG ELLIPSE-D', SBG_METRICS)] + zeds:
+            head = L(title, 'metaw')
+            head.setMinimumHeight(22)
+            grid.addWidget(head, r, 0, 1, 3)
+            if key in ZED_SLOTS:
+                self.zed_titles[key] = head
+                head.hide()
             r += 1
             for m, label in metrics:
                 val, spark = L('—', 'meta'), Spark(m)
@@ -87,6 +103,10 @@ class QualityPanel(QWidget):
                 for c, w in enumerate((L(label, 'meta'), val, spark)):
                     grid.addWidget(w, r, c)
                 self.rows[key, m] = val, spark
+                if key in ZED_SLOTS:
+                    self.zed_titles[key, m] = lab = grid.itemAtPosition(r, 0).widget()
+                    for w in (lab, val, spark):
+                        w.hide()
                 r += 1
         imus = QGridLayout()
         imus.setContentsMargins(0, 0, 0, 0)
@@ -118,6 +138,31 @@ class QualityPanel(QWidget):
                 vals['sync'] = float(state in SYNCED)
             self._show(key, METRICS, vals, now)
         self._sbg(raw or {}, prev if same else None, dt, now)
+        self._zeds(raw or {}, prev if same else None, dt, now)
+
+    def _zeds(self, raw, prev, dt, now):
+        """Camera i (serial order) in slot zed<i+1>: fps, drops per second (lynx-zed's `dropped` count), IMU rate, marker."""
+        zed = raw.get('zed') or {}
+        serials = sorted(zed, key=lambda s: int(s) if str(s).isdigit() else 0)
+        for i, key in enumerate(ZED_SLOTS):
+            serial = serials[i] if i < len(serials) else None
+            st = zed.get(serial) or {}
+            shown = serial is not None
+            if self.zed_serials.get(key) != serial:
+                self.zed_serials[key] = serial
+                self.zed_titles[key].setText(f'ZED 2I  {serial}' if shown else '')
+                for m, _ in ZED_METRICS:
+                    self.rows[key, m][1].pts.clear()
+            for w in [self.zed_titles[key]] + [x for m, _ in ZED_METRICS for x in (self.zed_titles[key, m], *self.rows[key, m])]:
+                w.setVisible(shown)
+            running = st.get('state') == 'running'
+            vals = {'rate': st.get('fps'), 'imu': st.get('imu_hz')} if running else {}
+            before = ((prev or {}).get('zed') or {}).get(serial) or {}
+            if running and dt > 0 and before.get('dropped') is not None:
+                vals['drops'] = max(0, (st.get('dropped') or 0) - before['dropped']) / dt
+            self._show(key, ZED_METRICS, vals, now)
+            q = st.get('imu_quat_xyzw') if running else None
+            self.markers[key].set_quat(zed_quat(q) if q and len(q) == 4 else None)
 
     def _show(self, key, metrics, vals, now):
         for m, _ in metrics:
@@ -127,7 +172,7 @@ class QualityPanel(QWidget):
                 val.setText('—')
                 continue
             spark.push(v, now)
-            val.setText({'rate': f'{v:.1f}', 'drops': f'{v:.0f}', 'sync': 'YES' if v else 'NO', 'sats': f'{v:.0f}', 'cn0': f'{v:.0f}'}[m])
+            val.setText({'rate': f'{v:.1f}', 'imu': f'{v:.0f}', 'drops': f'{v:.0f}', 'sync': 'YES' if v else 'NO', 'sats': f'{v:.0f}', 'cn0': f'{v:.0f}'}[m])
 
     def _sbg(self, raw, prev, dt, now):
         """The SBG row and marker. The marker's yaw is referenced only while the INS reports a valid heading (dual-antenna

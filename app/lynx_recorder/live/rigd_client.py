@@ -17,7 +17,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
-from ..settings import STREAM_NAMES, runtime_dir
+from ..settings import STREAM_NAMES, ZED_STREAM, app_dir, order_streams, runtime_dir, zed_python
 
 RESPONSE_S = 5  # a `running` status file not rewritten for this long (rigd writes it every second) means rigd is stuck
 SEP = '=== rigd launch'
@@ -55,9 +55,20 @@ def safe_name(name):
     return re.sub(r'[^A-Za-z0-9_-]+', '_', name.strip()).strip('_') or 'session'
 
 
-def streams_args(selected):
-    """rigd's `--streams` option for the selected stream names (unknown names dropped, rigd's own order)."""
-    return ['--streams', ','.join(n for n in STREAM_NAMES if n in selected)]
+def run_cameras(selected, cameras):
+    """The enabled cameras with a selected stream."""
+    return [c for c in cameras if c['enabled'] and {f"zed_{c['serial']}_imu", f"zed_{c['serial']}_frame"} & set(selected)]
+
+
+def streams_args(selected, cameras=()):
+    """rigd's `--streams` (unknown names and streams of cameras not running dropped, rigd's own order) and one `--zed` per
+    camera to run (with the interpreter and package dir lynx-zed needs)."""
+    on = {str(c['serial']) for c in run_cameras(selected, cameras)}
+    names = [n for n in order_streams(selected) if not ZED_STREAM.match(n) or ZED_STREAM.match(n)[1] in on]
+    args = ['--streams', ','.join(names or STREAM_NAMES)]  # only streams of a disabled camera: rigd needs something
+    for c in run_cameras(selected, cameras):
+        args += ['--zed', f"{c['serial']}:{c['resolution']}:{c['fps']}"]
+    return args + (['--zed-python', zed_python(), '--zed-app-dir', app_dir()] if on else [])
 
 
 class RigdClient(QObject):
@@ -120,7 +131,7 @@ class RigdClient(QObject):
         if mode == 'record':
             cmd += ['--root', s.recordings_root, '--name', safe_name(name or '')]
         cmd += ['--tap', str(self.sock), '--status-file', str(self.status_file), '--pid-file', str(self.pid_file),
-                '--hesai-ip', s.hesai_ip, '--livox-ip', s.livox_ip, '--host-ip', s.host_ip, *streams_args(s.streams)]
+                '--hesai-ip', s.hesai_ip, '--livox-ip', s.livox_ip, '--host-ip', s.host_ip, *streams_args(s.streams, s.cameras)]
         return cmd + shlex.split(os.environ.get('LYNX_RIGD_EXTRA_ARGS', '') if os.environ.get('LYNX_TESTING') == '1' else '')  # test hook (replay a pcap), honoured only under LYNX_TESTING=1
 
     def start(self, mode, name=None):

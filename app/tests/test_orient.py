@@ -91,3 +91,34 @@ def test_quality_panel_sbg_row_and_marker(qapp):
     assert mk.yaw_referenced and euler(quat_to_R(mk.q)) == pytest.approx((0.1, 0.0, -0.5))  # NED yaw clockwise -> marker CCW
     q.on_status({'pid': 1, 't': 12.0, 'sbg': {'connected': False}}, {}, now=2.0)
     assert mk.q is None and q.rows['sbg', 'rate'][0].text() == '—'
+
+
+def test_zed_quat_camera_frame_to_marker():
+    from lynx_recorder.live.quality import zed_quat
+
+    assert zed_quat((0, 0, 0, 1)) == (1, 0, 0, 0)  # level camera, level marker
+    # nose up 20° in the camera frame (x right, y down, z forward) is a rotation of +20° about x (z towards -y, up)
+    a = math.radians(20)
+    R = quat_to_R(zed_quat((math.sin(a / 2), 0, 0, math.cos(a / 2))))
+    assert euler(R) == pytest.approx((0, a, 0))  # marker pitch is positive nose up
+    # right side down 10°: a rotation of +10° about the camera's forward axis z (x towards +y, down)
+    b = math.radians(10)
+    assert euler(quat_to_R(zed_quat((0, 0, math.sin(b / 2), math.cos(b / 2))))) == pytest.approx((b, 0, 0))
+
+
+def test_quality_panel_zed_rows_and_markers(qapp):
+    from lynx_recorder.live.quality import QualityPanel
+
+    q = QualityPanel()
+    q.show()
+    zed = lambda dropped, state='running': {'state': state, 'fps': 29.9, 'dropped': dropped, 'imu_hz': 400.0, 'imu_quat_xyzw': [0, 0, 0, 1]}
+    q.on_status({'pid': 1, 't': 10.0}, {}, now=0.0)
+    assert not q.zed_titles['zed1'].isVisible() and q.markers['zed1'].q is None  # no camera: row hidden, marker grey
+    q.on_status({'pid': 1, 't': 11.0, 'zed': {'32957407': zed(2), '5': zed(0, 'opening')}}, {}, now=1.0)
+    q.on_status({'pid': 1, 't': 12.0, 'zed': {'32957407': zed(5), '5': zed(0, 'opening')}}, {}, now=2.0)
+    assert q.zed_titles['zed1'].text() == 'ZED 2I  5' and q.zed_titles['zed2'].text() == 'ZED 2I  32957407'  # serial order
+    assert q.rows['zed2', 'rate'][0].text() == '29.9' and q.rows['zed2', 'imu'][0].text() == '400'
+    assert [p[1] for p in q.rows['zed2', 'drops'][1].pts] == [3.0]
+    assert q.markers['zed2'].q == (1, 0, 0, 0) and not q.markers['zed2'].yaw_referenced
+    assert q.markers['zed1'].q is None and q.rows['zed1', 'rate'][0].text() == '—'  # opening: no figures yet
+    assert q.zed_titles['zed1'].isVisible()

@@ -3,20 +3,32 @@
 The IPs are the ones rigd gets at its next start (`RigdClient.command`), so the tiles always show the *configured*
 values; connection state and what each sensor reports (firmware, spin, clock, Livox serial and fw_type) come from rigd's
 status line (`sensors`), in preview and recording alike; unknown values read `—`, never a guess.
+
+ZED 2i tiles: one per camera found on USB, listed by the SDK, configured, or run by rigd. Finding them runs the SDK's
+device list through the system python (`zed.probe`, 1-2 s) on a worker thread, at the first show and on Refresh; while a
+camera is open (rigd's preview) the SDK does not list it, so USB (`system.usb`), the settings and rigd's `zed` status
+fill in. Live figures come from rigd's `zed` status.
 """
 import ipaddress
+import threading
 
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QDialog, QFrame, QGridLayout, QLineEdit, QPushButton, QWidget
+from PySide6.QtCore import QObject, Qt, Signal
+from PySide6.QtWidgets import QCheckBox, QComboBox, QDialog, QFrame, QGridLayout, QLineEdit, QPushButton, QScrollArea, QWidget
 
+from ..settings import zed_streams
+from ..system import usb
 from ..theme import T
 from ..widgets import H, L, V, panel
+from ..zed import probe
 
 NOTE = 'Livox install attitude is reset to zero on connect; mounting offsets live in calibration.'
 APPLY = 'Changed addresses apply the next time rigd starts.'
 # ClockSource code -> label. Only the code seen on this rig is mapped; others show as codes, never guessed.
 CLOCK = {'1': 'PTP'}
-LATER = (('Stereo / depth camera', 'CAMERA  ·  LATER BUILD', (('TIMING', 'HOST-STAMPED'), ('E.G.', 'ZED, REALSENSE'))),)
+NO_SDK = 'ZED SDK not installed — install the ZED SDK for Ubuntu 22.04/24.04 from stereolabs.com'
+DEFAULT_MODE = ('HD720', 30)
+ZED_STATE = {'running': '● STREAMING', 'opening': 'OPENING', 'starting': 'STARTING', 'stale': 'NOT RESPONDING', 'failed': 'FAILED',
+             'stopped': 'STOPPED'}
 FIX = {'NO_SOLUTION': 'NO FIX', 'SINGLE': '3D FIX', 'PSRDIFF': 'DGNSS', 'RTK_FLOAT': 'RTK FLOAT', 'RTK_INT': 'RTK FIXED'}
 
 
@@ -90,6 +102,129 @@ def tile_info(sid, view, settings):
     return status, status.startswith('●'), rows
 
 
+def scan_cameras():
+    """{'sdk': pyzed found, 'cameras': SDK device list, 'usb': usb.Scan, 'error': str or None}. Slow: off the UI thread."""
+    out = {'sdk': False, 'cameras': [], 'usb': usb.Scan([], []), 'error': None}
+    try:
+        out['usb'] = usb.scan()
+        py = probe.find_python()
+        out['sdk'] = py is not None
+        out['cameras'] = (probe.list_cameras(py) or []) if py else []
+    except Exception as e:  # noqa: BLE001 - shown on the tile, the rest of the app keeps working
+        out['error'] = f'{type(e).__name__}: {e}'
+    return out
+
+
+def zed_serials(scan, view, settings):
+    """Every camera to show a tile for, as ints in a stable order: configured first, then found."""
+    found = [c['serial'] for c in settings.cameras]
+    found += [int(c['serial']) for c in (scan or {}).get('cameras') or [] if int(c['serial']) > 0]  # an open camera lists as S/N 0
+    found += [int(usb.unit_serial(u)) for u in usb.zed_units(((scan or {}).get('usb') or usb.Scan([], [])).devices) if usb.unit_serial(u).isdigit()]
+    found += [int(s) for s in ((view['raw'] or {}).get('zed') or {}) if str(s).isdigit()] if view['state'] == 'running' else []
+    return list(dict.fromkeys(found))
+
+
+def zed_tile_info(serial, scan, view, settings):
+    """(status, is live, [(label, value)], [warnings]) of the tile of camera `serial`. `scan` None: not scanned yet."""
+    scan = scan or {}
+    st = ((view['raw'] or {}).get('zed') or {}).get(str(serial)) if view['state'] == 'running' else None
+    cam = settings.camera(serial)
+    mode = (cam['resolution'], cam['fps']) if cam else DEFAULT_MODE
+    sdk = next((c for c in scan.get('cameras') or [] if int(c['serial']) == serial), None)
+    devs = (scan.get('usb') or usb.Scan([], [])).devices
+    unit = next((u for u in usb.zed_units(devs) if usb.unit_serial(u) == str(serial)), None)
+    notes = []
+    if st:
+        status = ZED_STATE.get(st.get('state'), str(st.get('state')).upper())
+        if st.get('error') or st.get('last_exit'):
+            notes.append(str(st.get('error') or st.get('last_exit')))
+    elif unit or sdk:
+        status = 'CONNECTED' if not cam or not cam['enabled'] else 'CONNECTED  ·  NOT RUNNING'
+    else:
+        status = 'SEARCHING…' if not scan else 'NOT CONNECTED'
+    speed = max((d.speed or 0 for d in unit), default=0) if unit else st.get('link_mbps') if st else None
+    link = '—' if not speed else f'USB 3  ·  {speed / 1000:g} GB/S' if speed >= usb.USB3_SPEED else f'USB 2  ·  {speed:g} MB/S'
+    model = (st or {}).get('model') or (sdk or {}).get('model', '').replace('MODEL.', '').replace('ZED2i', 'ZED 2i') or '—'
+    rows = [('MODEL / FIRMWARE', f"{model}  /  {dash((st or {}).get('fw'))}"), ('LINK', link)]
+    if unit:
+        ctrl = unit[0].controller
+        mine = {d.path for d in unit}
+        shared = [d for d in usb.neighbours(devs, unit[0]) if d.path not in mine and d.dev_class != '09'
+                  and not any(d.path.startswith(m + '/') or m.startswith(d.path + '/') for m in mine)]
+        names = list(dict.fromkeys(d.product_name or f'{d.vendor}:{d.product}' for d in shared))
+        names = ', '.join(names[:2]) + (f'  +{len(names) - 2}' if len(names) > 2 else '')
+        modes = {str(c['serial']): (c['resolution'], c['fps']) for c in settings.cameras if c['enabled']}
+        modes.setdefault(str(serial), mode)
+        load = usb.controller_load(devs, modes).get(ctrl, 0.0)
+        rows += [('CONTROLLER / LOAD', f'{ctrl or "—"}  /  {load:.0f} OF ~{usb.USB3_BUDGET_MBPS:.0f} MB/S'),
+                 ('SHARED WITH', names or 'NOTHING')]
+        notes += [w for w in usb.warnings(scan['usb'], modes) if str(serial) in w]
+    rows.append(('MODE', f'{mode[0]} @ {mode[1]} FPS' + ('' if cam and cam['enabled'] else '  ·  NOT ENABLED')))
+    if st and st.get('state') == 'running':
+        temp = (st.get('temperature_c') or {}).get('imu')
+        exp = st.get('exposure_us')
+        rows += [('FPS / DROPPED', f"{st.get('fps') or 0:.1f}  /  {st.get('dropped') or 0}"),
+                 ('IMU / TEMP', f"{st.get('imu_hz') or 0:.0f} HZ  /  {dash(temp, '{:.1f} °C')}"),
+                 ('EXPOSURE', '—' if exp is None else f"{exp / 1000:.1f} MS  ·  GAIN {dash(st.get('gain'))}")]
+    if scan and not scan.get('sdk'):
+        notes.insert(0, NO_SDK)
+    if scan.get('error'):
+        notes.append(f"camera scan failed: {scan['error']}")
+    return status, bool(st and st.get('state') == 'running'), rows, notes
+
+
+class ZedDialog(QDialog):
+    """Resolution and fps (only the ZED 2i's supported pairs) and whether the camera runs with rigd."""
+
+    def __init__(self, parent, serial, cam):
+        super().__init__(parent)
+        self.setObjectName('root')
+        self.setWindowTitle(f'Configure ZED 2i {serial}')
+        self.setMinimumWidth(420)
+        cam = cam or {'resolution': DEFAULT_MODE[0], 'fps': DEFAULT_MODE[1], 'enabled': True}
+        self.res, self.fps = QComboBox(), QComboBox()
+        self.res.addItems(list(usb.ZED2I_MODES))
+        self.res.currentTextChanged.connect(self.fill_fps)
+        self.res.setCurrentText(cam['resolution'])
+        self.fill_fps(cam['resolution'], cam['fps'])
+        self.enabled = QCheckBox('Run this camera (preview and recording)')
+        self.enabled.setChecked(cam['enabled'])
+        self.budget = L('', 'meta')
+        for w in (self.res, self.fps):
+            w.currentTextChanged.connect(self.show_budget)
+        save, cancel = QPushButton('Save'), QPushButton('Cancel')
+        save.setObjectName('primary')
+        cancel.setObjectName('outline')
+        save.clicked.connect(self.accept)
+        cancel.clicked.connect(self.reject)
+        grid = QGridLayout()
+        for i, (label, w) in enumerate((('Resolution', self.res), ('Frame rate (fps)', self.fps))):
+            grid.addWidget(L(label, 'meta'), i, 0)
+            grid.addWidget(w, i, 1)
+        grid.setColumnStretch(1, 1)
+        self.setLayout(V(L(f'ZED 2i  {serial}', 'h'), grid, self.budget, self.enabled,
+                         L('A running preview restarts to apply it; a recording is never touched.', 'body', wrap=True),
+                         H(None, cancel, save), spacing=12, margins=(24, 22, 24, 20)))
+        self.show_budget()
+
+    def fill_fps(self, res, want=None):
+        cur = want or (int(self.fps.currentText()) if self.fps.currentText() else None)
+        allowed = usb.ZED2I_MODES[res][2]
+        self.fps.blockSignals(True)
+        self.fps.clear()
+        self.fps.addItems([str(f) for f in allowed])
+        self.fps.setCurrentText(str(cur if cur in allowed else 30 if 30 in allowed else allowed[-1]))
+        self.fps.blockSignals(False)
+
+    def show_budget(self, *_):
+        r, f = self.values()[:2]
+        w, h, _ = usb.ZED2I_MODES[r]
+        self.budget.setText(f'NEEDS ABOUT {usb.zed_budget_mbps(w, h, f):.0f} MB/S OF ~{usb.USB3_BUDGET_MBPS:.0f} MB/S PER USB 3 CONTROLLER')
+
+    def values(self):
+        return self.res.currentText(), int(self.fps.currentText()), self.enabled.isChecked()
+
+
 class IpDialog(QDialog):
     """Edits the three rig addresses; Save is enabled only for a valid, distinct set. `restart` is set when the user
     chose to restart the preview (offered only while a preview runs, never during a recording)."""
@@ -140,12 +275,18 @@ class IpDialog(QDialog):
         self.accept()
 
 
+class _Scanned(QObject):
+    done = Signal(dict)  # emitted from the worker thread: delivered queued on the UI thread
+
+
 class DevicesScreen(QWidget):
     def __init__(self, win):
         super().__init__()
         self.win, self.rigd, self.settings = win, win.rigd, win.settings
-        self.tiles = {}
-        grid = QGridLayout()
+        self.tiles, self.zed_tiles, self.scan, self.scanning = {}, {}, None, False
+        self.scanned = _Scanned(self)
+        self.scanned.done.connect(self.on_scan)
+        self.grid = grid = QGridLayout()
         grid.setSpacing(1)
         for i, (sid, name, sub) in enumerate((('hesai', 'Hesai Pandar40P', 'LIDAR  ·  BUILT-IN DRIVER'),
                                               ('livox', 'Livox Mid-360', 'LIDAR + IMU  ·  BUILT-IN DRIVER'))):
@@ -154,24 +295,80 @@ class DevicesScreen(QWidget):
         self.tiles['sbg'] = t = Tile('SBG Ellipse-D', 'DGNSS / INS  ·  BUILT-IN DRIVER', None)  # port and baud are found by rigd
         t.findChild(QPushButton).hide()  # nothing to configure: rigd finds the port and baud
         grid.addWidget(t, 1, 0)
-        for i, (name, sub, kvs) in enumerate(LATER, 3):
-            t = Tile(name, sub, None)
-            t.set_rows('NOT AVAILABLE', False, kvs)
-            t.setEnabled(False)
-            grid.addWidget(t, i // 2, i % 2)
+        self.refresh = QPushButton('Refresh cameras')
+        self.refresh.setObjectName('outline')
+        self.refresh.clicked.connect(self.start_scan)
         add = QPushButton('  Add sensor')
         add.setObjectName('primary')
         add.setEnabled(False)
         add.setToolTip('More sensor types come in later builds')
         self.pending = L('', 'status', color=T['warn'])
-        self.setLayout(H(panel(V(H(L('Sensors on this rig', 'h'), self.pending, None, add), grid, None, spacing=16), None, (24, 22, 24, 22)),
+        tiles = QWidget()  # scrolls: a second camera adds a row of tiles
+        tiles.setLayout(V(grid, None, spacing=0, margins=(0, 0, 0, 0)))
+        scroll = QScrollArea()
+        scroll.setWidget(tiles)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setStyleSheet('QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; }')
+        self.setLayout(H(panel(V(H(L('Sensors on this rig', 'h'), self.pending, None, self.refresh, add), scroll, spacing=16), None, (24, 22, 24, 22)),
                          spacing=0, margins=(0, 0, 0, 0)))
         self.rigd.changed.connect(self.on_view)
         self.on_view(self.rigd.view())
 
+    def showEvent(self, e):
+        if self.scan is None:
+            self.start_scan()
+        super().showEvent(e)
+
+    def start_scan(self):
+        """Look for cameras on a worker thread (the SDK's device list takes 1-2 s)."""
+        if self.scanning:
+            return
+        self.scanning = True
+        self.refresh.setEnabled(False)
+        self.refresh.setText('Searching…')
+        threading.Thread(target=lambda: self.scanned.done.emit(scan_cameras()), daemon=True).start()
+
+    def on_scan(self, result):
+        self.scan, self.scanning = result, False
+        self.refresh.setEnabled(True)
+        self.refresh.setText('Refresh cameras')
+        self.on_view(self.rigd.view())
+
+    def zed_layout(self, serials):
+        """One tile per camera from grid cell (1, 1) on; a single placeholder tile when there is none."""
+        keys = serials or [None]
+        if list(self.zed_tiles) == keys:
+            return
+        for t in self.zed_tiles.values():
+            self.grid.removeWidget(t)
+            t.setParent(None)
+            t.deleteLater()
+        self.zed_tiles = {}
+        for i, serial in enumerate(keys, 3):
+            sub = 'STEREO CAMERA + IMU  ·  LYNX-ZED PROCESS' if serial is None else f'S/N {serial}  ·  STEREO CAMERA + IMU'
+            t = Tile('ZED 2i', sub, None if serial is None else
+                     lambda _checked=False, s=serial: self.configure_zed(s))
+            if serial is None:
+                t.findChild(QPushButton).hide()
+            self.zed_tiles[serial] = t
+            self.grid.addWidget(t, i // 2, i % 2)
+
     def on_view(self, v):
         for sid, t in self.tiles.items():
             t.set_rows(*tile_info(sid, v, self.settings))
+        serials = zed_serials(self.scan, v, self.settings)
+        self.zed_layout(serials)
+        for serial, t in self.zed_tiles.items():
+            if serial is None:
+                notes = [NO_SDK] if self.scan and not self.scan['sdk'] else []
+                t.set_rows('SEARCHING…' if self.scan is None else 'NONE FOUND', False,
+                           (('CONNECT', 'A USB 3 PORT, THE SUPPLIED CABLE'), ('THEN', 'REFRESH CAMERAS')))
+            else:
+                status, live, rows, notes = zed_tile_info(serial, self.scan, v, self.settings)
+                t.set_rows(status, live, rows)
+            t.set_notes(notes)
         self.tiles['sbg'].set_notes(sbg_rows(v['raw'].get('sbg') if v['state'] == 'running' else None)[1])
         stale = v['pid'] is not None and v['pid'] == getattr(self.win, 'ips_pending_pid', None)
         self.pending.setText('NEW ADDRESSES APPLY WHEN RIGD RESTARTS' if stale else '')
@@ -181,6 +378,25 @@ class DevicesScreen(QWidget):
         d = IpDialog(self, self.settings, v['mode'] == 'preview' and v['state'] == 'running', sid)
         if d.exec() == QDialog.Accepted:
             self.save(d.values()[0], d.restart)
+
+    def configure_zed(self, serial):
+        d = ZedDialog(self, serial, self.settings.camera(serial))
+        if d.exec() == QDialog.Accepted:
+            self.save_zed(serial, *d.values())
+
+    def save_zed(self, serial, resolution, fps, enabled):
+        """Store the camera; enabling it selects its streams. A running preview restarts to apply it (never a recording)."""
+        s = self.settings
+        was = s.camera(serial)
+        cams = [c for c in s.cameras if c['serial'] != serial] + [{'serial': serial, 'resolution': resolution, 'fps': fps, 'enabled': enabled}]
+        s.cameras = sorted(cams, key=lambda c: c['serial'])
+        names = [n for n in s.streams if n not in zed_streams(serial)]
+        if enabled:
+            names += zed_streams(serial)
+        s.streams = names
+        if was != s.camera(serial) and self.rigd.view()['mode'] == 'preview':
+            self.rigd.restart_preview()
+        self.on_view(self.rigd.view())
 
     def save(self, ips, restart=False):
         """Store the addresses; with `restart`, bounce a running preview so they apply now."""

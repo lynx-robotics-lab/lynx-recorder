@@ -18,6 +18,8 @@ from ..replay.screen import timecode
 from ..theme import T
 from ..viewport import VERTEX, PointViewport
 from ..widgets import ElidedLabel, H, L, V, div, panel
+from ..settings import zed_streams
+from .camera import CameraView
 from .quality import QualityPanel
 from .rigd_client import safe_name
 from .tap import IMU_WINDOW_NS
@@ -156,7 +158,17 @@ class LiveScreen(QWidget):
         lv = QVBoxLayout(left)
         lv.setContentsMargins(18, 18, 18, 18)
         lv.setSpacing(1)
-        lv.addWidget(self.view, 1)
+        top = QHBoxLayout()
+        top.setSpacing(1)
+        top.addWidget(self.view, 1)
+        self.cams = QWidget()  # one live image per enabled ZED, beside the point cloud
+        self.cams.setFixedWidth(340)
+        self.cams_lay = QVBoxLayout(self.cams)
+        self.cams_lay.setContentsMargins(0, 0, 0, 0)
+        self.cams_lay.setSpacing(1)
+        self.cam_views, self.zed_boxes, self.zed_shown = {}, {}, None
+        top.addWidget(self.cams)
+        lv.addLayout(top, 1)
         lv.addWidget(self.imu)
         h = QHBoxLayout(self)
         h.setContentsMargins(0, 0, 0, 0)
@@ -176,7 +188,43 @@ class LiveScreen(QWidget):
 
         self.rigd.changed.connect(self.on_view)
         self.tap.frame.connect(self.on_frame)
+        self.sync_cameras()
         self.on_view(self.v)
+
+    def showEvent(self, e):
+        self.sync_cameras()  # cameras are configured on the Devices screen
+        super().showEvent(e)
+
+    def sync_cameras(self):
+        """Stream boxes and image views for the enabled cameras in the settings (rebuilt only when that set changes)."""
+        cams = [c for c in self.settings.cameras if c['enabled']]
+        shown = tuple((c['serial'], c['resolution'], c['fps']) for c in cams)
+        if shown == self.zed_shown:
+            return
+        self.zed_shown = shown
+        for lay in (self.zed_rows, self.cams_lay):
+            while lay.count():
+                it = lay.takeAt(0)
+                sub = it.layout()
+                for w in [it.widget()] + ([sub.itemAt(i).widget() for i in range(sub.count())] if sub else []):
+                    if w:
+                        w.setParent(None)
+                        w.deleteLater()
+        self.zed_boxes, self.cam_views = {}, {}
+        selected = set(self.settings.streams)
+        for c in cams:
+            box = self.zed_boxes[c['serial']] = QCheckBox(f"ZED 2i {c['serial']}")
+            box.setChecked(bool(set(zed_streams(c['serial'])) & selected))
+            box.toggled.connect(self.streams_changed)
+            self.zed_rows.addLayout(H(box, None, L(f"{c['resolution']} @ {c['fps']} FPS", 'meta')))
+            self.cam_views[c['serial']] = v = CameraView(c['serial'])
+            self.cams_lay.addWidget(v)
+        if not cams:
+            box = QCheckBox('ZED 2i')
+            box.setEnabled(False)
+            self.zed_rows.addLayout(H(box, None, L('CONFIGURE IN DEVICES', 'meta')))
+        self.cams_lay.addStretch(1)
+        self.cams.setVisible(bool(cams))
 
     # ---------------------------------------------------------------- layout
     def right(self):
@@ -219,10 +267,10 @@ class LiveScreen(QWidget):
                 streams.addLayout(H(box, None, self.sbg_note))
             else:
                 streams.addWidget(box)
-        for label in ('ZED 2i ×2',):  # its driver comes with the device (B3)
-            box = QCheckBox(label)
-            box.setEnabled(False)
-            streams.addLayout(H(box, None, L('CONNECT IN DEVICES', 'meta')))
+        self.zed_rows = QVBoxLayout()  # one box per enabled ZED (sync_cameras)
+        self.zed_rows.setContentsMargins(0, 0, 0, 0)
+        self.zed_rows.setSpacing(6)
+        streams.addLayout(self.zed_rows)
         self.sync_warn = L(UNSYNCED_WARNING, 'meta', wrap=True, color=T['warn'])
         self.rec = QPushButton('  Record')
         self.rec.setObjectName('rec')
@@ -247,6 +295,7 @@ class LiveScreen(QWidget):
 
     def streams_changed(self):
         names = [n for n, b in self.stream_boxes.items() if b.isChecked()]
+        names += [n for serial, b in self.zed_boxes.items() if b.isChecked() for n in zed_streams(serial)]
         if not names:  # rigd needs a stream: the last one can't be unticked
             self.sender().setChecked(True)
             return
@@ -316,15 +365,19 @@ class LiveScreen(QWidget):
 
         # recording panel
         self.name.setEnabled(not rec and not busy)
-        for b in self.stream_boxes.values():
+        for b in list(self.stream_boxes.values()) + list(self.zed_boxes.values()):
             b.setEnabled(not rec and not busy)
+        zed = raw.get('zed') or {} if run else {}
+        for serial, view in self.cam_views.items():
+            view.set_status(zed.get(str(serial)))
         sbg = sbg_detected(raw)
         self.stream_boxes['sbg'].setEnabled(not rec and not busy and sbg)
         self.sbg_note.setText('' if sbg else 'NO USB SERIAL PORT')
         self.rec.setIcon(icon('circle-dot', T['rec'], 18, fill=T['rec']))
         self.rec.setText('  Stop recording' if rec else '  Record')
         self.rec.setEnabled(not busy)
-        self.sync_warn.setVisible(not rec and not all_synced(raw))
+        lidar = {'hesai', 'livox_points', 'livox_imu'} & set(self.settings.streams)
+        self.sync_warn.setVisible(not rec and bool(lidar) and not all_synced(raw))
         self.elapsed.setText(hms(elapsed(raw)) if rec and run else '00:00:00')
         if rec and run:
             self.size.setText(human_bytes(raw.get('bytes') or 0))
@@ -359,7 +412,8 @@ class LiveScreen(QWidget):
         elif v['mode'] == 'record':
             text, col = f'● RECORDING · {hms(elapsed(raw))}' + ('  ·  DATA DROPOUT' if red else ''), 'rec' if red else None
         else:
-            n = sum(1 for lvl, _ in self.hl.values() if lvl != 'off') + bool((raw.get('sbg') or {}).get('connected'))
+            n = (sum(1 for lvl, _ in self.hl.values() if lvl != 'off') + bool((raw.get('sbg') or {}).get('connected'))
+                 + sum(1 for z in (raw.get('zed') or {}).values() if z.get('state') == 'running'))
             sync = 'PTP LOCKED' if all_synced(raw) else 'NOT SYNCED'
             text = (f'{n} SENSORS LIVE  ·  {sync}  ·  READY TO RECORD') if not red else 'PREVIEW  ·  DATA DROPOUT'
             col = 'rec' if red else None

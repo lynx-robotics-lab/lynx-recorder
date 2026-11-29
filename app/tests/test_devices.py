@@ -158,3 +158,71 @@ def test_sbg_tile_from_rigd_status(qapp, xdg):
     scr.on_view(view('running', 'preview', {'sbg': sbg}, None, 8))
     assert '91.2° ±0.4  ·  1.02 M' in texts(scr.tiles['sbg'])
     win.close()
+
+
+def zed_usb(serial='32957407', speed=5000, ctrl='0000:00:14.0'):
+    """This rig's ZED 2i: video on the USB 3 bus, HID (the serial) behind the internal hub, one physical port; plus a webcam."""
+    from lynx_recorder.system import usb
+    port = ('/sys/p/usb1-port1',)
+    dev = lambda name, pid, ser, sp, path, ports, vendor='2b03', cls='00', pname='': usb.UsbDevice(
+        name, vendor, pid, '', pname, ser, sp, 1, '', cls, 'usb1', ctrl, path, ports)
+    return usb.Scan([dev('2-1', 'f880', 'OV0001', speed, '/sys/x/usb2/2-1', port),
+                     dev('1-1', '2512', '', 480, '/sys/x/usb1/1-1', port, vendor='0424', cls='09'),
+                     dev('1-1.2', 'f881', serial, 12, '/sys/x/usb1/1-1/1-1.2', ('/sys/p/1-1-port2',) + port),
+                     dev('1-7', '0c45', '', 480, '/sys/x/usb1/1-7', ('/sys/p/usb1-port7',), vendor='0c45', cls='ef', pname='USB Webcam')], [])
+
+
+def test_zed_tile_from_usb_settings_and_rigd(qapp, xdg):
+    s = Settings()
+    s.cameras = [{'serial': 32957407, 'resolution': 'HD720', 'fps': 30, 'enabled': True}]
+    scan = {'sdk': True, 'cameras': [], 'usb': zed_usb(), 'error': None}
+    assert D.zed_serials(scan, view(), s) == [32957407]
+    status, live, rows, notes = D.zed_tile_info(32957407, scan, view(), s)
+    r = dict(rows)
+    assert status == 'CONNECTED  ·  NOT RUNNING' and not live and notes == []
+    assert r['LINK'] == 'USB 3  ·  5 GB/S' and r['CONTROLLER / LOAD'] == '0000:00:14.0  /  111 OF ~350 MB/S' and r['SHARED WITH'] == 'USB Webcam'
+    assert r['MODE'] == 'HD720 @ 30 FPS' and r['MODEL / FIRMWARE'] == '—  /  —'
+    st = {'state': 'running', 'model': 'ZED 2i', 'fw': 1523, 'fps': 29.97, 'dropped': 2, 'imu_hz': 400.2,
+          'temperature_c': {'imu': 36.4}, 'exposure_us': 8000, 'gain': 74, 'error': None, 'last_exit': None}
+    status, live, rows, _ = D.zed_tile_info(32957407, scan, view('running', 'preview', {'zed': {'32957407': st}}, pid=7), s)
+    r = dict(rows)
+    assert status == '● STREAMING' and live and r['MODEL / FIRMWARE'] == 'ZED 2i  /  1523'
+    assert r['FPS / DROPPED'] == '30.0  /  2' and r['IMU / TEMP'] == '400 HZ  /  36.4 °C' and r['EXPOSURE'] == '8.0 MS  ·  GAIN 74'
+    # a USB 2 link is a warning on the tile
+    status, _, rows, notes = D.zed_tile_info(32957407, dict(scan, usb=zed_usb(speed=480)), view(), s)
+    assert dict(rows)['LINK'] == 'USB 2  ·  480 MB/S' and any('USB 2 link' in n for n in notes)
+    # no SDK: said on the tile, the rest still works
+    status, _, _, notes = D.zed_tile_info(32957407, {'sdk': False, 'cameras': [], 'usb': zed_usb(), 'error': None}, view(), s)
+    assert notes[0] == D.NO_SDK and status.startswith('CONNECTED')
+    st = {'state': 'failed', 'error': 'camera S/N 32957407 not found', 'last_exit': None}
+    status, live, _, notes = D.zed_tile_info(32957407, scan, view('running', 'preview', {'zed': {'32957407': st}}, pid=7), s)
+    assert (status, live, notes) == ('FAILED', False, ['camera S/N 32957407 not found'])
+
+
+def test_zed_tiles_on_screen_and_configure(qapp, xdg, monkeypatch):
+    win, scr = build(qapp, xdg)
+    assert list(scr.zed_tiles) == [None]  # nothing found yet: one placeholder tile
+    scr.on_scan({'sdk': False, 'cameras': [], 'usb': D.usb.Scan([], []), 'error': None})
+    assert D.NO_SDK in ' '.join(texts(scr.zed_tiles[None]))
+    scr.on_scan({'sdk': True, 'cameras': [{'serial': 32957407, 'model': 'MODEL.ZED2i', 'state': 'AVAILABLE', 'path': '/dev/video0'},
+                                          {'serial': 0, 'model': 'ZED 2i', 'state': 'NOT AVAILABLE', 'path': '/dev/video1'}],  # open: S/N 0
+                 'usb': zed_usb(), 'error': None})
+    assert list(scr.zed_tiles) == [32957407] and 'ZED 2i' in texts(scr.zed_tiles[32957407])
+    assert scr.grid.getItemPosition(scr.grid.indexOf(scr.zed_tiles[32957407]))[:2] == (1, 1)
+    restarted = []
+    monkeypatch.setattr(scr.rigd, 'restart_preview', lambda: restarted.append(1))
+    scr.save_zed(32957407, 'HD1080', 15, True)
+    assert win.settings.cameras == [{'serial': 32957407, 'resolution': 'HD1080', 'fps': 15, 'enabled': True}]
+    assert win.settings.streams[-2:] == ['zed_32957407_frame', 'zed_32957407_imu'] and restarted == []  # no preview running
+    assert 'HD1080 @ 15 FPS' in texts(scr.zed_tiles[32957407])
+    scr.save_zed(32957407, 'HD1080', 15, False)
+    assert not [n for n in win.settings.streams if n.startswith('zed_')]
+    d = D.ZedDialog(scr, 32957407, win.settings.camera(32957407))
+    d.res.setCurrentText('HD2K')
+    assert [d.fps.itemText(i) for i in range(d.fps.count())] == ['15'] and d.values() == ('HD2K', 15, False)
+    d.res.setCurrentText('VGA')
+    assert [d.fps.itemText(i) for i in range(d.fps.count())] == ['15', '30', '60', '100'] and d.values()[1] == 15
+    # two cameras: a third row
+    scr.on_scan({'sdk': True, 'cameras': [{'serial': 1, 'model': 'MODEL.ZED2i', 'state': 'AVAILABLE', 'path': ''}], 'usb': zed_usb(), 'error': None})
+    assert list(scr.zed_tiles) == [32957407, 1] and scr.grid.getItemPosition(scr.grid.indexOf(scr.zed_tiles[1]))[:2] == (2, 0)
+    win.close()

@@ -2,6 +2,7 @@
 import json
 import logging
 import os
+import re
 from pathlib import Path
 
 from PySide6.QtCore import QSettings, QStandardPaths
@@ -19,6 +20,30 @@ DEFAULTS = {
 
 
 STREAM_NAMES = ('hesai', 'livox_points', 'livox_imu', 'sbg')  # what rigd can record today, in its `--streams` order
+ZED_STREAM = re.compile(r'zed_(\d+)_(imu|frame)$')  # per camera; both are recorded together
+
+
+def zed_streams(serial):
+    return [f'zed_{serial}_imu', f'zed_{serial}_frame']
+
+
+def valid_stream(name):
+    return name in STREAM_NAMES or bool(ZED_STREAM.match(name))
+
+
+def order_streams(names):
+    """`names` in rigd's order: STREAM_NAMES first, then the ZED streams by name; unknown names dropped."""
+    return [n for n in STREAM_NAMES if n in names] + sorted({n for n in names if ZED_STREAM.match(n)})
+
+
+def zed_python():
+    """The interpreter given to rigd for lynx-zed: $LYNX_ZED_PYTHON, else the system python3 the ZED SDK installs into."""
+    return os.environ.get('LYNX_ZED_PYTHON') or '/usr/bin/python3'
+
+
+def app_dir():
+    """The directory holding the `lynx_recorder` package (lynx-zed's PYTHONPATH)."""
+    return str(Path(__file__).resolve().parents[1])
 
 
 def config_dir() -> Path:
@@ -60,13 +85,36 @@ class Settings:
 
     @property
     def streams(self):
-        """Streams to record and preview (names in STREAM_NAMES), all by default."""
+        """Streams to record and preview (STREAM_NAMES and zed_<serial>_imu/_frame), the lidars and SBG by default."""
         v = self.q.value('record/streams')
-        return [n for n in str(v).split(',') if n in STREAM_NAMES] or list(STREAM_NAMES)  # none saved or none valid: all
+        return order_streams(str(v).split(',')) or list(STREAM_NAMES)  # none saved or none valid: all
 
     @streams.setter
     def streams(self, names):
-        self._set('record/streams', ','.join(n for n in STREAM_NAMES if n in names))
+        self._set('record/streams', ','.join(order_streams(names)))
+
+    @property
+    def cameras(self):
+        """Configured ZED cameras: [{'serial': int, 'resolution': str, 'fps': int, 'enabled': bool}], [] by default."""
+        try:
+            v = json.loads(str(self.q.value('zed/cameras', '[]')))
+        except ValueError:
+            return []
+        out = []
+        for c in v if isinstance(v, list) else []:
+            try:
+                out.append({'serial': int(c['serial']), 'resolution': str(c['resolution']), 'fps': int(c['fps']),
+                            'enabled': bool(c.get('enabled', True))})
+            except (KeyError, TypeError, ValueError):
+                continue
+        return out
+
+    @cameras.setter
+    def cameras(self, cams):
+        self._set('zed/cameras', json.dumps(list(cams)))
+
+    def camera(self, serial):
+        return next((c for c in self.cameras if c['serial'] == int(serial)), None)
 
     @property
     def keep_ptp(self):
