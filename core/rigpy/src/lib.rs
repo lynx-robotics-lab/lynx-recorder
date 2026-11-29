@@ -8,7 +8,7 @@ use rig_proto::{
     decode_hesai, decode_livox_imu, decode_livox_points, parse_hesai, parse_livox, HesaiCorrection, HesaiFramer,
     LivoxFramer, Point,
 };
-use rig_rec::{RecHeader, SessionReader, KIND_HESAI, KIND_LIVOX_IMU, KIND_LIVOX_POINTS, STREAMS};
+use rig_rec::{RecHeader, SessionReader, StreamReader, KIND_HESAI, KIND_LIVOX_IMU, KIND_LIVOX_POINTS, STREAMS};
 use socket2::{Domain, SockAddr, Socket, Type};
 use std::collections::VecDeque;
 use std::io::ErrorKind;
@@ -574,6 +574,86 @@ impl TapReader {
     }
 }
 
+/// Appends records to a new `.rpk` file (fails if it exists), for streams written outside rigd
+/// (the ZED capture process). `kind` is stamped on every record. Thread-safe; also a context manager.
+#[pyclass(frozen)]
+struct StreamWriter {
+    w: Mutex<Option<rig_rec::StreamWriter>>,
+    kind: u8,
+    /// `(packets, bytes)` at close.
+    last: Mutex<(u64, u64)>,
+}
+
+impl StreamWriter {
+    fn with<R>(&self, f: impl FnOnce(&mut rig_rec::StreamWriter) -> std::io::Result<R>) -> PyResult<R> {
+        let mut g = lock(&self.w);
+        let w = g.as_mut().ok_or_else(|| PyValueError::new_err("stream writer is closed"))?;
+        f(w).map_err(|e| PyIOError::new_err(e.to_string()))
+    }
+}
+
+#[pymethods]
+impl StreamWriter {
+    #[new]
+    fn new(py: Python<'_>, path: PathBuf, kind: u8) -> PyResult<Self> {
+        let w = py.detach(|| rig_rec::StreamWriter::create(&path)).map_err(|e| PyIOError::new_err(format!("{}: {e}", path.display())))?;
+        Ok(Self { w: Mutex::new(Some(w)), kind, last: Mutex::new((0, 0)) })
+    }
+
+    /// Buffered; `flush()` makes it durable. Payload at most 65535 bytes.
+    fn append(&self, host_rx_ns: u64, sensor_ts_ns: u64, sync: u8, payload: &[u8]) -> PyResult<()> {
+        let h = RecHeader { host_rx_ns, sensor_ts_ns, sync, kind: self.kind, len: 0 };
+        self.with(|w| w.append(h, payload)).map(|_| ())
+    }
+
+    /// Flush and fdatasync (GIL released).
+    fn flush(&self, py: Python<'_>) -> PyResult<()> {
+        py.detach(|| self.with(|w| w.flush_sync()))
+    }
+
+    /// Flush and close. Idempotent.
+    fn close(&self, py: Python<'_>) -> PyResult<()> {
+        py.detach(|| match lock(&self.w).take() {
+            Some(mut w) => {
+                *lock(&self.last) = (w.packets(), w.bytes());
+                w.flush_sync().map_err(|e| PyIOError::new_err(e.to_string()))
+            }
+            None => Ok(()),
+        })
+    }
+
+    #[getter]
+    fn packets(&self) -> u64 {
+        lock(&self.w).as_ref().map_or_else(|| lock(&self.last).0, |w| w.packets())
+    }
+
+    /// File size so far, buffered bytes included. Both counters keep their final values after `close`.
+    #[getter]
+    fn bytes(&self) -> u64 {
+        lock(&self.w).as_ref().map_or_else(|| lock(&self.last).1, |w| w.bytes())
+    }
+
+    fn __enter__(slf: Py<Self>) -> Py<Self> {
+        slf
+    }
+
+    fn __exit__(&self, py: Python<'_>, _t: Py<PyAny>, _v: Py<PyAny>, _tb: Py<PyAny>) -> PyResult<bool> {
+        self.close(py)?;
+        Ok(false)
+    }
+}
+
+/// Every complete record of one `.rpk` file as `(host_rx_ns, sensor_ts_ns, sync, kind, payload)`.
+#[pyfunction]
+fn read_records<'py>(py: Python<'py>, path: PathBuf) -> PyResult<Bound<'py, PyList>> {
+    let r = py.detach(|| StreamReader::open(&path)).map_err(|e| PyIOError::new_err(format!("{}: {e}", path.display())))?;
+    let out = PyList::empty(py);
+    for (_, h, p) in r.iter() {
+        out.append((h.host_rx_ns, h.sensor_ts_ns, h.sync, h.kind, pyo3::types::PyBytes::new(py, p)))?;
+    }
+    Ok(out)
+}
+
 /// Livox points into the Hesai frame: `p @ R.T + t` with `R = Rz(yaw) Ry(pitch) Rx(roll)` (scipy
 /// `from_euler('xyz', [roll, pitch, yaw])`, as `hesai_livox/fuse.py`). `xyz` is float32 (N,3);
 /// `extrinsic` needs `roll`, `pitch`, `yaw` (rad) and `x`, `y`, `z` (m). Computed in f64.
@@ -619,6 +699,8 @@ fn rigpy(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Session>()?;
     m.add_class::<LiveAssembler>()?;
     m.add_class::<TapReader>()?;
+    m.add_class::<StreamWriter>()?;
     m.add_function(wrap_pyfunction!(fuse_transform, m)?)?;
+    m.add_function(wrap_pyfunction!(read_records, m)?)?;
     Ok(())
 }
