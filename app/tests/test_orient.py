@@ -4,7 +4,7 @@ import math
 import numpy as np
 import pytest
 
-from lynx_recorder.orient import VIEW, euler, project, quat_from_tilt, quat_to_R, tilt_from_accel
+from lynx_recorder.orient import VIEW, euler, project, quat_from_euler, quat_from_tilt, quat_to_R, tilt_from_accel
 
 
 def test_tilt_from_known_gravity():
@@ -70,3 +70,24 @@ def test_quality_panel_takes_status_and_imu(qapp):
     assert q.markers['livox'].q is None
     q.resize(340, 600)
     assert not q.grab().isNull()
+
+
+def test_quat_from_euler_round_trips():
+    for rpy in [(0.3, -0.2, 1.0), (-1.0, 0.5, -2.5), (0.0, 0.0, 3.0)]:
+        assert euler(quat_to_R(quat_from_euler(*rpy))) == pytest.approx(rpy)
+
+
+def test_quality_panel_sbg_row_and_marker(qapp):
+    from lynx_recorder.live.quality import QualityPanel
+
+    q = QualityPanel()
+    sbg = lambda crc, ref: {'connected': True, 'rates': {'IMU_SHORT': 10.0}, 'crc_errors': crc, 'bad_etx': 0, 'heading_referenced': ref,
+                            'gnss': {'sv_used': 0, 'cn0_mean': None}, 'ekf': {'roll': 0.1, 'pitch': 0.0, 'yaw': 0.5}}
+    q.on_status({'pid': 1, 't': 10.0, 'sbg': sbg(0, False)}, {}, now=0.0)
+    q.on_status({'pid': 1, 't': 11.0, 'sbg': sbg(3, True)}, {}, now=1.0)
+    assert q.rows['sbg', 'rate'][0].text() == '10.0' and q.rows['sbg', 'sats'][0].text() == '0' and q.rows['sbg', 'cn0'][0].text() == '—'
+    assert [p[1] for p in q.rows['sbg', 'drops'][1].pts] == [3.0]
+    mk = q.markers['sbg']
+    assert mk.yaw_referenced and euler(quat_to_R(mk.q)) == pytest.approx((0.1, 0.0, -0.5))  # NED yaw clockwise -> marker CCW
+    q.on_status({'pid': 1, 't': 12.0, 'sbg': {'connected': False}}, {}, now=2.0)
+    assert mk.q is None and q.rows['sbg', 'rate'][0].text() == '—'

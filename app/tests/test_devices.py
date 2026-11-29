@@ -137,3 +137,24 @@ def test_configure_button_opens_dialog_on_its_sensor(qapp, xdg, monkeypatch, sid
     next(b for b in scr.tiles[sid].findChildren(QPushButton) if b.text() == 'Configure').click()
     assert errors == [] and seen == [(D.IpDialog, True)]
     win.close()
+
+
+def test_sbg_tile_from_rigd_status(qapp, xdg):
+    win, scr = build(qapp, xdg)
+    scr.on_view(view())
+    t = texts(scr.tiles['sbg'])
+    assert 'NOT CONNECTED' in t and 'AUTO' in t and not scr.tiles['sbg'].notes.isVisibleTo(scr.tiles['sbg'])
+    sbg = {'connected': True, 'port': '/dev/ttyUSB0', 'baud': 921600, 'crc_errors': 0, 'bad_etx': 0, 'latency_timer_ms': 16,
+           'rates': {'IMU_SHORT': 10.0},
+           'gnss': {'fix': 'NO_SOLUTION', 'sv_used': 0, 'sv_tracked': 8, 'secondary_used': 6, 'secondary_tracked': 14,
+                    'heading_status': 'INSUFFICIENT_OBS', 'heading_valid': False, 'cn0_mean': None},
+           'health': ['No GNSS fix: 0 satellites used', 'Serial latency 16 ms']}
+    scr.on_view(view('running', 'preview', {'sbg': sbg}, None, 7))
+    t = texts(scr.tiles['sbg'])
+    for want in ('● CONNECTED', '/dev/ttyUSB0', '921600', 'NO FIX', '0 / 8', '6 / 14', 'NOT SOLVED', '—', '0 ERRORS  ·  16 MS LATENCY', '10 HZ'):
+        assert want in t, want
+    assert scr.tiles['sbg'].notes.text() == '▲  No GNSS fix: 0 satellites used\n▲  Serial latency 16 ms'
+    sbg['gnss'].update(heading_valid=True, heading_deg=91.25, heading_acc_deg=0.4, baseline_m=1.02)
+    scr.on_view(view('running', 'preview', {'sbg': sbg}, None, 8))
+    assert '91.2° ±0.4  ·  1.02 M' in texts(scr.tiles['sbg'])
+    win.close()

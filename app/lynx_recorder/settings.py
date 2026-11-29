@@ -18,7 +18,7 @@ DEFAULTS = {
 }
 
 
-STREAM_NAMES = ('hesai', 'livox_points', 'livox_imu')  # what rigd can record today, in its `--streams` order
+STREAM_NAMES = ('hesai', 'livox_points', 'livox_imu', 'sbg')  # what rigd can record today, in its `--streams` order
 
 
 def config_dir() -> Path:

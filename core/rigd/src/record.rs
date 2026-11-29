@@ -71,6 +71,8 @@ pub struct Live {
     pub no_hesai: bool,
     #[arg(long)]
     pub no_livox: bool,
+    #[arg(long)]
+    pub no_sbg: bool,
     /// Streams to record, comma separated (default all): hesai, livox_points, livox_imu, sbg. A sensor is
     /// opened if any of its streams is listed; the other streams of an opened sensor are not written.
     #[arg(long, value_delimiter = ',', value_parser = parse_stream)]
@@ -135,7 +137,7 @@ impl Live {
 
     /// Never with a replay source: tests must not open (and configure) a real SBG on this machine.
     fn sbg_on(&self) -> bool {
-        self.replay_pcap.is_none() && self.wants("sbg")
+        !self.no_sbg && self.replay_pcap.is_none() && self.wants("sbg")
     }
 }
 
@@ -199,7 +201,7 @@ fn data_port(kind: u8) -> u16 {
 /// `rec` None is preview: no session, nothing written but the status file.
 fn record(o: &Live, rec: Option<&Opts>, files: &RunFiles, stop: Arc<AtomicBool>) -> Result<i32> {
     if !o.hesai_on() && !o.livox_on() && !o.sbg_on() {
-        bail!("no sensor to run (--no-hesai, --no-livox and --streams leave nothing)");
+        bail!("no sensor to run (--no-hesai, --no-livox, --no-sbg and --streams leave nothing)");
     }
     let tap_dropped = Arc::new(AtomicU64::new(0));
     let tap = match &o.tap {

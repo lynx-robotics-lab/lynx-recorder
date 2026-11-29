@@ -400,14 +400,15 @@ def test_streams_args():
     from lynx_recorder.live.rigd_client import streams_args
 
     assert streams_args(['livox_imu', 'hesai']) == ['--streams', 'hesai,livox_imu']  # rigd's order
-    assert streams_args(['livox_points', 'sbg', 'zed']) == ['--streams', 'livox_points']  # unknown names dropped
+    assert streams_args(['livox_points', 'sbg', 'zed']) == ['--streams', 'livox_points,sbg']  # unknown names dropped
     assert streams_args(['hesai', 'livox_points', 'livox_imu']) == ['--streams', 'hesai,livox_points,livox_imu']
 
 
 def test_streams_panel_persists_and_reaches_rigd(qapp, win):
     lv = live(win)
-    assert win.settings.streams == ['hesai', 'livox_points', 'livox_imu']  # default: all
+    assert win.settings.streams == ['hesai', 'livox_points', 'livox_imu', 'sbg']  # default: all
     lv.stream_boxes['livox_imu'].setChecked(False)
+    lv.stream_boxes['sbg'].setChecked(False)
     assert win.settings.streams == ['hesai', 'livox_points']
     cmd = win.rigd.command('record', 'x')
     assert cmd[cmd.index('--streams') + 1] == 'hesai,livox_points'
@@ -420,4 +421,5 @@ def test_streams_panel_persists_and_reaches_rigd(qapp, win):
     assert win.settings.streams == ['livox_points']
     win.rigd.stop(False)
     wait_until(qapp, lambda: win.rigd.view()['state'] == 'idle')
-    assert all(b.isEnabled() for b in lv.stream_boxes.values())
+    assert all(b.isEnabled() for n, b in lv.stream_boxes.items() if n != 'sbg')
+    assert lv.stream_boxes['sbg'].isEnabled() == S.sbg_detected({})  # only with a USB serial port to look on

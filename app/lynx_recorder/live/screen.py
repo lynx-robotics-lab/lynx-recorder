@@ -1,12 +1,14 @@
 """Live & Record screen (docs/ui-spec/preview2.py page_live): live viewport and IMU strip on the left; sensor cards and the
 recording panel on the right. All numbers come from rigd's status or from frames the tap actually delivered."""
+import glob
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
 from PySide6.QtCore import QSize
-from PySide6.QtWidgets import QCheckBox, QHBoxLayout, QLabel, QLineEdit, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QCheckBox, QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton, QScrollArea, QVBoxLayout, QWidget
 
 from .. import calibration
 from ..icons import icon
@@ -16,12 +18,14 @@ from ..replay.screen import timecode
 from ..theme import T
 from ..viewport import VERTEX, PointViewport
 from ..widgets import ElidedLabel, H, L, V, div, panel
+from .quality import QualityPanel
 from .rigd_client import safe_name
 from .tap import IMU_WINDOW_NS
 
 DROPOUT_S = 1.0  # no data for longer than this is a dropout (rigd's own event threshold is 250 ms)
 STALE_STATUS_S = 3.0  # a status older than this is not "now": the gap is measured to the wall clock instead
-STREAM_ROWS = (('hesai', 'Hesai points'), ('livox_points', 'Livox points'), ('livox_imu', 'Livox IMU'))
+STREAM_ROWS = (('hesai', 'Hesai points'), ('livox_points', 'Livox points'), ('livox_imu', 'Livox IMU'), ('sbg', 'SBG Ellipse-D'))
+USB_SERIAL = '/sys/bus/usb-serial/devices'  # rigd looks for the SBG on these ttyUSB ports
 UNSYNCED_WARNING = 'Lidars are not synced yet; timestamps will be marked unsynced'
 
 
@@ -92,6 +96,11 @@ def all_synced(raw):
     return bool(h or l) and (not h or hesai_sync(h)[2]) and (not l or livox_sync(l)[1])
 
 
+def sbg_detected(raw):
+    """A USB serial port the SBG could be on is plugged in, or rigd already reads the SBG."""
+    return bool((raw.get('sbg') or {}).get('connected') or glob.glob(USB_SERIAL + '/ttyUSB*'))
+
+
 def hms(seconds):
     s = max(0, int(seconds))
     return f'{s // 3600:02d}:{s // 60 % 60:02d}:{s % 60:02d}'
@@ -154,7 +163,16 @@ class LiveScreen(QWidget):
         h.setSpacing(0)
         h.addWidget(left, 1)
         h.addWidget(div(True))
-        h.addWidget(panel(self.right(), 360))
+        self.quality = QualityPanel()
+        col = QWidget()
+        col.setLayout(V(self.right(), div(), self.quality, spacing=18, margins=(0, 0, 10, 0)))
+        scroll = QScrollArea()  # with the quality panel the column is taller than most screens: it scrolls
+        scroll.setWidget(col)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setStyleSheet('QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; }')
+        h.addWidget(panel(scroll, 360, (20, 18, 6, 18)))
 
         self.rigd.changed.connect(self.on_view)
         self.tap.frame.connect(self.on_frame)
@@ -196,8 +214,12 @@ class LiveScreen(QWidget):
             box = self.stream_boxes[name] = QCheckBox(label)
             box.setChecked(name in self.settings.streams)
             box.toggled.connect(self.streams_changed)
-            streams.addWidget(box)
-        for label in ('SBG Ellipse-D', 'ZED 2i ×2'):  # their drivers come with the devices (B2, B3)
+            if name == 'sbg':
+                self.sbg_note = L('', 'meta')
+                streams.addLayout(H(box, None, self.sbg_note))
+            else:
+                streams.addWidget(box)
+        for label in ('ZED 2i ×2',):  # its driver comes with the device (B3)
             box = QCheckBox(label)
             box.setEnabled(False)
             streams.addLayout(H(box, None, L('CONNECT IN DEVICES', 'meta')))
@@ -209,7 +231,7 @@ class LiveScreen(QWidget):
         (a, self.elapsed, _), (b, self.size, self.eta) = ro('ELAPSED'), ro('NOT RECORDING')
         recording = V(L('Recording', 'h'), self.path, self.name, streams, self.sync_warn, self.rec, H(a, None, b), spacing=10)
 
-        return V(self.sensors_btn, self.alert, hesai, div(), livox, div(), recording, None, spacing=18)
+        return V(self.sensors_btn, self.alert, hesai, div(), livox, div(), recording, spacing=18)
 
     # ---------------------------------------------------------------- actions
     def name_changed(self, text):
@@ -249,8 +271,10 @@ class LiveScreen(QWidget):
         self.v, raw = v, v['raw']
         if raw.get('t') and (not self.prev or raw['t'] != self.prev.get('t')):  # a new 1 Hz sample
             self.grew, self.prev = growth(raw, self.prev), raw
+            self.quality.on_status(raw, self.last['hz'] if self.last else None)
         elif not raw:
             self.prev, self.grew = None, growth({}, None)
+            self.quality.on_status({})
         self.hl = health(raw, self.grew, time.time())
         state, mode = v['state'], v['mode']
         rec = mode == 'record'
@@ -294,6 +318,9 @@ class LiveScreen(QWidget):
         self.name.setEnabled(not rec and not busy)
         for b in self.stream_boxes.values():
             b.setEnabled(not rec and not busy)
+        sbg = sbg_detected(raw)
+        self.stream_boxes['sbg'].setEnabled(not rec and not busy and sbg)
+        self.sbg_note.setText('' if sbg else 'NO USB SERIAL PORT')
         self.rec.setIcon(icon('circle-dot', T['rec'], 18, fill=T['rec']))
         self.rec.setText('  Stop recording' if rec else '  Record')
         self.rec.setEnabled(not busy)
@@ -332,7 +359,7 @@ class LiveScreen(QWidget):
         elif v['mode'] == 'record':
             text, col = f'● RECORDING · {hms(elapsed(raw))}' + ('  ·  DATA DROPOUT' if red else ''), 'rec' if red else None
         else:
-            n = sum(1 for lvl, _ in self.hl.values() if lvl != 'off')
+            n = sum(1 for lvl, _ in self.hl.values() if lvl != 'off') + bool((raw.get('sbg') or {}).get('connected'))
             sync = 'PTP LOCKED' if all_synced(raw) else 'NOT SYNCED'
             text = (f'{n} SENSORS LIVE  ·  {sync}  ·  READY TO RECORD') if not red else 'PREVIEW  ·  DATA DROPOUT'
             col = 'rec' if red else None
@@ -386,6 +413,7 @@ class LiveScreen(QWidget):
             self.view.set_layers(f['layers'], f['packed'], time.monotonic())
             self.layers_uncal = f['uncalibrated']
         self.imu.set_data(f['imu'], f['imu_t'])
+        self.quality.on_imu(f['imu'])
         hz = f['hz']
         if self.v['state'] == 'running':
             self.h_hz.setText(f"{hz['hes']:.1f}")

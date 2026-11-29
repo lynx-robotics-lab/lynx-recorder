@@ -69,6 +69,7 @@ impl Rigd {
     fn spawn(home: &Path, args: &[&str]) -> Self {
         let mut child = Command::new(RIGD)
             .args(args)
+            .arg("--no-sbg") // never the SBG that may be on this PC's USB
             .env("HOME", home)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

@@ -245,7 +245,7 @@ pub fn health(s: &SbgState) -> Vec<String> {
         out.push(format!("Weak signals: mean C/N0 {c:.0} dB-Hz (open sky is 40–50) — antenna obstructed, indoors, or cable loss"));
     }
     if let Some(ms) = s.latency_ms.filter(|&ms| ms > 1) {
-        out.push(format!("Serial latency {ms} ms: USB delivers SBG frames up to {ms} ms late, so host timestamps jitter — Fix sets 1 ms"));
+        out.push(format!("Serial latency {ms} ms: USB delivers SBG frames up to {ms} ms late, so host timestamps jitter — Fix on the Sync screen sets 1 ms"));
     }
     if s.crc_errors + s.bad_etx > 0 {
         out.push(format!("CRC errors on the serial link ({} bad frames) — check cable/connector or USB interference", s.crc_errors + s.bad_etx));

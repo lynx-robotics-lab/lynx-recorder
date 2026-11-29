@@ -36,7 +36,7 @@ def no_lidar_traffic(monkeypatch):
         return wrapped
 
     if "LYNX_RIGD_EXTRA_ARGS" not in os.environ:  # a rigd started without a replay would talk to the lidars: this makes it refuse to start
-        monkeypatch.setenv("LYNX_RIGD_EXTRA_ARGS", "--no-hesai --no-livox")
+        monkeypatch.setenv("LYNX_RIGD_EXTRA_ARGS", "--no-hesai --no-livox --no-sbg")  # nor the SBG on this PC's USB
     monkeypatch.setattr(sc, "RIG_NIC_FILE", "/nonexistent/rig-nic")  # this PC's installed rig-nic must not pick the NIC
     monkeypatch.delenv("LYNX_HELPER", raising=False)  # tests that want a helper set a fake one; the real one is never used
     real_ping, real_http = sc.ping, sc.http_reachable

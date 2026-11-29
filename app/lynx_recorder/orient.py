@@ -69,6 +69,13 @@ def quat_from_tilt(roll, pitch):
     return (cp * cr, cp * sr, sp * cr, -sp * sr)  # Ry(-pitch) * Rx(roll)
 
 
+def quat_from_euler(roll, pitch, yaw):
+    """Quaternion (w, x, y, z) of Rz(yaw) Ry(-pitch) Rx(roll), this module's convention (yaw counter-clockwise from above)."""
+    w, x, y, z = quat_from_tilt(roll, pitch)
+    c, s = math.cos(yaw / 2), math.sin(yaw / 2)
+    return (c * w - s * z, c * x - s * y, c * y + s * x, c * z + s * w)
+
+
 class OrientationMarker(QWidget):
     """Body box and axes on the left; label and roll / pitch / yaw on the right. `set_quat(None)` greys it out."""
 
@@ -116,7 +123,7 @@ class OrientationMarker(QWidget):
             lines = [f'R  {math.degrees(roll):+.1f}°', f'P  {math.degrees(pitch):+.1f}°',
                      f'Y  {math.degrees(yaw):+.1f}°' if self.yaw_referenced else 'Y  —']
         else:
-            lines = ['NOT CONNECTED']
+            lines = ['NO DATA']  # 'NOT CONNECTED' does not fit beside the box
         for k, text in enumerate(lines):
             p.drawText(QRectF(x, 24 + k * 14, w, 14), Qt.AlignLeft | Qt.AlignVCenter, text)
         p.end()
