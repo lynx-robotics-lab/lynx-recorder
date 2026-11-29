@@ -24,8 +24,19 @@ _live = set()  # running QProcesses (keeps them referenced; `settle` waits for t
 # stop calling the helper, so a user not yet in the lynx-recorder group (no re-login since install) is not asked for a
 # password every few seconds; buttons the user clicks still ask.
 PKEXEC_DENIED = (126, 127)
-NO_AUTH = 'Not authorized without a password: log out and back in once after installing (the lynx-recorder group applies at login)'
+NO_AUTH = 'Not in the lynx-recorder group yet: reboot once after installing (a re-login is not enough when user lingering is on)'
 denied = False
+
+
+def in_group(name='lynx-recorder'):
+    """Whether this process holds the group polkit lets run the helper without a password. Not yet after install
+    until a re-login, and with lingering (`loginctl enable-linger`) not until a reboot: the user's systemd manager,
+    and so GNOME and every app it starts, keeps the old group list."""
+    import grp
+    try:
+        return grp.getgrnam(name).gr_gid in os.getgroups()
+    except KeyError:
+        return False
 
 
 def _program():
@@ -129,8 +140,8 @@ class Ptp:
 
     def refresh_role(self, done):
         """Ask for the role again (the Sync tab, while visible); `done()` after it is stored. One call at a time."""
-        if self._asking or not installed() or denied:
-            return
+        if self._asking or not installed() or denied or (os.environ.get('LYNX_TESTING') != '1' and not in_group()):
+            return  # a background poll must never pop a password dialog
         self._asking = True
 
         def got(r):
