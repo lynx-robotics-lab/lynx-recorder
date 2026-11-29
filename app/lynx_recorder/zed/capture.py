@@ -9,7 +9,8 @@
 - Preview: latest left rectified image in /dev/shm/lynx-zed-<serial> (see shm.py); full resolution while
   shm.full_res_flag(serial) exists or with --preview-width 0.
 - Status JSON every 500 ms at shm.status_path(serial) (/run/user/<uid>/lynx-zed-<serial>.json), with the latest IMU
-  orientation as `imu_quat_xyzw` (the SDK's fused IMU pose, camera frame: x right, y down, z forward).
+  orientation as `imu_quat_xyzw` (the SDK's fused IMU pose, camera frame: x right, y down, z forward), and `intrinsics`:
+  the factory pinhole of the rectified left image at the camera resolution (fx fy cx cy width height, px; baseline_m).
 - Normally run by rigd (`rigd preview|record --zed SERIAL:RES:FPS`), which restarts, stops and records it.
 - SIGTERM/SIGINT: stop, close the SVO and streams, final state 'stopped'. Exit 0 on a clean stop, 1 on failure.
 
@@ -229,7 +230,7 @@ class Capture:
             'imu_hz': 0.0, 'temperature_c': {}, 'link_mbps': None, 'exposure_pct': None, 'exposure_us': None,
             'gain': None, 'exposure_cap_ms': a.exposure_cap_ms, 'exposure_mode': None, 'recording': a.record,
             'svo_bytes': 0, 'rpk_bytes': 0, 'imu_records': 0, 'latency_ms': None, 'priority': None,
-            'imu_quat_xyzw': None, 'clock': None, 'preview': shm.shm_path(a.serial), 'state': 'opening', 'error': None, 'pid': os.getpid(),
+            'imu_quat_xyzw': None, 'intrinsics': None, 'clock': None, 'preview': shm.shm_path(a.serial), 'state': 'opening', 'error': None, 'pid': os.getpid(),
             'updated_ns': 0,
         }
         self.status_file = shm.status_path(a.serial)
@@ -302,7 +303,11 @@ class Capture:
             return (f'camera opened at {cc.resolution.width}x{cc.resolution.height}@{cc.fps:g} '
                     f'instead of {a.resolution}@{a.fps}')
         self.full = (cc.resolution.width, cc.resolution.height)
-        self.publish(model=str(ci.camera_model), fw=cc.firmware_version,
+        cp = cc.calibration_parameters  # the rectified pair (calibration_parameters_raw is the unrectified one)
+        lc = cp.left_cam
+        self.publish(intrinsics={'fx': lc.fx, 'fy': lc.fy, 'cx': lc.cx, 'cy': lc.cy, 'width': self.full[0], 'height': self.full[1],
+                                 'baseline_m': cp.get_camera_baseline() / 1000, 'image': 'left rectified'},  # baseline in InitParameters' mm
+                     model=str(ci.camera_model), fw=cc.firmware_version,
                      clock=f'host CLOCK_REALTIME ({self.cam.get_timestamp_clock()}), SDK-synthesised')
         self.setup_exposure()
         if a.record:

@@ -2,6 +2,7 @@
 
 `calibration.json` is flat (`x, y, z` in metres, `roll, pitch, yaw` in radians, plus `utc`, `note`, `metrics`):
 rigd copies it verbatim into each session, and `rigpy.fuse_transform` reads those six keys directly.
+Camera extrinsics live beside them under `cameras: {serial: {...}}` (`save_camera`); a new lidar calibration keeps them.
 """
 import json
 import math
@@ -41,9 +42,35 @@ def save_new(extrinsic, metrics, note=''):
     now = datetime.now(timezone.utc)
     entry = {k: float(extrinsic[k]) for k in KEYS}
     entry.update(utc=now.isoformat(timespec='milliseconds').replace('+00:00', 'Z'), note=note, metrics=dict(metrics or {}))
+    if (cams := _raw().get('cameras')):
+        entry['cameras'] = cams
     _write(config_dir() / 'calibration.json', entry)  # first: the active file is never behind the history
     _write(config_dir() / 'calibrations' / f"{now.strftime('%Y-%m-%dT%H-%M-%S.%f')}Z.json", entry)
     return entry
+
+
+def _raw():
+    """calibration.json as a dict ({} when absent or unreadable)."""
+    try:
+        v = json.loads((config_dir() / 'calibration.json').read_text())
+    except (OSError, ValueError):
+        return {}
+    return v if isinstance(v, dict) else {}
+
+
+def cameras():
+    """{serial (str): camera entry} from calibration.json."""
+    c = _raw().get('cameras')
+    return c if isinstance(c, dict) else {}
+
+
+def save_camera(serial, entry):
+    """Store camera `serial`'s calibration under `cameras`, keeping every other key (the lidar extrinsic). Atomic."""
+    load_latest()  # a first run imports the lidar extrinsic before this file exists
+    cal = _raw()
+    cal['cameras'] = {**(cal.get('cameras') if isinstance(cal.get('cameras'), dict) else {}), str(serial): entry}
+    _write(config_dir() / 'calibration.json', cal)
+    return cal
 
 
 def load_latest():
