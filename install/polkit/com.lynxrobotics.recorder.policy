@@ -5,7 +5,7 @@
   <vendor>Lynx Robotics</vendor>
   <action id="com.lynxrobotics.recorder.helper">
     <description>Run the Lynx Recorder rig helper</description>
-    <message>Authentication is required to configure PTP, the rig network, socket buffers and the serial latency</message>
+    <message>Authentication is required to configure PTP, the rig network, socket buffers, the serial latency and stable serial port names</message>
     <defaults>
       <allow_any>auth_admin</allow_any>
       <allow_inactive>auth_admin</allow_inactive>

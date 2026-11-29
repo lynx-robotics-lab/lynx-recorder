@@ -153,7 +153,7 @@ def test_sbg_tile_from_rigd_status(qapp, xdg):
     t = texts(scr.tiles['sbg'])
     for want in ('● CONNECTED', '/dev/ttyUSB0', '921600', 'NO FIX', '0 / 8', '6 / 14', 'NOT SOLVED', '—', '0 ERRORS  ·  16 MS LATENCY', '10 HZ'):
         assert want in t, want
-    assert scr.tiles['sbg'].notes.text() == '▲  No GNSS fix: 0 satellites used\n▲  Serial latency 16 ms'
+    assert scr.tiles['sbg'].notes.text() == f'▲  No GNSS fix: 0 satellites used\n▲  Serial latency 16 ms\n▲  {D.NOT_PINNED}'
     sbg['gnss'].update(heading_valid=True, heading_deg=91.25, heading_acc_deg=0.4, baseline_m=1.02)
     scr.on_view(view('running', 'preview', {'sbg': sbg}, None, 8))
     assert '91.2° ±0.4  ·  1.02 M' in texts(scr.tiles['sbg'])
@@ -273,3 +273,102 @@ def test_sbg_result_parsing():
     assert D.sbg_result('x\n{"ok": false, "detail": "save failed"}\n') == 'FAILED  ·  save failed'
     assert D.sbg_result('Traceback\nOSError: busy\n') == 'FAILED  ·  OSError: busy'
     assert D.sbg_result('') == 'FAILED  ·  no output'
+
+
+FAKE_HELPER = """#!/usr/bin/env python3
+import json, os, sys
+a = sys.argv[1:]
+open(os.environ['FAKE_LOG'], 'a').write(' '.join(a) + '\\n')
+ok = not os.environ.get('FAKE_FAIL')
+print(json.dumps({'ok': ok, 'action': ' '.join(a[:2]), 'detail': 'AU04YIPF -> /dev/lynx-sbg' if ok else 'no usable USB serial number'}))
+sys.exit(0 if ok else 1)
+"""
+
+
+def fake_helper(tmp_path, monkeypatch, fail=False):
+    exe, log = tmp_path / 'fake-helper', tmp_path / 'calls.log'
+    exe.write_text(FAKE_HELPER)
+    exe.chmod(0o755)
+    log.write_text('')
+    monkeypatch.setenv('LYNX_HELPER', str(exe))
+    monkeypatch.setenv('FAKE_LOG', str(log))
+    if fail:
+        monkeypatch.setenv('FAKE_FAIL', '1')
+    return log
+
+
+def wait_for(cond, timeout=15.0):
+    import time
+    from PySide6.QtWidgets import QApplication
+    end = time.monotonic() + timeout
+    while not cond():
+        assert time.monotonic() < end, 'timed out'
+        QApplication.processEvents()
+        time.sleep(0.005)
+
+
+SBG_USB = {'connected': True, 'port': '/dev/ttyUSB0', 'baud': 921600, 'crc_errors': 0, 'bad_etx': 0,
+           'adapter': {'vendor': '0403', 'product': '6001', 'serial': 'AU04YIPF'}}
+
+
+def test_sbg_pin_target_and_rows():
+    assert D.sbg_pin_target(SBG_USB) == ('ttyUSB0', 'AU04YIPF')
+    assert D.sbg_pin_target({**SBG_USB, 'port': '/dev/ttyACM3'}) == ('ttyACM3', 'AU04YIPF')
+    for bad in (None, {}, {**SBG_USB, 'connected': False}, {**SBG_USB, 'pinned': True}, {**SBG_USB, 'adapter': {'serial': None}},
+                {**SBG_USB, 'port': '/dev/lynx-sbg'}, {**SBG_USB, 'port': '/dev/ttyUSB0; rm'}, {**SBG_USB, 'port': None}):
+        assert D.sbg_pin_target(bad) is None, bad
+    pinned = {**SBG_USB, 'port': '/dev/lynx-sbg', 'pinned': True}
+    rows, health = D.sbg_rows(pinned)
+    assert ('PORT', '/dev/lynx-sbg (pinned to AU04YIPF)') in rows and D.NOT_PINNED not in health
+    assert D.NOT_PINNED in D.sbg_rows(SBG_USB)[1]
+    assert D.NOT_PINNED not in D.sbg_rows({**SBG_USB, 'connected': False})[1] and D.sbg_rows(None)[1] == []
+
+
+def test_sbg_pin_button_calls_the_helper(qapp, xdg, tmp_path, monkeypatch):
+    log = fake_helper(tmp_path, monkeypatch)
+    win, scr = build(qapp, xdg)
+    scr.on_view(view())
+    assert not scr.pin_btn.isVisibleTo(scr)  # not connected
+    scr.on_view(view('running', 'preview', {'sbg': SBG_USB}, None, 7))
+    assert scr.pin_btn.isVisibleTo(scr) and scr.pin_btn.text() == 'Pin this device'
+    assert D.NOT_PINNED in scr.tiles['sbg'].notes.text()
+    monkeypatch.setattr(scr.rigd, 'view', lambda: view('running', 'preview', {'sbg': SBG_USB}, None, 7))
+    scr.pin_btn.click()
+    assert not scr.pin_btn.isEnabled()
+    wait_for(lambda: not scr.pinning)
+    assert [c for c in log.read_text().splitlines() if c.startswith('serial')] == ['serial pin sbg ttyUSB0']
+    assert not scr.pin_btn.isVisibleTo(scr) and 'PINNED  ·  AU04YIPF is /dev/lynx-sbg' in scr.tiles['sbg'].notes.text()
+    assert D.NOT_PINNED not in scr.tiles['sbg'].notes.text()
+    win.close()
+
+
+def test_sbg_pin_failure_is_shown(qapp, xdg, tmp_path, monkeypatch):
+    log = fake_helper(tmp_path, monkeypatch, fail=True)
+    win, scr = build(qapp, xdg)
+    v = view('running', 'preview', {'sbg': SBG_USB}, None, 7)
+    monkeypatch.setattr(scr.rigd, 'view', lambda: v)
+    scr.on_view(v)
+    scr.pin_btn.click()
+    wait_for(lambda: not scr.pinning)
+    assert 'PIN FAILED  ·  no usable USB serial number' in scr.tiles['sbg'].notes.text()
+    assert scr.pin_btn.isVisibleTo(scr) and scr.pin_btn.isEnabled()  # can retry
+    win.close()
+
+
+def test_sbg_pin_shows_pinned_port_and_no_button(qapp, xdg):
+    win, scr = build(qapp, xdg)
+    scr.on_view(view('running', 'preview', {'sbg': {**SBG_USB, 'port': '/dev/lynx-sbg', 'pinned': True}}, None, 7))
+    assert '/dev/lynx-sbg (pinned to AU04YIPF)' in texts(scr.tiles['sbg'])
+    assert not scr.pin_btn.isVisibleTo(scr) and D.NOT_PINNED not in scr.tiles['sbg'].notes.text()
+    win.close()
+
+
+def test_helper_serial_pin_validates_before_running(monkeypatch):
+    from lynx_recorder.system import helper
+    ran, got = [], []
+    monkeypatch.setattr(helper, 'run', lambda args, done=None: ran.append(args))
+    for role, tty in (('nobody', 'ttyUSB0'), ('sbg', 'ttyUSB0;id'), ('sbg', '../ttyUSB0'), ('sbg"', 'ttyUSB0'), ('sbg', 'ttyS0')):
+        helper.serial_pin(role, tty, got.append)
+    assert ran == [] and len(got) == 5 and not any(r['ok'] for r in got)
+    helper.serial_pin('sbg', 'ttyACM1')
+    assert ran == [['serial', 'pin', 'sbg', 'ttyACM1']]

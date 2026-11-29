@@ -1,7 +1,10 @@
 //! SBG Ellipse-D over its FTDI USB-to-serial cable (sbgECom, docs/spikes/2026-11-29-sbgecom.md).
 //!
-//! Serial is opened with termios (raw 8N1, no flow control; no libudev). The port is `--sbg-port` or the first
-//! `ttyUSB*` (FTDI 0403 first) that shows CRC-valid sbgECom frames; the baud is probed. Each frame is recorded
+//! Serial is opened with termios (raw 8N1, no flow control; no libudev). The port is `--sbg-port`, else
+//! `/dev/lynx-sbg` when it exists (the udev name the helper's `serial pin sbg` makes: then nothing else is ever opened),
+//! else the first FTDI/CP210x/CH340 `ttyUSB*` or `ttyACM*` (FTDI first, never one that another `/dev/lynx-*` names)
+//! that shows CRC-valid sbgECom frames; the baud is probed, listening only: nothing is written to a port before
+//! CRC-valid sbgECom frames were seen on it. Each frame is recorded
 //! whole (sync to ETX, so the `.rpk` replays byte for byte) as one kind-4 record:
 //! - `host_rx_ns`: CLOCK_REALTIME when the read that delivered it returned (frames of one read share it);
 //! - `sensor_ts_ns`: the device TIME_STAMP (µs since power-up, u32) unwrapped into a 64-bit counter, ×1000;
@@ -32,6 +35,11 @@ pub const BAUDS: [u32; 4] = [921_600, 115_200, 230_400, 460_800];
 const PROBE: Duration = Duration::from_millis(600);
 const MIN_FRAMES: usize = 3;
 const USB_SERIAL: &str = "/sys/bus/usb-serial/devices";
+const SYS_TTY: &str = "/sys/class/tty";
+/// The stable name of the SBG's port (see `select_ports`).
+pub const PINNED: &str = "lynx-sbg";
+/// USB vendors whose serial adapters are probed when unpinned: FTDI, Silicon Labs CP210x, WCH CH340/CH341 (and any CDC ACM).
+const PROBE_VENDORS: [&str; 3] = ["0403", "10c4", "1a86"];
 const CLASS_CMD: u8 = 0x10;
 const CMD_ACK: u8 = 0;
 const CMD_OUTPUT_CONF: u8 = 30;
@@ -360,31 +368,56 @@ fn probe(f: &mut File, baud: u32) -> usize {
     n
 }
 
-/// The USB device above a `ttyUSBn` (its interface's parent).
-fn usb_dev(tty: &str) -> Option<PathBuf> {
-    let p = std::fs::canonicalize(Path::new(USB_SERIAL).join(tty)).ok()?;
-    Some(p.parent()?.parent()?.to_path_buf())
+/// The USB device above a tty (`ttyUSBn` sits one level deeper than `ttyACMn`): the nearest ancestor with an `idVendor`.
+fn usb_dev(sys_tty: &Path, tty: &str) -> Option<PathBuf> {
+    let p = std::fs::canonicalize(sys_tty.join(tty)).ok()?;
+    p.ancestors().skip(1).take(8).find(|d| d.join("idVendor").is_file()).map(Path::to_path_buf)
 }
 
 fn sysfs(p: &Path) -> Option<String> {
     std::fs::read_to_string(p).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
-/// `ttyUSB*` names, FTDI (vendor 0403) first, each group in number order.
-pub fn candidate_ports() -> Vec<String> {
-    let mut v: Vec<(bool, u32, String)> = std::fs::read_dir(USB_SERIAL)
+/// The device nodes to try, in order.
+/// - `dev/lynx-sbg` exists: only it (pinned; no other port is looked at).
+/// - else the FTDI/CP210x/CH340 `ttyUSB*` and all `ttyACM*` that have a node in `dev` and that no other `dev/lynx-*`
+///   symlink points at (those belong to another sensor), FTDI first, each group in number order.
+pub fn select_ports(dev: &Path, sys_tty: &Path) -> Vec<PathBuf> {
+    let pinned = dev.join(PINNED);
+    if pinned.exists() {
+        return vec![pinned];
+    }
+    let taken: Vec<PathBuf> = std::fs::read_dir(dev)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("lynx-") && e.path().is_symlink())
+        .filter_map(|e| std::fs::canonicalize(e.path()).ok())
+        .collect();
+    let mut v: Vec<(bool, bool, u32, PathBuf)> = std::fs::read_dir(sys_tty)
         .into_iter()
         .flatten()
         .flatten()
         .filter_map(|e| {
             let n = e.file_name().to_string_lossy().into_owned();
-            let num = n.strip_prefix("ttyUSB")?.parse().ok()?;
-            let ftdi = usb_dev(&n).and_then(|d| sysfs(&d.join("idVendor"))).as_deref() == Some("0403");
-            Some((!ftdi, num, n))
+            let (acm, num) = match (n.strip_prefix("ttyUSB"), n.strip_prefix("ttyACM")) {
+                (Some(k), _) => (false, k.parse().ok()?),
+                (_, Some(k)) => (true, k.parse().ok()?),
+                _ => return None,
+            };
+            let node = dev.join(&n);
+            if taken.contains(&std::fs::canonicalize(&node).ok()?) {
+                return None;
+            }
+            let vendor = usb_dev(sys_tty, &n).and_then(|d| sysfs(&d.join("idVendor")))?;
+            if !acm && !PROBE_VENDORS.contains(&vendor.as_str()) {
+                return None;
+            }
+            Some((vendor != "0403", acm, num, node))
         })
         .collect();
     v.sort();
-    v.into_iter().map(|(_, _, n)| n).collect()
+    v.into_iter().map(|t| t.3).collect()
 }
 
 fn tty_name(port: &Path) -> Option<String> {
@@ -398,6 +431,7 @@ pub fn latency_ms(tty: &str) -> Option<u32> {
 
 /// The open port: path, baud and what sysfs says about the adapter.
 struct Link {
+    pinned: bool,
     file: File,
     port: String,
     tty: Option<String>,
@@ -409,10 +443,10 @@ struct Link {
 fn connect(want: Option<&Path>, last_baud: Option<u32>) -> std::result::Result<Link, String> {
     let ports: Vec<PathBuf> = match want {
         Some(p) => vec![p.to_path_buf()],
-        None => candidate_ports().into_iter().map(|n| Path::new("/dev").join(n)).collect(),
+        None => select_ports(Path::new("/dev"), Path::new(SYS_TTY)),
     };
     if ports.is_empty() {
-        return Err("no USB serial port (ttyUSB*) found".into());
+        return Err("no USB serial port (ttyUSB*/ttyACM*) found".into());
     }
     let mut bauds: Vec<u32> = last_baud.into_iter().collect();
     bauds.extend(BAUDS.iter().filter(|b| Some(**b) != last_baud));
@@ -425,14 +459,19 @@ fn connect(want: Option<&Path>, last_baud: Option<u32>) -> std::result::Result<L
                 continue;
             }
         };
+        let orig = termios::tcgetattr(&f).ok();
         if let Some(&baud) = bauds.iter().find(|&&b| probe(&mut f, b) >= MIN_FRAMES) {
             let _ = termios::tcflush(&f, FlushArg::TCIFLUSH);
             let tty = tty_name(p);
-            let dev = tty.as_deref().and_then(usb_dev);
+            let dev = tty.as_deref().and_then(|t| usb_dev(Path::new(SYS_TTY), t));
             let attr = |k: &str| dev.as_ref().and_then(|d| sysfs(&d.join(k)));
             let adapter = json!({"vendor": attr("idVendor"), "product": attr("idProduct"), "manufacturer": attr("manufacturer"),
                                  "name": attr("product"), "serial": attr("serial")});
-            return Ok(Link { file: f, port: p.display().to_string(), tty, baud, adapter });
+            let pinned = p.file_name().is_some_and(|n| n == PINNED);
+            return Ok(Link { pinned, file: f, port: p.display().to_string(), tty, baud, adapter });
+        }
+        if let Some(t) = orig {
+            let _ = termios::tcsetattr(&f, SetArg::TCSANOW, &t); // not an SBG: leave the port as found
         }
         why.push(format!("{}: no sbgECom frames at {}", p.display(), bauds.iter().map(|b| b.to_string()).collect::<Vec<_>>().join("/")));
     }
@@ -445,6 +484,8 @@ fn connect(want: Option<&Path>, last_baud: Option<u32>) -> std::result::Result<L
 struct Shared {
     state: SbgState,
     port: Option<String>,
+    /// The port is the stable `/dev/lynx-sbg` (pinned by serial number).
+    pinned: bool,
     tty: Option<String>,
     baud: Option<u32>,
     adapter: Value,
@@ -518,6 +559,7 @@ impl Worker {
             Ok(l) => {
                 let mut s = self.lock();
                 s.port = Some(l.port.clone());
+                s.pinned = l.pinned;
                 s.tty = l.tty.clone();
                 s.baud = Some(l.baud);
                 s.adapter = l.adapter.clone();
@@ -812,7 +854,7 @@ impl Sensor for Sbg {
             ip: s.port.clone().unwrap_or_default(),
             firmware: s.info.as_ref().and_then(|i| i["firmware"].as_str()).map(String::from),
             settings: json!({
-                "port": s.port, "baud": s.baud, "adapter": s.adapter,
+                "port": s.port, "pinned": s.pinned, "baud": s.baud, "adapter": s.adapter,
                 "latency_timer_ms": s.tty.as_deref().and_then(latency_ms),
                 "device_serial": s.info.as_ref().map(|i| i["serial"].clone()),
                 "device": s.info,
@@ -836,6 +878,8 @@ impl Sensor for Sbg {
         let last = self.last_rx_ns.load(Relaxed);
         let o = d.as_object_mut().expect("object");
         o.insert("port".into(), json!(s.port));
+        o.insert("pinned".into(), json!(s.pinned));
+        o.insert("stable_path".into(), json!(s.port.as_ref().filter(|_| s.pinned)));
         o.insert("baud".into(), json!(s.baud));
         o.insert("adapter".into(), s.adapter.clone());
         o.insert("device".into(), json!(s.info));
@@ -942,4 +986,80 @@ mod tests {
         let bytes: Vec<u8> = frames.iter().flat_map(|f| encode_frame(f.class, f.id, &f.payload)).collect();
         assert_eq!(bytes, CAP);
     }
+    /// A fake /dev and /sys/class/tty: `usb(tty, vendor)` makes the node and the sysfs entry (ttyUSB one level deeper).
+    struct Fake(PathBuf);
+
+    impl Fake {
+        fn new(name: &str) -> Self {
+            let root = std::env::temp_dir().join(format!("sbg-ports-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            for d in ["dev", "sys-tty", "devices"] {
+                std::fs::create_dir_all(root.join(d)).unwrap();
+            }
+            Fake(root)
+        }
+        fn usb(&self, tty: &str, vendor: &str) {
+            std::fs::write(self.0.join("dev").join(tty), "").unwrap();
+            let usb = self.0.join("devices").join(format!("usb-{tty}"));
+            let leaf = if tty.starts_with("ttyUSB") { usb.join("1-2:1.0").join(tty).join("tty").join(tty) } else { usb.join("1-2:1.0/tty").join(tty) };
+            std::fs::create_dir_all(&leaf).unwrap();
+            std::fs::write(usb.join("idVendor"), format!("{vendor}\n")).unwrap();
+            std::os::unix::fs::symlink(&leaf, self.0.join("sys-tty").join(tty)).unwrap();
+        }
+        fn link(&self, name: &str, target: &str) {
+            std::os::unix::fs::symlink(self.0.join("dev").join(target), self.0.join("dev").join(name)).unwrap();
+        }
+        fn select(&self) -> Vec<String> {
+            select_ports(&self.0.join("dev"), &self.0.join("sys-tty")).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect()
+        }
+    }
+
+    impl Drop for Fake {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn pinned_name_is_the_only_port_tried() {
+        let f = Fake::new("pinned");
+        f.usb("ttyUSB0", "0403");
+        f.usb("ttyUSB1", "0403");
+        f.usb("ttyACM0", "1546");
+        f.link("lynx-sbg", "ttyUSB1");
+        assert_eq!(f.select(), ["lynx-sbg"]);
+    }
+
+    #[test]
+    fn unpinned_probes_only_serial_chips_ftdi_first_and_skips_other_sensors() {
+        let f = Fake::new("unpinned");
+        f.usb("ttyUSB0", "067b"); // Prolific: not probed
+        f.usb("ttyUSB1", "10c4"); // CP210x
+        f.usb("ttyUSB2", "0403"); // FTDI: first
+        f.usb("ttyUSB3", "0403"); // FTDI, but another sensor's
+        f.usb("ttyUSB10", "1a86"); // CH340
+        f.usb("ttyACM0", "1546"); // any ACM
+        f.link("lynx-vectornav", "ttyUSB3");
+        assert_eq!(f.select(), ["ttyUSB2", "ttyUSB1", "ttyUSB10", "ttyACM0"]);
+    }
+
+    #[test]
+    fn unpinned_skips_ports_without_a_node_or_usb_parent() {
+        let f = Fake::new("nonode");
+        f.usb("ttyUSB0", "0403");
+        std::fs::remove_file(f.0.join("dev/ttyUSB0")).unwrap(); // unplugged: sysfs entry lingers
+        std::fs::create_dir_all(f.0.join("devices/ttyS0")).unwrap(); // not USB
+        std::os::unix::fs::symlink(f.0.join("devices/ttyS0"), f.0.join("sys-tty/ttyUSB5")).unwrap();
+        std::fs::write(f.0.join("dev/ttyUSB5"), "").unwrap();
+        assert!(f.select().is_empty());
+    }
+
+    #[test]
+    fn dangling_pinned_symlink_is_not_pinned() {
+        let f = Fake::new("dangling");
+        f.usb("ttyUSB0", "0403");
+        std::os::unix::fs::symlink(f.0.join("dev/gone"), f.0.join("dev/lynx-sbg")).unwrap();
+        assert_eq!(f.select(), ["ttyUSB0"]);
+    }
+
 }

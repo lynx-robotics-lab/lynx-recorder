@@ -7,6 +7,7 @@ and no recording is left running in the background. Tests point `LYNX_HELPER` at
 """
 import json
 import os
+import re
 
 from PySide6.QtCore import QProcess
 
@@ -16,6 +17,8 @@ HELPER = '/usr/libexec/lynx-recorder/lynx-rig-helper'
 PKEXEC = '/usr/bin/pkexec'
 NOT_INSTALLED = 'Install the Lynx Recorder .deb package to fix this from the app'
 ROLES = {'MASTER': 'master', 'SLAVE': 'slave'}  # helper portState -> subtitle role; anything else says nothing
+SERIAL_ROLES = ('sbg', 'vectornav', 'witmotion', 'gnss2', 'imu2')  # /dev/lynx-<role>; keep in step with the helper's ROLES
+SERIAL_TTY = re.compile(r'tty(USB|ACM)[0-9]{1,3}')
 _live = set()  # running QProcesses (keeps them referenced; `settle` waits for them)
 
 
@@ -67,6 +70,16 @@ def run(args, done=None):
     p.finished.connect(fin)
     p.errorOccurred.connect(lambda e: fin() if e == QProcess.FailedToStart else None)
     p.start(prog[0], [*prog[1:], *map(str, args)])
+
+
+def serial_pin(role, tty, done=None):
+    """Pin `tty`'s adapter (by its USB serial number) to /dev/lynx-<role>. Refuses an unknown role or a malformed tty name
+    before anything runs; `done(reply)` as in `run`."""
+    if role not in SERIAL_ROLES or not SERIAL_TTY.fullmatch(tty):
+        if done:
+            done({'ok': False, 'detail': f'cannot pin {role!r} to {tty!r}'})
+        return
+    run(['serial', 'pin', role, tty], done)
 
 
 def settle(ms=8000):

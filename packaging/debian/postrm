@@ -12,7 +12,8 @@ remove|purge)
     ;;
 esac
 if [ "$1" = purge ]; then
-    rm -rf /etc/lynx-recorder /etc/sysctl.d/90-lynx-recorder.conf   # the optional NIC pin; the rmem/wmem sysctl drop-in the helper wrote
+    rm -rf /etc/lynx-recorder /etc/sysctl.d/90-lynx-recorder.conf /etc/udev/rules.d/70-lynx-serial.rules   # the optional NIC pin; the rmem/wmem sysctl drop-in and the serial pins the helper wrote
+    if command -v udevadm >/dev/null 2>&1 && [ -d /run/udev ]; then udevadm control --reload-rules || true; fi
     if getent group lynx-recorder >/dev/null; then groupdel lynx-recorder || true; fi
 fi
 exit 0

@@ -80,7 +80,7 @@ pub struct Live {
     /// listed; the other streams of an opened lidar are not written (a ZED always writes both).
     #[arg(long, value_delimiter = ',', value_parser = parse_stream)]
     pub streams: Option<Vec<String>>,
-    /// SBG serial port (default: auto, the first ttyUSB* showing sbgECom frames, FTDI adapters first).
+    /// SBG serial port (default: /dev/lynx-sbg when it exists, else the first FTDI/CP210x/CH340 ttyUSB* or ttyACM* showing sbgECom frames, FTDI first; ports another /dev/lynx-* names are skipped).
     #[arg(long)]
     pub sbg_port: Option<PathBuf>,
     /// Set the SBG outputs on connect (IMU 200 Hz, EKF quaternion 50 Hz; RAM only, never saved). `--sbg-config false` keeps what it streams.

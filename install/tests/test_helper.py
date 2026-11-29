@@ -282,3 +282,178 @@ def test_usb_latency_writes(h, capsys, usb):
 def test_udev_rule():
     rule = (HELPER.parents[1] / "udev/99-lynx-sbg-latency.rules").read_text().splitlines()
     assert 'ACTION=="add", SUBSYSTEM=="usb-serial", DRIVERS=="ftdi_sio", ATTR{latency_timer}="1"' in rule
+
+
+# ---- serial pin / unpin / list: stable /dev/lynx-<role> names ------------------------------------------------------
+
+SBG_RULE = ('SUBSYSTEM=="tty", ATTRS{idVendor}=="0403", ATTRS{idProduct}=="6001", ATTRS{serial}=="AU04YIPF", '
+            'SYMLINK+="lynx-sbg", GROUP="dialout", MODE="0660"')
+
+
+@pytest.fixture
+def ser(h, monkeypatch, tmp_path):
+    """A fake sysfs: /sys/class/tty/<tty> -> a USB device dir with ids. ttyUSB* sit one level deeper than ttyACM*."""
+    dev, cls = tmp_path / "devices", tmp_path / "sys-tty"
+    cls.mkdir()
+    rules = tmp_path / "70.rules"
+    monkeypatch.setattr(h, "SYS_TTY", str(cls))
+    monkeypatch.setattr(h, "SERIAL_RULES", str(rules))
+
+    def add(tty, vid, pid, serial):
+        usbdev = dev / ("usb-" + tty)
+        usbdev.mkdir(parents=True)
+        (usbdev / "idVendor").write_text(vid + "\n")
+        (usbdev / "idProduct").write_text(pid + "\n")
+        if serial is not None:
+            (usbdev / "serial").write_text(serial + "\n")
+        leaf = usbdev / "1-2:1.0" / tty / "tty" / tty if tty.startswith("ttyUSB") else usbdev / "1-2:1.0" / "tty" / tty
+        leaf.mkdir(parents=True)
+        (cls / tty).symlink_to(leaf)
+    add("ttyUSB0", "0403", "6001", "AU04YIPF")
+    add("ttyUSB1", "10c4", "ea60", "0001")
+    add("ttyUSB2", "0403", "6001", None)  # adapter without a serial
+    add("ttyACM0", "1546", "01a9", "ABC.def_1-2")
+    add.rules = rules
+    return add
+
+
+def test_serial_pin_writes_the_rule(h, capsys, ser):
+    rc, out = go(h, capsys, "serial", "pin", "sbg", "ttyUSB0")
+    assert (rc, out["ok"], out["action"]) == (0, True, "serial pin")
+    text = ser.rules.read_text()
+    assert SBG_RULE in text.splitlines() and text.startswith("# Written by lynx-rig-helper")
+    st = os.stat(ser.rules)
+    assert st.st_mode & 0o777 == 0o644 and h.chowns and h.chowns[-1] == (0, 0)
+    assert [c[1:] for c in h.calls] == [["control", "--reload"], ["trigger", "--subsystem-match=tty", "--action=add"]]
+    assert all(c[0] == "/usr/bin/udevadm" for c in h.calls)
+    assert not [p for p in ser.rules.parent.iterdir() if p.name.endswith(".tmp")]
+    rc, out = go(h, capsys, "serial", "list")
+    assert out["detail"] == {"sbg": {"vendor": "0403", "product": "6001", "serial": "AU04YIPF"}}
+
+
+def test_serial_pin_acm_and_other_roles_kept(h, capsys, ser):
+    go(h, capsys, "serial", "pin", "sbg", "ttyUSB0")
+    go(h, capsys, "serial", "pin", "vectornav", "ttyUSB1")
+    go(h, capsys, "serial", "pin", "witmotion", "ttyACM0")
+    lines = ser.rules.read_text().splitlines()
+    assert SBG_RULE in lines and len([ln for ln in lines if "SYMLINK" in ln]) == 3
+    assert any('ATTRS{serial}=="ABC.def_1-2", SYMLINK+="lynx-witmotion"' in ln for ln in lines)
+
+
+def test_serial_pin_replaces_role_and_device(h, capsys, ser):
+    go(h, capsys, "serial", "pin", "sbg", "ttyUSB0")
+    go(h, capsys, "serial", "pin", "imu2", "ttyUSB1")
+    go(h, capsys, "serial", "pin", "sbg", "ttyUSB1")  # the role moves to the other device; imu2 loses that device
+    d = go(h, capsys, "serial", "list")[1]["detail"]
+    assert d == {"sbg": {"vendor": "10c4", "product": "ea60", "serial": "0001"}}
+    go(h, capsys, "serial", "pin", "gnss2", "ttyUSB1")  # the device moves to another role: sbg is dropped
+    assert list(go(h, capsys, "serial", "list")[1]["detail"]) == ["gnss2"]
+
+
+def test_serial_pin_unchanged_does_not_reload_udev(h, capsys, ser):
+    go(h, capsys, "serial", "pin", "sbg", "ttyUSB0")
+    h.calls.clear()
+    rc, out = go(h, capsys, "serial", "pin", "sbg", "ttyUSB0")
+    assert rc == 0 and h.calls == []
+
+
+def test_serial_unpin(h, capsys, ser):
+    go(h, capsys, "serial", "pin", "sbg", "ttyUSB0")
+    go(h, capsys, "serial", "pin", "imu2", "ttyUSB1")
+    h.calls.clear()
+    rc, out = go(h, capsys, "serial", "unpin", "sbg")
+    assert rc == 0 and "lynx-sbg" not in ser.rules.read_text() and "lynx-imu2" in ser.rules.read_text()
+    assert len(h.calls) == 2
+    assert go(h, capsys, "serial", "unpin", "sbg")[0] == 0  # idempotent
+    assert go(h, capsys, "serial", "unpin", "nobody")[0] == 1
+
+
+def test_serial_keeps_foreign_lines(h, capsys, ser):
+    ser.rules.write_text('# mine\nKERNEL=="ttyS9", MODE="0666"\n' + SBG_RULE + "\n")
+    go(h, capsys, "serial", "pin", "imu2", "ttyUSB1")
+    lines = ser.rules.read_text().splitlines()
+    assert "# mine" in lines and 'KERNEL=="ttyS9", MODE="0666"' in lines and SBG_RULE in lines
+
+
+def test_serial_pin_needs_a_serial_number(h, capsys, ser):
+    rc, out = go(h, capsys, "serial", "pin", "sbg", "ttyUSB2")
+    assert rc == 1 and "no usable USB serial number" in out["detail"] and "port path is not supported" in out["detail"]
+    assert not ser.rules.exists() and h.calls == []
+
+
+def test_serial_pin_refuses_identical_adapters(h, capsys, ser):
+    ser("ttyUSB3", "0403", "6001", "AU04YIPF")  # a clone with the same serial
+    rc, out = go(h, capsys, "serial", "pin", "sbg", "ttyUSB0")
+    assert rc == 1 and "ttyUSB0, ttyUSB3" in out["detail"] and not ser.rules.exists()
+
+
+@pytest.mark.parametrize("role", ['sbg"; RUN+="x', "SBG", "sbg ", "sbg\n", "", "nobody", "../sbg", "sbg,", "vectornav2"])
+def test_serial_bad_role(h, capsys, ser, role):
+    for a in (("pin", role, "ttyUSB0"), ("unpin", role)):
+        rc, out = go(h, capsys, "serial", *a)
+        assert rc == 1 and not out["ok"]
+    assert not ser.rules.exists() and h.calls == []
+
+
+@pytest.mark.parametrize("tty", ["ttyUSB0;id", "ttyS0", "tty0", "ttyUSB", "../ttyUSB0", "ttyUSB0\n", "ttyusb0", "ttyUSB1234", "", "-ttyUSB0",
+                                 "ttyUSB9", "/dev/ttyUSB0", "ttyACM"])
+def test_serial_bad_tty(h, capsys, ser, tty):
+    rc, out = go(h, capsys, "serial", "pin", "sbg", tty)
+    assert rc == 1 and not out["ok"] and not ser.rules.exists() and h.calls == []
+
+
+@pytest.mark.parametrize("bad", ['AU"04', "a b", "x\nSYMLINK+=\"evil\"", 'a"; RUN+="/bin/sh', "ä", "a" * 65, "AU,04", "x=y", "\\"])
+def test_serial_injection_via_usb_serial_is_refused(h, capsys, ser, bad):
+    ser("ttyUSB5", "0403", "6001", "placeholder")
+    (Path(h.SYS_TTY).resolve().parent / "devices" / "usb-ttyUSB5" / "serial").write_text(bad + "\n")
+    rc, out = go(h, capsys, "serial", "pin", "sbg", "ttyUSB5")
+    assert rc == 1 and not ser.rules.exists() and h.calls == []
+
+
+def test_serial_injection_via_ids_is_refused(h, capsys, ser):
+    ser("ttyUSB6", '0403", RUN+="x', "6001", "AU1")
+    rc, out = go(h, capsys, "serial", "pin", "sbg", "ttyUSB6")
+    assert rc == 1 and not ser.rules.exists()
+
+
+def test_rule_line_only_takes_validated_text(h):
+    for args in (('sbg"; RUN+="x', "0403", "6001", "A"), ("sbg", "0403", "6001", 'A"'), ("sbg", "04O3", "6001", "A"),
+                 ("sbg", "0403", "6001", ""), ("sbg", "0403", "6001", "A\nB"), ("SBG", "0403", "6001", "A")):
+        with pytest.raises(h.Bad):
+            h.rule_line(*args)
+    assert h.rule_line("sbg", "0403", "6001", "AU04YIPF") == SBG_RULE
+    assert h.RULE_RE.fullmatch(SBG_RULE)
+
+
+def test_pin_roles_and_parse_roundtrip(h):
+    a, b = ("0403", "6001", "A"), ("10c4", "ea60", "B")
+    assert h.pin_roles({"sbg": a, "imu2": b}, "sbg", b) == {"sbg": b}
+    assert h.pin_roles({"sbg": a}, "imu2", b) == {"sbg": a, "imu2": b}
+    keep, roles = h.parse_rules(h.render_rules(["# x"], {"sbg": a, "imu2": b}))
+    assert keep == ["# x"] and roles == {"sbg": a, "imu2": b}
+
+
+def test_serial_write_failure_leaves_the_old_file(h, capsys, ser, monkeypatch):
+    go(h, capsys, "serial", "pin", "sbg", "ttyUSB0")
+    before = ser.rules.read_text()
+    monkeypatch.setattr(os, "replace", lambda *a: (_ for _ in ()).throw(OSError("disk full")))
+    rc, out = go(h, capsys, "serial", "pin", "imu2", "ttyUSB1")
+    assert rc == 1 and ser.rules.read_text() == before
+    assert not [p for p in ser.rules.parent.iterdir() if p.name.endswith(".tmp")]
+
+
+def test_serial_udevadm_failure_is_reported(h, capsys, ser):
+    h.replies[("/usr/bin/udevadm", "control", "--reload")] = (1, "")
+    rc, out = go(h, capsys, "serial", "pin", "sbg", "ttyUSB0")
+    assert rc == 1 and "udevadm failed" in out["detail"] and SBG_RULE in ser.rules.read_text()
+
+
+def test_serial_usage(h, capsys, ser):
+    for a in (["serial"], ["serial", "pin"], ["serial", "pin", "sbg"], ["serial", "pin", "sbg", "ttyUSB0", "x"], ["serial", "list", "x"],
+              ["serial", "bogus"], ["serial", "unpin"], ["serial", "unpin", "sbg", "imu2"]):
+        assert go(h, capsys, *a)[0] == 1
+    assert h.calls == []
+
+
+def test_serial_list_empty(h, capsys, ser):
+    assert go(h, capsys, "serial", "list")[1]["detail"] == {}

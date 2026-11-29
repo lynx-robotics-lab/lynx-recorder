@@ -4,6 +4,7 @@
   net ensure <nic> <ip/prefix>
   sysctl rmem|wmem <bytes>
   usb latency <ttyUSBn> <ms>
+  serial pin <role> <ttyUSBn|ttyACMn> | serial unpin <role> | serial list
 Prints one JSON line and exits 0 (ok) or 1 (error). No shell, absolute paths only."""
 import fcntl
 import glob
@@ -29,10 +30,20 @@ IPV4_RE = re.compile(r"[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}")
 UUID_RE = re.compile(r"[0-9a-fA-F-]{36}")
 UINT_RE = re.compile(r"[0-9]{1,10}")
 TTY_RE = re.compile(r"ttyUSB[0-9]{1,3}")
+SERIAL_RULES = "/etc/udev/rules.d/70-lynx-serial.rules"  # one line per role: /dev/lynx-<role> -> the adapter with that USB serial
+SYS_TTY = "/sys/class/tty"
+ROLES = ("sbg", "vectornav", "witmotion", "gnss2", "imu2")  # keep in step with app/lynx_recorder/system/helper.py
+SERIAL_TTY_RE = re.compile(r"tty(USB|ACM)[0-9]{1,3}")
+ROLE_RE = re.compile(r"[a-z0-9]+")
+HEX4_RE = re.compile(r"[0-9a-f]{4}")
+USB_SERIAL_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
+RULE_RE = re.compile(r'SUBSYSTEM=="tty", ATTRS\{idVendor\}=="([0-9a-f]{4})", ATTRS\{idProduct\}=="([0-9a-f]{4})", '
+                     r'ATTRS\{serial\}=="([A-Za-z0-9._-]{1,64})", SYMLINK\+="lynx-([a-z0-9]+)", GROUP="dialout", MODE="0660"')
+RULES_HEADER = "# Written by lynx-rig-helper (serial pin/unpin): stable /dev/lynx-<role> names for USB serial sensors. Do not edit."
 USB_SERIAL = "/sys/bus/usb-serial/devices"  # <tty>/latency_timer exists for FTDI-style adapters (the SBG cable)
 ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"}
-SYSTEMCTL, PGREP, PMC, NMCLI, SYSCTL = (
-    "/usr/bin/systemctl", "/usr/bin/pgrep", "/usr/sbin/pmc", "/usr/bin/nmcli", "/usr/sbin/sysctl")
+SYSTEMCTL, PGREP, PMC, NMCLI, SYSCTL, UDEVADM = (
+    "/usr/bin/systemctl", "/usr/bin/pgrep", "/usr/sbin/pmc", "/usr/bin/nmcli", "/usr/sbin/sysctl", "/usr/bin/udevadm")
 UNIT_CONF = "/etc/linuxptp/lynx-ptp4l.conf"
 
 
@@ -195,6 +206,143 @@ def usb_latency(tty, ms):
     return True, int(ms)
 
 
+def usb_ids(tty):
+    """(idVendor, idProduct, serial or None) of the USB device behind `tty` (ttyUSBn / ttyACMn), from sysfs."""
+    if not SERIAL_TTY_RE.fullmatch(tty):
+        raise Bad("invalid serial port: %r (ttyUSB<n> or ttyACM<n>)" % tty)
+    path = os.path.realpath(os.path.join(SYS_TTY, tty))
+    if not os.path.isdir(path):
+        raise Bad("no such serial port: %s" % tty)
+
+    def attr(d, name):
+        try:
+            with open(os.path.join(d, name)) as f:
+                return f.read(128).strip()
+        except OSError:
+            return None
+    for _ in range(8):  # up from the tty to the USB device (ttyUSB sits one level deeper than ttyACM)
+        if os.path.isfile(os.path.join(path, "idVendor")):
+            vid, pid, ser = (attr(path, k) for k in ("idVendor", "idProduct", "serial"))
+            if not (HEX4_RE.fullmatch(vid or "") and HEX4_RE.fullmatch(pid or "")):
+                raise Bad("cannot read the USB ids of %s" % tty)
+            return vid, pid, ser
+        path = os.path.dirname(path)
+    raise Bad("%s is not a USB serial port" % tty)
+
+
+def rule_line(role, vid, pid, serial):
+    """The udev line for a role. Only validated pieces are interpolated (role from ROLES, hex ids, serial charset)."""
+    if not (ROLE_RE.fullmatch(role) and HEX4_RE.fullmatch(vid) and HEX4_RE.fullmatch(pid) and USB_SERIAL_RE.fullmatch(serial)):
+        raise Bad("refusing to write an unvalidated rule")
+    return ('SUBSYSTEM=="tty", ATTRS{idVendor}=="%s", ATTRS{idProduct}=="%s", ATTRS{serial}=="%s", '
+            'SYMLINK+="lynx-%s", GROUP="dialout", MODE="0660"' % (vid, pid, serial, role))
+
+
+def parse_rules(text):
+    """(other lines kept verbatim, {role: (vid, pid, serial)}) of a rules file."""
+    keep, roles = [], {}
+    for ln in text.splitlines():
+        m = RULE_RE.fullmatch(ln)
+        if m:
+            roles[m[4]] = (m[1], m[2], m[3])
+        elif ln.strip() and ln != RULES_HEADER:
+            keep.append(ln)
+    return keep, roles
+
+
+def render_rules(keep, roles):
+    lines = [RULES_HEADER] + keep + [rule_line(r, *roles[r]) for r in sorted(roles)]
+    return "\n".join(lines) + "\n"
+
+
+def pin_roles(roles, role, dev):
+    """`roles` with `role` -> `dev`; whatever role that device had before, and whatever device the role had, are dropped."""
+    out = {r: d for r, d in roles.items() if r != role and d != dev}
+    out[role] = dev
+    return out
+
+
+def read_rules():
+    try:
+        fd = os.open(SERIAL_RULES, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return ""
+    with os.fdopen(fd) as f:
+        return f.read()
+
+
+def write_root_file(path, data):
+    """Atomic root-owned 0644 write of `data` (bytes): O_EXCL|O_NOFOLLOW temp file next to `path`, fsync, rename. Caller holds the lock."""
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    try:
+        for stale in glob.glob(glob.escape(path) + ".*.tmp"):
+            os.unlink(stale)  # unlinks a symlink itself, never its target
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+        try:
+            os.fchown(fd, 0, 0)
+            os.fchmod(fd, 0o644)
+            os.write(fd, data)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def serial_apply(change):
+    """Under the lock: `change(roles) -> (roles, detail)`; writes the rules if they changed, then makes udev apply them."""
+    lock = os.open(SYSCTL_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        old = read_rules()
+        keep, roles = parse_rules(old)
+        roles, detail = change(roles)
+        new = render_rules(keep, roles)
+        if new == old:
+            return True, detail
+        write_root_file(SERIAL_RULES, new.encode())
+    finally:
+        os.close(lock)
+    if run([UDEVADM, "control", "--reload"])[0] != 0 or run([UDEVADM, "trigger", "--subsystem-match=tty", "--action=add"])[0] != 0:
+        raise Bad("rule saved but udevadm failed; replug the adapter or reboot to apply it")
+    return True, detail
+
+
+def serial(verb, args):
+    if verb == "list" and not args:
+        return True, {r: {"vendor": v, "product": p, "serial": s} for r, (v, p, s) in parse_rules(read_rules())[1].items()}
+    if verb == "unpin" and len(args) == 1:
+        role = args[0]
+        if role not in ROLES:
+            raise Bad("unknown role: %r (%s)" % (role, ", ".join(ROLES)))
+        return serial_apply(lambda roles: ({r: d for r, d in roles.items() if r != role}, "unpinned " + role))
+    if verb == "pin" and len(args) == 2:
+        role, tty = args
+        if role not in ROLES:
+            raise Bad("unknown role: %r (%s)" % (role, ", ".join(ROLES)))
+        vid, pid, ser = usb_ids(tty)
+        if not ser or not USB_SERIAL_RE.fullmatch(ser):
+            raise Bad("this adapter has no usable USB serial number, so it cannot be told apart from others; "
+                      "pinning by port path is not supported")
+        same = [t for t in os.listdir(SYS_TTY) if SERIAL_TTY_RE.fullmatch(t) and usb_ids_or_none(t) == (vid, pid, ser)]
+        if len(same) > 1:
+            raise Bad("more than one serial port has the same USB ids and serial (%s): cannot tell them apart" % ", ".join(sorted(same)))
+        return serial_apply(lambda roles: (pin_roles(roles, role, (vid, pid, ser)), "%s -> /dev/lynx-%s" % (ser, role)))
+    raise Bad("usage: serial pin <role> <ttyUSBn|ttyACMn> | serial unpin <role> | serial list")
+
+
+def usb_ids_or_none(tty):
+    try:
+        return usb_ids(tty)
+    except Bad:
+        return None
+
+
 def dispatch(a):
     if len(a) == 3 and a[0] == "ptp":
         return ptp(a[1], a[2])
@@ -204,7 +352,9 @@ def dispatch(a):
         return sysctl_set(a[1], a[2])
     if len(a) == 4 and a[:2] == ["usb", "latency"]:
         return usb_latency(a[2], a[3])
-    raise Bad("usage: ptp start|stop|status <nic> | net ensure <nic> <ip/prefix> | sysctl rmem|wmem <bytes> | usb latency <ttyUSBn> <ms>")
+    if len(a) >= 2 and a[0] == "serial":
+        return serial(a[1], a[2:])
+    raise Bad("usage: ptp start|stop|status <nic> | net ensure <nic> <ip/prefix> | sysctl rmem|wmem <bytes> | usb latency <ttyUSBn> <ms> | serial pin|unpin|list ...")
 
 
 def main(a):

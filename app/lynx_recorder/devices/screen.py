@@ -18,7 +18,7 @@ from PySide6.QtCore import QObject, QProcess, Qt, Signal
 from PySide6.QtWidgets import QCheckBox, QComboBox, QDialog, QFrame, QGridLayout, QLineEdit, QMessageBox, QPushButton, QScrollArea, QWidget
 
 from ..settings import app_dir, zed_streams
-from ..system import usb
+from ..system import helper, usb
 from ..theme import T
 from ..widgets import H, L, V, panel
 from ..zed import probe
@@ -63,6 +63,19 @@ def dash(v, fmt='{}'):
     return '—' if v is None else fmt.format(v)
 
 
+NOT_PINNED = 'Not pinned: pin it so other serial devices are never probed'
+
+
+def sbg_pin_target(st):
+    """(tty, USB serial) of the connected, not yet pinned SBG that can be pinned, else None."""
+    st = st or {}
+    tty = (st.get('port') or '').rpartition('/')[2]
+    serial = (st.get('adapter') or {}).get('serial')
+    if st.get('connected') and not st.get('pinned') and serial and helper.SERIAL_TTY.fullmatch(tty):
+        return tty, serial
+    return None
+
+
 def sbg_rows(st):
     """Rows and health warnings of the SBG tile from rigd's `sbg` status (None: not running). Nothing known reads `—`."""
     st = st or {}
@@ -76,13 +89,16 @@ def sbg_rows(st):
     lat = st.get('latency_timer_ms')
     link = '—' if errs is None else f"{errs} ERRORS" + ('' if lat is None else f"  ·  {lat} MS LATENCY")
     imu = (st.get('rates') or {}).get('IMU_SHORT')
-    rows = [('PORT', st.get('port') or 'AUTO'), ('BAUD', dash(st.get('baud'))),
+    port = st.get('port') or 'AUTO'
+    if st.get('pinned'):
+        port += f" (pinned to {(st.get('adapter') or {}).get('serial') or '?'})"
+    rows = [('PORT', port), ('BAUD', dash(st.get('baud'))),
             ('FIX', '—' if fix is None else FIX.get(fix, fix.replace('_', ' '))),
             ('SATS USED / TRACKED', f"{dash(g.get('sv_used'))} / {dash(g.get('sv_tracked'))}"),
             ('2ND ANTENNA', f"{dash(g.get('secondary_used'))} / {dash(g.get('secondary_tracked'))}"),
             ('HEADING', heading), ('MEAN C/N0', dash(g.get('cn0_mean'), '{:.0f} DB-HZ')),
             ('LINK', link), ('IMU', dash(imu, '{:.0f} HZ'))]
-    return rows, list(st.get('health') or [])
+    return rows, list(st.get('health') or []) + ([NOT_PINNED] if st.get('connected') and not st.get('pinned') else [])
 
 
 def tile_info(sid, view, settings):
@@ -364,6 +380,12 @@ class DevicesScreen(QWidget):
         self.sbg_btn = t.findChild(QPushButton)  # nothing to configure (rigd finds the port and baud): one-time rate save instead
         self.sbg_btn.setText('Apply & save to device')
         self.sbg_btn.clicked.connect(self.apply_sbg)
+        self.pin_btn = QPushButton('Pin this device')
+        self.pin_btn.setObjectName('outline')
+        self.pin_btn.setToolTip('Gives this adapter the stable name /dev/lynx-sbg (by its USB serial number), so nothing else is ever probed')
+        self.pin_btn.clicked.connect(self.pin_sbg)
+        t.buttons.insertWidget(1, self.pin_btn)
+        self.pin_msg, self.pinning, self.pinned_serial = '', False, None
         self.sbg = win.sbg_save = getattr(win, 'sbg_save', None) or SbgSave(win.rigd)  # outlives a theme rebuild of this screen
         grid.addWidget(t, 1, 0)
         self.refresh = QPushButton('Refresh cameras')
@@ -441,7 +463,13 @@ class DevicesScreen(QWidget):
                 t.set_rows(status, live, rows)
             t.set_notes(notes)
         sb = self.sbg
-        self.tiles['sbg'].set_notes(sbg_rows(v['raw'].get('sbg') if v['state'] == 'running' else None)[1] + ([sb.msg] if sb.msg else []))
+        st = v['raw'].get('sbg') if v['state'] == 'running' else None
+        notes = sbg_rows(st)[1]
+        if self.pinned_serial:  # pinned just now: rigd uses the stable name from its next start
+            notes = [n for n in notes if n != NOT_PINNED]
+        self.tiles['sbg'].set_notes(notes + [m for m in (sb.msg, self.pin_msg) if m])
+        self.pin_btn.setVisible(sbg_pin_target(st) is not None and not self.pinned_serial)
+        self.pin_btn.setEnabled(not self.pinning)
         self.sbg_btn.setEnabled(sb.job is None and v['mode'] != 'record')
         self.sbg_btn.setText('Saving…' if sb.job else 'Apply & save to device')
         stale = v['pid'] is not None and v['pid'] == getattr(self.win, 'ips_pending_pid', None)
@@ -449,6 +477,29 @@ class DevicesScreen(QWidget):
 
     def confirm_sbg(self):
         return QMessageBox.question(self, 'Apply & save to SBG', SBG_APPLY) == QMessageBox.Yes
+
+    def pin_sbg(self):
+        """Pin the connected SBG's adapter to /dev/lynx-sbg (root helper, by USB serial number)."""
+        v = self.rigd.view()
+        target = sbg_pin_target(v['raw'].get('sbg') if v['state'] == 'running' else None)
+        if target is None or self.pinning:
+            return
+        tty, serial = target
+        self.pinning, self.pin_msg = True, 'PINNING…'
+        helper.serial_pin('sbg', tty, lambda r: self.pinned(r, serial))
+        self.on_view(v)
+
+    def pinned(self, r, serial):
+        self.pinning = False
+        if r.get('ok'):
+            self.pinned_serial = serial
+            self.pin_msg = f'PINNED  ·  {serial} is /dev/lynx-sbg; used from the next rigd start'
+        else:
+            self.pin_msg = 'PIN FAILED  ·  ' + str(r.get('detail') or 'helper failed')
+        try:
+            self.on_view(self.rigd.view())
+        except RuntimeError:  # the screen was rebuilt (theme change) while the helper ran
+            pass
 
     def apply_sbg(self):
         if self.sbg.job is None and self.rigd.view()['mode'] != 'record' and self.confirm_sbg():
@@ -511,7 +562,8 @@ class Tile(QFrame):
         v.addSpacing(4)
         v.addWidget(self.notes)
         v.addStretch(1)
-        v.addLayout(H(None, cfg))
+        self.buttons = H(None, cfg)
+        v.addLayout(self.buttons)
         self.setLayout(v)
 
     def set_notes(self, lines):

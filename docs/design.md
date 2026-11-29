@@ -246,6 +246,15 @@ Crate internals, IPC message schema, shared-memory layout, exact UI widget code,
 
 The existing `replay/imu_strip.py` and theme are reused.
 
+**Stable serial names** (decided 2026-11-29):
+- **Problem.** `ttyUSBn` numbers change with plug order, and probing every serial port for the SBG writes to other people's devices.
+- **Roles.** A fixed table in the helper and in `system/helper.py`: `sbg`, `vectornav`, `witmotion`, `gnss2`, `imu2` (`[a-z0-9]+`). A role is the symlink `/dev/lynx-<role>`. Adding one means editing both tables.
+- **Helper actions.** `serial pin <role> <ttyUSBn|ttyACMn>`, `serial unpin <role>`, `serial list`. Pin reads `idVendor`, `idProduct` and `serial` from sysfs and requires a serial matching `[A-Za-z0-9._-]{1,64}`. An adapter without one is refused: pinning by port path is not supported, because the path changes with the hub port. Two ports with identical ids and serial are refused too.
+- **Rules file.** `/etc/udev/rules.d/70-lynx-serial.rules`, one line per role, written atomically (root 0644, flock). A role maps to one device and a device has one role: pinning replaces the old mapping. Only validated text goes into a line: role from the table, ids as four hex digits, serial from the charset above. Then `udevadm control --reload` and `udevadm trigger --subsystem-match=tty --action=add`. The FTDI 1 ms latency rule (`99-lynx-sbg-latency.rules`) stays and applies to any FTDI adapter.
+- **Driver.** If `/dev/lynx-sbg` exists, rigd opens only it and never probes another port. If not, it probes only FTDI, CP210x, CH340 and ACM ports, skips any port that another `/dev/lynx-*` symlink points at, and sends nothing to a port until CRC-valid sbgECom frames were seen on it (a port that shows none gets its termios restored). Status carries `pinned` and `stable_path`.
+- **App.** The SBG tile shows `/dev/lynx-sbg (pinned to <serial>)` when pinned. When connected but not pinned it shows the hint "Not pinned: pin it so other serial devices are never probed" and a **Pin this device** button (helper `serial pin sbg <tty>`). rigd uses the stable name from its next start.
+- **Limit.** A multi-port adapter (FT2232, FT4232) exposes several ttys with one serial, so it cannot be pinned.
+
 **Out of scope (Plan 4):**
 - sensor fusion;
 - camera and GNSS replay views (recorded data stays readable; replay shows lidar and IMU as today);
