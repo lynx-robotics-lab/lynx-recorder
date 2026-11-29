@@ -3,6 +3,7 @@ pub mod frame;
 pub mod hesai;
 pub mod livox;
 pub mod point;
+pub mod sbg;
 
 pub use error::ProtoError;
 pub use frame::{FrameMark, HesaiFramer, LivoxFramer};
