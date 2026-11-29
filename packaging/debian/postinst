@@ -7,7 +7,7 @@ configure)
     # apt run through sudo keeps SUDO_USER: the person who installed gets the group (members use the Fix buttons without a password).
     if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ] && getent passwd "$SUDO_USER" >/dev/null; then
         usermod -aG lynx-recorder "$SUDO_USER"
-        echo "Lynx Recorder: added $SUDO_USER to the 'lynx-recorder' group. Log out and in again for it to take effect." >&2
+        echo "Lynx Recorder: added $SUDO_USER to the 'lynx-recorder' group (Fix buttons, ZED real-time priority). Log out and in again for it to take effect." >&2
     else
         echo "Lynx Recorder: add each user with: sudo usermod -aG lynx-recorder USER (then log out and in)." >&2
     fi

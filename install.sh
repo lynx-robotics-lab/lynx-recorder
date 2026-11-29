@@ -76,9 +76,10 @@ if [ -d /run/systemd/system ]; then systemctl daemon-reload; else echo "systemd 
 $I -D -m 0644 "$REPO/install/udev/99-lynx-sbg-latency.rules" /etc/udev/rules.d/99-lynx-sbg-latency.rules
 if command -v udevadm >/dev/null && [ -d /run/udev ]; then udevadm control --reload-rules && udevadm trigger --subsystem-match=usb-serial --action=add || true; fi
 
-log "6/8 group lynx-recorder"
+log "6/8 group lynx-recorder (and its real-time priority limits, for the ZED capture)"
 getent group lynx-recorder >/dev/null || groupadd --system lynx-recorder
 usermod -aG lynx-recorder "$U"
+$I -D -m 0644 "$REPO/install/limits/90-lynx-recorder.conf" /etc/security/limits.d/90-lynx-recorder.conf
 
 log "7/8 launcher, desktop entry, icon"
 $I -m 0755 "$REPO/install/lynx-recorder" /usr/local/bin/lynx-recorder
@@ -104,7 +105,7 @@ fi
 cat <<MSG
 
 Installed Lynx Recorder to $OPT. Self-test: lynx-recorder --self-test
-$U was added to the 'lynx-recorder' group: log out and in again for it to take effect.
+$U was added to the 'lynx-recorder' group: log out and in again for it (and the ZED real-time priority) to take effect.
 Start it from the application menu or with: lynx-recorder
 Remove with: sudo $REPO/uninstall.sh   (your ~/.config/lynx-recorder and recordings are never touched)
 MSG
