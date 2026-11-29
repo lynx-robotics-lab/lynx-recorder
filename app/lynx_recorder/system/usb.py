@@ -36,6 +36,7 @@ class UsbDevice(NamedTuple):
     root_hub: Optional[str]  # 'usb2'
     controller: Optional[str]  # PCI address of the host controller, '0000:05:00.3'
     path: str  # resolved sysfs directory
+    ports: tuple = ()  # physical-port ids of this device and each hub above it (see `_port_id`), nearest first
 
 
 class SerialPort(NamedTuple):
@@ -75,6 +76,27 @@ def _topology(real):
     return None, None
 
 
+def _port_id(dev):
+    """The hub port `dev` is plugged into, the same id for a USB 3 port and its USB 2 companion (`port/peer`), or None."""
+    p = os.path.join(dev, 'port')
+    if not os.path.exists(p):
+        return None
+    peer = os.path.join(p, 'peer')
+    return min(os.path.realpath(p), os.path.realpath(peer)) if os.path.exists(peer) else os.path.realpath(p)
+
+
+def _ports(real):
+    """`_port_id` of the device at `real` and of every USB device above it."""
+    out, d = [], real
+    while len(d) > 1 and not re.fullmatch(r'usb\d+', os.path.basename(d)):
+        if os.path.exists(os.path.join(d, 'idVendor')):
+            pid = _port_id(d)
+            if pid:
+                out.append(pid)
+        d = os.path.dirname(d)
+    return tuple(out)
+
+
 def _driver(path):
     link = os.path.join(path, 'driver')
     return os.path.basename(os.path.realpath(link)) if os.path.islink(link) else ''
@@ -94,7 +116,7 @@ def scan(root='/sys'):
         devices.append(UsbDevice(
             name, vendor, _read(d, 'idProduct'), _read(d, 'manufacturer'), _read(d, 'product'), _read(d, 'serial'),
             _num(_read(d, 'speed')), _num(_read(d, 'busnum'), int), _read(d, 'devpath'),
-            _read(d, 'bDeviceClass').lower(), hub, pci, real))
+            _read(d, 'bDeviceClass').lower(), hub, pci, real, _ports(real)))
     by_path = {d.path: d for d in devices}
     serials = []
     tty_dir = os.path.join(root, 'class', 'tty')
@@ -126,15 +148,33 @@ def _mode_mbps(mode_fps):
 
 
 def zed_units(devices):
-    """[[UsbDevice]]: ZED devices grouped per physical camera (a ZED 2i shows a video device and an MCU/HID device).
+    """[[UsbDevice]]: ZED devices grouped per physical camera, fastest (the video device) first.
 
-    One group when a ZED sits below another ZED device (its own internal hub); else devices under the same hub/port
-    parent with the same serial; else each alone. ponytail: not verified on real hardware (no ZED was plugged in).
+    A ZED 2i shows two devices: video (2b03:f880, 5000 Mb/s, serial 'OV0001') on the USB 3 bus, and the HID/MCU
+    (2b03:f881, 12 Mb/s, the camera's serial) behind the camera's internal USB 2 hub on the companion USB 2 bus. Both hang
+    off the same physical port: the video device's port and the internal hub's port are USB 3/USB 2 peers (seen on this
+    rig: 2-1 on usb2-port1, hub 1-1 on usb1-port1, HID 1-1.2). So two ZED devices are one camera when one's own port is
+    among the other's ports. Without port links (older kernels, fake trees): one group when a ZED sits below another
+    ZED device; else devices under the same hub/port parent with the same serial; else each alone.
     """
     zeds = [d for d in devices if d.vendor == ZED_VENDOR]
     paths = {d.path for d in zeds}
+    root = list(range(len(zeds)))
+
+    def find(i):
+        while root[i] != i:
+            i = root[i]
+        return i
+
+    for i, a in enumerate(zeds):
+        for j, b in enumerate(zeds):
+            if i != j and a.ports and a.ports[0] in b.ports:
+                root[find(j)] = find(i)
+    by_port = {id(d): ('port', find(i)) for i, d in enumerate(zeds) if d.ports}
 
     def key(d):
+        if id(d) in by_port:
+            return by_port[id(d)]
         up, top = d.path, None
         while len(up) > 1:  # the topmost ZED among this device and its ancestors
             if up in paths:
@@ -147,11 +187,15 @@ def zed_units(devices):
     units = {}
     for d in zeds:
         units.setdefault(key(d), []).append(d)
-    return list(units.values())
+    return [sorted(u, key=lambda d: -(d.speed or 0)) for u in units.values()]
 
 
-def _unit_serial(unit):
-    return next((d.serial for d in unit if d.serial), '')
+def unit_serial(unit):
+    """The camera's serial: the numeric one (the HID's) before any other (the video device's 'OV0001')."""
+    return next((d.serial for d in unit if d.serial.isdigit()), '') or next((d.serial for d in unit if d.serial), '')
+
+
+_unit_serial = unit_serial
 
 
 def _label(unit):

@@ -150,3 +150,26 @@ def test_serial_latency_warning(sysfs):
     sysfs.tty('ttyUSB0', d, latency=16)
     w = usb.warnings(usb.scan(str(sysfs.root)))
     assert w == ['Serial latency 16 ms on ttyUSB0: the SBG timestamps will jitter by up to 16 ms; Fix sets it to 1 ms.']
+
+
+def test_zed2i_video_and_hid_on_companion_buses_are_one_unit(sysfs):
+    """This rig's real layout: video 2-1 (USB 3, serial OV0001) on usb2-port1; the camera's internal hub 1-1 on usb1-port1
+    (its USB 2 peer) with the HID 1-1.2 (12 Mb/s, the real serial) below it. One camera, on USB 3, no 'two ZEDs'."""
+    pci = sysfs.root / 'devices' / 'pci0000:00' / '0000:00:14.0'
+    for bus in ('usb1', 'usb2'):
+        (pci / bus / f'{bus[3]}-0:1.0' / f'{bus}-port1').mkdir(parents=True)
+    (pci / 'usb2/2-0:1.0/usb2-port1/peer').symlink_to('../../../usb1/1-0:1.0/usb1-port1')
+    (pci / 'usb1/1-0:1.0/usb1-port1/peer').symlink_to('../../../usb2/2-0:1.0/usb2-port1')
+    video = sysfs.dev('0000:00:14.0', 'usb2', ['2-1'], idVendor='2b03', idProduct='f880', serial='OV0001', speed=5000, busnum=2)
+    (video / 'port').symlink_to('../2-0:1.0/usb2-port1')
+    hub = sysfs.dev('0000:00:14.0', 'usb1', ['1-1'], idVendor='0424', idProduct='2512', speed=480, bDeviceClass='09', busnum=1)
+    (hub / 'port').symlink_to('../1-0:1.0/usb1-port1')
+    (hub / '1-1:1.0' / '1-1-port2').mkdir(parents=True)
+    hid = sysfs.dev('0000:00:14.0', 'usb1', ['1-1', '1-1.2'], idVendor='2b03', idProduct='f881', serial='32957407', speed=12, busnum=1)
+    (hid / 'port').symlink_to('../1-1:1.0/1-1-port2')
+    s = usb.scan(str(sysfs.root))
+    units = usb.zed_units(s.devices)
+    assert [[d.name for d in u] for u in units] == [['2-1', '1-1.2']]
+    assert usb.unit_serial(units[0]) == '32957407'
+    assert usb.controller_load(s.devices, {'32957407': ('HD720', 30)}) == {'0000:00:14.0': pytest.approx(110.592)}
+    assert not [w for w in usb.warnings(s, {'32957407': ('HD720', 30)}) if 'ZED' in w]
