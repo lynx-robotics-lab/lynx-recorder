@@ -1003,3 +1003,20 @@ fn zed_restart_after_early_failure_keeps_base_name() {
     assert_eq!(m.settings["svo2"], "zed_99000004.svo2");
     assert_eq!(m.settings["final_status"]["restarts"], 1);
 }
+
+/// Lidars switched off must not stop the rest: an unreachable Hesai and Livox are skipped (reported in
+/// `skipped_sensors`) and the camera still runs.
+#[test]
+fn unreachable_lidars_are_skipped_not_fatal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = FakeZed::new(tmp.path(), 99_000_009);
+    // 127.0.0.1: nothing listens on the Hesai PTC port, and no Livox answers discovery.
+    let mut args = ["preview", "--hesai-ip", "127.0.0.1", "--livox-ip", "127.0.0.2", "--host-ip", "127.0.0.1"].map(String::from).to_vec();
+    args.extend(fake.args());
+    let i = args.iter().position(|a| a == "--streams").unwrap() + 1;
+    args[i] = format!("hesai,livox_points,{}", args[i]);
+    let r = Rigd::spawn_env(tmp.path(), &args.iter().map(String::as_str).collect::<Vec<_>>(), &fake.env());
+    let v = wait_line(&r, |v| v["state"] == "running" && v["zed"]["99000009"]["state"] == "running");
+    let skipped: Vec<&str> = v["skipped_sensors"].as_array().unwrap().iter().map(|s| s["sensor"].as_str().unwrap()).collect();
+    assert_eq!(skipped, ["hesai", "livox"], "{v}");
+}

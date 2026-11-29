@@ -212,6 +212,13 @@ pub(crate) fn diag(msg: impl Display) {
     r.push_back(msg);
 }
 
+/// Record that sensor `id` is not running and why (status `skipped_sensors`, and the log).
+fn skip(skipped: &mut Vec<(String, String)>, id: &str, why: impl Display) {
+    let why = why.to_string();
+    diag(format_args!("{id} skipped: {why}"));
+    skipped.push((id.to_string(), why));
+}
+
 /// UDP port the data of record `kind` arrives on.
 fn data_port(kind: u8) -> u16 {
     stream_by_kind(kind).and_then(|s| s.port).expect("known UDP kind")
@@ -230,6 +237,7 @@ fn record(o: &Live, rec: Option<&Opts>, files: &RunFiles, stop: Arc<AtomicBool>)
     };
 
     let mut sensors: Vec<Box<dyn Sensor>> = Vec::new();
+    let mut skipped: Vec<(String, String)> = Vec::new(); // (sensor id, why) for sensors that did not come up
     let mut hesai_extra = json!({});
     let mut livox_events: Option<Receiver<Value>> = None;
     if let Some(pcap) = &o.replay_pcap {
@@ -248,8 +256,7 @@ fn record(o: &Live, rec: Option<&Opts>, files: &RunFiles, stop: Arc<AtomicBool>)
         // The Livox is told to stream to --host-ip: if no interface has it, nothing would ever arrive.
         if o.livox_on() {
             if let Err(e) = UdpSocket::bind((o.host_ip, 0)) {
-                diag(format_args!("--host-ip {} is not an address of this machine ({e}); add it to the rig interface or pass the right --host-ip", o.host_ip));
-                return Ok(EXIT_SENSOR);
+                skip(&mut skipped, "livox", format_args!("--host-ip {} is not an address of this machine ({e}); add it to the rig interface or pass the right --host-ip", o.host_ip));
             }
         }
         let mut ports = Vec::new();
@@ -266,29 +273,33 @@ fn record(o: &Live, rec: Option<&Opts>, files: &RunFiles, stop: Arc<AtomicBool>)
             }
             return Ok(EXIT_PORT_BUSY);
         }
+        // One quick TCP probe of the PTC port first: a switched-off Hesai would otherwise cost ~20 s of CGI timeouts.
         if o.hesai_on() {
+            let ptc = std::net::SocketAddr::from((o.hesai_ip, HESAI_PTC_PORT));
+            if let Err(e) = std::net::TcpStream::connect_timeout(&ptc, Duration::from_millis(1500)) {
+                skip(&mut skipped, "hesai", format_args!("hesai {} does not answer on PTC {HESAI_PTC_PORT} ({e}): switched off or unplugged?", o.hesai_ip));
+            }
+        }
+        if o.hesai_on() && !skipped.iter().any(|(id, _)| id == "hesai") {
             let base = format!("http://{}", o.hesai_ip);
             if !o.no_configure {
                 hesai_extra = configure_hesai(&HesaiCgi::new(base.clone()));
             }
             sensors.push(Box::new(Hesai::new(o.hesai_ip, data_port(KIND_HESAI), HESAI_PTC_PORT, base)));
         }
-        if o.livox_on() {
-            let found = match discover(o.host_ip, Some(o.livox_ip), Duration::from_secs(2)) {
-                Ok(f) => f,
-                Err(e) => {
-                    diag(format_args!("livox discovery failed: {e:#}"));
-                    return Ok(EXIT_SENSOR);
-                }
-            };
-            let Some((_, info)) = found.into_iter().find(|(ip, info)| *ip == o.livox_ip || info.ip == o.livox_ip) else {
-                diag(format_args!("livox {} not found by discovery", o.livox_ip));
-                return Ok(EXIT_SENSOR);
-            };
-            let (points, imu) = (data_port(KIND_LIVOX_POINTS), data_port(KIND_LIVOX_IMU));
-            let l = Livox::new(o.livox_ip, o.host_ip, LIVOX_CMD_PORT, LIVOX_HOST_CMD_PORT, points, imu).with_info(info);
-            livox_events = Some(l.events());
-            sensors.push(Box::new(l));
+        if o.livox_on() && !skipped.iter().any(|(id, _)| id == "livox") {
+            match discover(o.host_ip, Some(o.livox_ip), Duration::from_secs(2)) {
+                Err(e) => skip(&mut skipped, "livox", format_args!("livox discovery failed: {e:#}")),
+                Ok(found) => match found.into_iter().find(|(ip, info)| *ip == o.livox_ip || info.ip == o.livox_ip) {
+                    None => skip(&mut skipped, "livox", format_args!("livox {} not found by discovery", o.livox_ip)),
+                    Some((_, info)) => {
+                        let (points, imu) = (data_port(KIND_LIVOX_POINTS), data_port(KIND_LIVOX_IMU));
+                        let l = Livox::new(o.livox_ip, o.host_ip, LIVOX_CMD_PORT, LIVOX_HOST_CMD_PORT, points, imu).with_info(info);
+                        livox_events = Some(l.events());
+                        sensors.push(Box::new(l));
+                    }
+                },
+            }
         }
         if o.sbg_on() {
             // Fail-soft: no SBG is a "not connected" status, never a failed start.
@@ -304,11 +315,22 @@ fn record(o: &Live, rec: Option<&Opts>, files: &RunFiles, stop: Arc<AtomicBool>)
     }
     // Start before creating the session: a failed start leaves no folder; packets wait in the channel.
     let (tx, rx) = bounded::<RawPacket>(CHANNEL_CAP);
-    for s in sensors.iter_mut() {
-        if let Err(e) = s.start(tx.clone()) {
-            diag(format_args!("{} start failed: {e:#}", s.id()));
-            return Ok(EXIT_SENSOR); // dropping `sensors` stops the ones already started
+    // Fail-soft per sensor: one that does not answer (e.g. a lidar switched off) is skipped and reported, so the
+    // others (SBG, cameras, the other lidar) still run. Only when nothing at all is left does rigd fail.
+    let mut started_sensors = Vec::new();
+    for mut s in sensors.drain(..) {
+        match s.start(tx.clone()) {
+            Ok(()) => started_sensors.push(s),
+            Err(e) => skip(&mut skipped, &s.id().to_string(), format_args!("{} start failed: {e:#}", s.id())),
         }
+    }
+    let mut sensors = started_sensors;
+    if !skipped.is_empty() {
+        files.note("skipped_sensors", json!(skipped.iter().map(|(id, why)| json!({"sensor": id, "reason": why})).collect::<Vec<_>>()));
+    }
+    if sensors.is_empty() && zed_specs.is_empty() {
+        diag("no sensor started");
+        return Ok(EXIT_SENSOR);
     }
     if stop.load(Relaxed) {
         diag("interrupted during startup; nothing recorded");
@@ -344,6 +366,7 @@ fn record(o: &Live, rec: Option<&Opts>, files: &RunFiles, stop: Arc<AtomicBool>)
         "started_utc": started.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
         "state": "running",
         "hesai_correction": hesai_correction,
+        "skipped_sensors": skipped.iter().map(|(id, why)| json!({"sensor": id, "reason": why})).collect::<Vec<_>>(),
     });
 
     let bytes = Arc::new(AtomicU64::new(0));
