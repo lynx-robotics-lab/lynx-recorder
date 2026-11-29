@@ -1,0 +1,92 @@
+# Changelog
+
+All notable changes to Lynx Recorder. Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
+[Semantic Versioning](https://semver.org/). The version lives in `app/lynx_recorder/__init__.py` and every crate and
+package file; `app/tests/test_version.py` keeps them equal. Release steps: add an entry here, bump the version, tag
+`vX.Y.Z`, build the debs (`packaging/build-deb.sh ubuntu:22.04` and `ubuntu:24.04`), publish a GitHub Release with them.
+
+## [Unreleased]
+
+## [0.2.0] - 2026-11-29
+
+New sensors: SBG Ellipse-D dual-antenna GNSS/INS and Stereolabs ZED 2i cameras, plus camera–lidar calibration and new
+Live viewers. Plan: `docs/superpowers/plans/2026-11-29-sensors.md`; design: `docs/design.md` §13.
+
+### Added
+- **SBG Ellipse-D** native driver in rigd (sbgECom over USB serial). It does the following:
+  - auto-detects the port and baud rate, and records every frame to `sbg.rpk`;
+  - reports health in plain words: fix type, satellites per antenna, dual-antenna heading and baseline, C/N0,
+    interference and spoofing, serial link errors;
+  - adds a Devices tile.
+- **SBG "Apply & save to device"**: IMU at 200 Hz and EKF quaternion at 50 Hz, saved to the unit's flash, with an
+  explicit confirmation.
+- **ZED 2i capture process** (`lynx-zed`, one per camera, supervised by rigd):
+  - resolution and fps chosen from the supported modes;
+  - SVO2 recording (H.265) plus `zed_<serial>_imu` and `zed_<serial>_frame` streams;
+  - an exposure cap for sharp, tightly timed frames;
+  - shared-memory preview and the IMU sample ring;
+  - real-time priority limits for the `lynx-recorder` group.
+- **ZED depth preview**, on demand and off by default, paused while recording.
+- **Live viewers**, as tabs:
+  - **LIDAR + CAMERAS:** resizable camera strip, lidar projection once calibrated.
+  - **CAMERAS:** grid for any number of cameras, each with IMAGE / DEPTH / POINT CLOUD / SIDE BY SIDE.
+  - **IMU:** ZED Sensor Viewer–style orientation and accelerometer, gyro, magnetometer, barometer and temperature plots,
+    with COMPARE and gyro time-offset estimation.
+- **Record screen:**
+  - stream chooser;
+  - live data-quality sparklines;
+  - a 3D orientation marker per IMU, with yaw always shown with its source and accuracy.
+- **ChArUco calibration:**
+  - board generator (user-defined squares, sizes and dictionary; default per paper; exact-scale A4/A3 PDF with a check
+    bar);
+  - camera–lidar calibration (still-board auto-capture, coverage map, plane-based solver with refinement, quality
+    report, lidar-on-image overlay).
+- **Timing tools:** minimum-delay device-clock fit and gyro cross-correlation time offsets (`timesync.py`).
+- **USB diagnostics:**
+  - link speed, controller sharing, ZED bandwidth budget;
+  - one ZED 2i counted as one camera;
+  - serial latency check, a 1 ms latency udev rule, and a helper action.
+- **Stable serial names:** `/dev/lynx-<role>` (sbg, vectornav, witmotion, gnss2, imu2), pinned by the adapter's USB
+  serial. A pinned SBG means rigd never probes other serial ports.
+- **Recording format:** record kinds 4 (`sbg`), 5 (`zed_imu`) and 6 (`zed_frame`); the UDP port is optional per stream.
+- `rigpy.StreamWriter` / `read_records` and SBG samples from the live tap.
+
+### Fixed
+- **A switched-off lidar no longer stops rigd:** it is skipped and reported (`skipped_sensors`), and the other sensors
+  run. A Hesai that is off is detected in about 1.5 s, down from about 20 s.
+- **Polkit:**
+  - no password for `lynx-recorder` members on Ubuntu 22.04, where GNOME apps run outside the logind session;
+  - the app no longer re-prompts in the background;
+  - Sync explains that a reboot is needed when user lingering is on.
+- The camera–lidar overlay no longer crashes when no lidar point falls inside the image.
+
+## [0.1.0] - 2026-11-28
+
+First release: recorder and app for a Hesai Pandar40P plus Livox Mid-360 rig on Ubuntu 22.04 and 24.04.
+
+### Added
+- **Rust core:**
+  - Hesai P40 and Livox Mid-360 decoders, checked against the vendor drivers on a real capture;
+  - native Hesai (UDP, PTC, CGI) and Livox drivers, with no vendor SDK or ROS needed;
+  - the `.rpk` session format with a crash-tolerant reader and frame index;
+  - `rig-pcap2rec` and `rig-dump`.
+- **rigd recorder:**
+  - record and preview modes;
+  - checks for busy ports and free disk space;
+  - PTP sync tracking per stream;
+  - a lossy live tap with batching;
+  - a status file.
+- **rigpy** Python bindings: sessions, decoding, live assembly, `TapReader`.
+- **Lynx Recorder app (PySide6):**
+  - **screens:** Live & Record, Replay (frame by frame, slow and fast), Calibrate (lidar–lidar self-calibration),
+    Sync and Devices;
+  - **3D view:** GPU point viewport with rviz2-style colour options;
+  - **look:** ZED-tools style UI with light violet, Black and White modes, and the app icon.
+- **PTP:** the app starts `ptp4l` when it opens and stops it on close, through a narrow root helper (pkexec and polkit);
+  failed Sync checks get Fix buttons.
+- **Packaging:** `.deb` packages for Ubuntu 22.04 and 24.04, built and tested in clean containers; `install.sh` and
+  `uninstall.sh`; README with troubleshooting.
+
+[Unreleased]: https://github.com/lynx-robotics-lab/lynx-recorder/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/lynx-robotics-lab/lynx-recorder/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/lynx-robotics-lab/lynx-recorder/releases/tag/v0.1.0

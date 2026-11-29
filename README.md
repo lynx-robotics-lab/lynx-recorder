@@ -46,18 +46,18 @@ Every tab in both themes is in [`docs/ui-spec/screens-final/`](docs/ui-spec/scre
 
 ## Install
 
-Download the package for your Ubuntu release and install it with apt, which pulls in the dependencies (linuxptp, polkit, Qt runtime libraries):
+Download the package for your Ubuntu release from the [latest GitHub Release](https://github.com/lynx-robotics-lab/lynx-recorder/releases/latest) and install it with apt, which pulls in the dependencies (linuxptp, polkit, Qt runtime libraries):
 
 | Ubuntu | File |
 |---|---|
-| 22.04 | `lynx-recorder_0.1.0~jammy_amd64.deb` |
-| 24.04 | `lynx-recorder_0.1.0~noble_amd64.deb` |
+| 22.04 | `lynx-recorder_0.2.0~jammy_amd64.deb` |
+| 24.04 | `lynx-recorder_0.2.0~noble_amd64.deb` |
 
 ```bash
-sudo apt install ./lynx-recorder_0.1.0~jammy_amd64.deb     # or the ~noble file on 24.04
+sudo apt install ./lynx-recorder_0.2.0~jammy_amd64.deb     # or the ~noble file on 24.04
 ```
 
-The installer adds the user who ran `sudo` to the `lynx-recorder` group. **Log out and in again** so the group is active: its members run the Sync tab's Fix buttons without a password. Other users: `sudo usermod -aG lynx-recorder USER`. Then start **Lynx Recorder** from the application menu, or run `lynx-recorder`. Check an install with `lynx-recorder --self-test`.
+The installer adds the user who ran `sudo` to the `lynx-recorder` group. **Log out and in again** (reboot if user lingering is on: `loginctl show-user $USER -p Linger`) so the group is active: its members run the Sync tab's Fix buttons without a password. Other users: `sudo usermod -aG lynx-recorder USER`. Then start **Lynx Recorder** from the application menu, or run `lynx-recorder`. Check an install with `lynx-recorder --self-test`. What changed in each version: [CHANGELOG.md](CHANGELOG.md).
 
 The package installs the app and its private Python environment in `/opt/lynx-recorder`, the command in `/usr/bin`, the root helper in `/usr/libexec/lynx-recorder`, a polkit rule, a `lynx-ptp4l@.service` systemd template (never enabled at boot) and a linuxptp config. It does **not** change your network settings; the app does that, on request (see below). Your settings (`~/.config/lynx-recorder`) and recordings are never touched by installing, upgrading or removing.
 
@@ -137,8 +137,8 @@ LYNX_TESTING=1 app/.venv/bin/pytest app/tests     # app tests: offscreen, no lid
 Build the packages (Docker needed; each builds in a clean container of that release):
 
 ```bash
-packaging/build-deb.sh ubuntu:22.04        # dist/lynx-recorder_0.1.0~jammy_amd64.deb
-packaging/build-deb.sh ubuntu:24.04        # dist/lynx-recorder_0.1.0~noble_amd64.deb
+packaging/build-deb.sh ubuntu:22.04        # dist/lynx-recorder_0.2.0~jammy_amd64.deb
+packaging/build-deb.sh ubuntu:24.04        # dist/lynx-recorder_0.2.0~noble_amd64.deb
 packaging/test-deb.sh ubuntu:22.04         # install, self-test, remove, purge and lintian in a clean container
 ```
 
