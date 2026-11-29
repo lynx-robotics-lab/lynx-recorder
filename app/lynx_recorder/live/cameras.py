@@ -190,8 +190,7 @@ class CameraCell(QFrame):
         self.split.setHandleWidth(3)
         self.split.addWidget(self.image)
         self.split.addWidget(self.depth)
-        head = H(V(L(f'ZED 2i  {self.serial}', 'h'), self.meta, spacing=2), self.modes, spacing=14)
-        head.setStretch(0, 1)  # the name and meta line take the width the mode toggles leave
+        head = V(H(L(f'ZED 2i  {self.serial}', 'h'), None, self.modes, spacing=14), self.meta, spacing=2)  # meta: the cell's full width
         v = V(head, self.split, spacing=8, margins=(10, 8, 10, 10))
         v.setStretch(1, 1)
         self.setLayout(v)
