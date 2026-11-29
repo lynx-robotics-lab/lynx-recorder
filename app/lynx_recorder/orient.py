@@ -1,7 +1,8 @@
 """3D orientation marker for an IMU: a small body box with RGB axes drawn from a quaternion (w, x, y, z).
 
 Body frame: x forward, y left, z up. Roll is positive right side down, pitch positive nose up, yaw counter-clockwise from
-above. A 6-axis IMU (the Livox) has no heading reference: its marker draws the heading axis dashed and shows yaw as "—".
+above. The yaw line always shows a number with its source and accuracy (`yaw_text`, clockwise-positive like a compass
+heading). A heading that is not referenced to north (relative yaw, or an EKF with no heading aid) draws the heading axis dashed.
 """
 import math
 
@@ -76,16 +77,80 @@ def quat_from_euler(roll, pitch, yaw):
     return (c * w - s * z, c * x - s * y, c * y + s * x, c * z + s * w)
 
 
+def _deg(v):
+    return f'{v:.0f}' if v >= 10 else f'{v:.1f}'
+
+
+def yaw_text(source, yaw, acc=None, state=None):
+    """One short yaw line, `yaw` in degrees clockwise (compass sense). `source` and `state`:
+    'SBG' with state True (valid heading) / False (EKF without a heading aid), `acc` the 1-sigma in degrees;
+    'MAG' (a magnetic heading) with the SDK's heading state; 'REL' (relative to where it started, drifts), with an optional
+    magnetometer state that is not usable ('NOT_CALIBRATED' ...)."""
+    yaw = round(yaw, 1) + 0.0  # no "-0.0°"
+    if source == 'SBG':
+        a = '' if acc is None else f' ±{_deg(acc)}°'
+        return f'Y {yaw:+.1f}°{a} ' + ('TRUE' if state else 'EKF')
+    if source == 'MAG':
+        return f'MAG {yaw % 360:.1f}° {state}'
+    return f'REL {yaw:+.1f}°' + (f' mag {MAG_SHORT.get(state, state)}' if state else '')
+
+
+MAG_SHORT = {'NOT_CALIBRATED': 'NO CAL', 'MAG_NOT_AVAILABLE': 'NONE', 'NOT_GOOD': 'POOR'}
+
+
+class RelYaw:
+    """Relative yaw (radians, counter-clockwise) from a gyro and an accelerometer: the gyro's component along the up
+    direction (the mean accelerometer reading of each batch, +z up when still) is integrated. Starts at 0, drifts."""
+
+    GAP_NS = 500_000_000  # a pause longer than this between samples is not integrated
+    MIN_G = 0.1
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.yaw, self.t = 0.0, None
+
+    def update(self, t_ns, gyro, acc):
+        """Feed samples ((N,), (N,3) rad/s, (N,3) any unit); samples at or before the last one seen are ignored."""
+        t, gyro, acc = np.asarray(t_ns, np.int64), np.asarray(gyro, float), np.asarray(acc, float)
+        if self.t is not None and len(t) and t[-1] < self.t:
+            self.reset()  # time went backwards: a new run
+        if self.t is not None:
+            keep = t > self.t
+            t, gyro, acc = t[keep], gyro[keep], acc[keep]
+        if not len(t):
+            return self.yaw
+        a = acc.mean(0)
+        n = np.linalg.norm(a)
+        if n >= self.MIN_G:
+            dt = np.diff(np.concatenate([[t[0] if self.t is None else self.t], t]))
+            dt = np.where(dt > self.GAP_NS, 0, dt) * 1e-9
+            self.yaw += float((gyro @ (a / n)) @ dt)
+        self.t = int(t[-1])
+        return self.yaw
+
+
 class OrientationMarker(QWidget):
-    """Body box and axes on the left; label and roll / pitch / yaw on the right. `set_quat(None)` greys it out."""
+    """Body box and axes on the left; label, roll and pitch on the right; the yaw line (`set_yaw`) under both.
+    `set_quat(None)` greys it out."""
+
+    BOX = 86  # the box and axes are drawn in a square of this size
 
     def __init__(self, label, yaw_referenced=True, parent=None):
         super().__init__(parent)
-        self.label, self.yaw_referenced, self.q = label, yaw_referenced, None
-        self.setFixedSize(150, 86)
+        self.label, self.yaw_referenced, self.q, self.yaw_line = label, yaw_referenced, None, None
+        self.setFixedSize(164, self.BOX + 6)
 
     def set_quat(self, q):
         self.q = None if q is None else tuple(q)
+        self.update()
+
+    def set_yaw(self, line, tip=None):
+        """The yaw line shown under the box and the marker's tooltip (details: source, accuracy, convention)."""
+        self.yaw_line = line
+        if tip:
+            self.setToolTip(tip)
         self.update()
 
     def paintEvent(self, e):
@@ -94,7 +159,7 @@ class OrientationMarker(QWidget):
         on = self.q is not None
         R = quat_to_R(self.q if on else (1, 0, 0, 0))
         M = project(R)
-        s, c = self.height() / 2.7, np.full(2, self.height() / 2)
+        s, c = self.BOX / 2.7, np.full(2, self.BOX / 2)
         scr = lambda pts: c + (np.atleast_2d(pts) @ M.T)[:, :2] * s
         pts = scr(CORNERS)
         if (M @ [0, 0, 1])[2] < 0:  # the top face, tinted, only when we look at it from above
@@ -113,17 +178,18 @@ class OrientationMarker(QWidget):
                 pen.setStyle(Qt.DashLine)  # the heading is not referenced to anything
             p.setPen(pen)
             polyline(p, [c[0], tip[0]], [c[1], tip[1]])
-        x, w = self.height() + 4, self.width() - self.height() - 4
+        x, w = self.BOX + 4, self.width() - self.BOX - 4
         p.setFont(QFont(MONO, 8))
         p.setPen(QColor(T['fg2'] if on else T['fg4']))
         p.drawText(QRectF(x, 6, w, 14), Qt.AlignLeft | Qt.AlignVCenter, self.label)
         p.setPen(QColor(T['fg3'] if on else T['fg4']))
         if on:
             roll, pitch, yaw = euler(R)
-            lines = [f'R  {math.degrees(roll):+.1f}°', f'P  {math.degrees(pitch):+.1f}°',
-                     f'Y  {math.degrees(yaw):+.1f}°' if self.yaw_referenced else 'Y  —']
+            lines = [f'R  {math.degrees(roll):+.1f}°', f'P  {math.degrees(pitch):+.1f}°']
+            yaw_line = self.yaw_line or f'Y {-math.degrees(yaw):+.1f}°'
         else:
-            lines = ['NO DATA']  # 'NOT CONNECTED' does not fit beside the box
+            lines, yaw_line = ['NO DATA'], ''  # 'NOT CONNECTED' does not fit beside the box
         for k, text in enumerate(lines):
             p.drawText(QRectF(x, 24 + k * 14, w, 14), Qt.AlignLeft | Qt.AlignVCenter, text)
+        p.drawText(QRectF(4, self.BOX - 10, self.width() - 4, 14), Qt.AlignLeft | Qt.AlignVCenter, yaw_line)
         p.end()

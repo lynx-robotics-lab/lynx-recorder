@@ -5,6 +5,7 @@ tap's Livox IMU samples (`on_imu`). The SBG row and marker come from rigd's `sbg
 used, mean C/N0, EKF Euler angles). Up to two ZED rows and markers come from rigd's `zed` status (lynx-zed's fps, drop count,
 IMU rate and IMU orientation quaternion), cameras in serial order; a slot with no camera is hidden (row) or greyed (marker).
 """
+import math
 import time
 from collections import deque
 
@@ -13,7 +14,7 @@ from PySide6.QtCore import QRectF, Qt
 from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import QGridLayout, QWidget
 
-from ..orient import OrientationMarker, quat_from_euler, quat_from_tilt, tilt_from_accel
+from ..orient import OrientationMarker, RelYaw, euler, quat_from_euler, quat_from_tilt, quat_to_R, tilt_from_accel, yaw_text
 from ..theme import T
 from ..widgets import L, V, polyline
 
@@ -32,6 +33,9 @@ ZED_SLOTS = ('zed1', 'zed2')
 MARKERS = (('livox', 'LIVOX', False), ('sbg', 'SBG', True), ('zed1', 'ZED 1', False), ('zed2', 'ZED 2', False))
 MARKER_TIPS = {'livox': 'Livox Mid-360: accelerometer tilt, no heading', 'sbg': 'SBG Ellipse-D: EKF orientation',
                'zed1': 'ZED 2i 1: SDK IMU orientation, heading not referenced', 'zed2': 'ZED 2i 2: SDK IMU orientation, heading not referenced'}
+EKF_MODES = ('UNINITIALIZED', 'VERTICAL_GYRO', 'AHRS', 'NAV_VELOCITY', 'NAV_POSITION')  # sbg.ekf.mode
+YAW_NOTE = 'Yaw is clockwise-positive (compass sense).'
+MAG_GOOD = ('GOOD', 'OK')  # ZED magnetometer heading states that are shown as the heading
 
 
 def zed_quat(xyzw):
@@ -81,6 +85,7 @@ class QualityPanel(QWidget):
     def __init__(self):
         super().__init__()
         self.prev, self.rows, self.markers, self.zed_titles, self.zed_serials = None, {}, {}, {}, {}
+        self.livox_yaw = RelYaw()  # relative yaw of the Livox marker, restarted with each rigd run
         grid = QGridLayout()
         grid.setContentsMargins(0, 0, 0, 0)
         grid.setHorizontalSpacing(10)
@@ -127,6 +132,8 @@ class QualityPanel(QWidget):
         """A new rigd status sample (an empty dict when rigd is not running) and the tap's rates `hz` ({'hes', 'liv', 'imu'})."""
         prev, self.prev = self.prev, raw
         same = bool(raw and prev and raw.get('pid') == prev.get('pid'))
+        if not same:
+            self.livox_yaw.reset()
         dt = (raw.get('t') or 0) - (prev.get('t') or 0) if same else 0
         for key, _, hz_key, sensor, drops in STREAMS:
             s = (raw or {}).get(sensor)
@@ -162,7 +169,32 @@ class QualityPanel(QWidget):
                 vals['drops'] = max(0, (st.get('dropped') or 0) - before['dropped']) / dt
             self._show(key, ZED_METRICS, vals, now)
             q = st.get('imu_quat_xyzw') if running else None
-            self.markers[key].set_quat(zed_quat(q) if q and len(q) == 4 else None)
+            self._zed_marker(self.markers[key], zed_quat(q) if q and len(q) == 4 else None, st.get('mag') or {})
+
+    @staticmethod
+    def _zed_marker(mk, q, mag):
+        """Heading axis solid and rotated to the magnetic heading while the SDK calls it GOOD or OK; else the SDK IMU's yaw,
+        relative to where the camera was opened (it drifts), with the magnetometer's state beside it."""
+        if q is None:
+            return mk.set_quat(None)
+        roll, pitch, yaw = euler(quat_to_R(q))
+        state, hd = mag.get('state'), mag.get('heading_deg')
+        field = mag.get('field_uT')
+        tip = [f"ZED 2i {mk.label[4:]}: SDK IMU orientation. {YAW_NOTE}"]
+        if state in MAG_GOOD and hd is not None:
+            acc = mag.get('accuracy_deg')
+            mk.yaw_referenced = True
+            mk.set_quat(quat_from_euler(roll, pitch, -math.radians(hd)))
+            mk.set_yaw(yaw_text('MAG', hd, state=state), ' '.join(tip + [f"Magnetic heading {hd:.1f}° ({state}"
+                       + (f", ±{acc:.1f}°" if acc is not None else '') + ')' + (f", field {field} uT" if field else '') + '.']))
+            return
+        mk.yaw_referenced = False
+        mk.set_quat(q)
+        why = {'NOT_CALIBRATED': 'magnetometer not calibrated: calibrate it in ZED Sensor Viewer',
+               'MAG_NOT_AVAILABLE': 'no magnetometer data', 'NOT_GOOD': 'magnetic heading not good (interference?)'}
+        mk.set_yaw(yaw_text('REL', -math.degrees(yaw), state=state or 'NO DATA'),
+                   ' '.join(tip + ['Yaw relative to where the camera was opened, drifts; the heading axis is dashed.',
+                                   (why.get(state, f'magnetometer state {state}') if state else 'no magnetometer state yet') + '.']))
 
     def _show(self, key, metrics, vals, now):
         for m, _ in metrics:
@@ -189,15 +221,26 @@ class QualityPanel(QWidget):
         e = (s or {}).get('ekf')
         if not e or any(e.get(k) is None for k in ('roll', 'pitch', 'yaw')):
             return mk.set_quat(None)
-        mk.yaw_referenced = bool(s.get('heading_referenced'))
+        valid = bool(e.get('heading_valid', s.get('heading_referenced')))
+        mk.yaw_referenced = valid
         mk.set_quat(quat_from_euler(e['roll'], e['pitch'], -e['yaw']))
+        std = e.get('yaw_std')
+        mode = e.get('mode')
+        name = EKF_MODES[mode] if isinstance(mode, int) and 0 <= mode < len(EKF_MODES) else '?'
+        mk.set_yaw(yaw_text('SBG', math.degrees(e['yaw']), None if std is None else math.degrees(std), valid),
+                   f"SBG Ellipse-D: EKF orientation, mode {name}. {YAW_NOTE} "
+                   + ('Heading valid (true north).' if valid else 'No heading aid: yaw is relative to start with an uncertainty of up to ±180°.'))
 
     def on_imu(self, imu):
         """The tap's Livox IMU window ({'t_ns', 'acc' in g, ...}) or None: the marker shows the tilt of the newest samples."""
         mk = self.markers['livox']
         if imu is None or not len(imu['t_ns']):
+            self.livox_yaw.reset()
             return mk.set_quat(None)
         t = np.asarray(imu['t_ns']).astype(np.int64)
         a = np.asarray(imu['acc'], float)[t >= t[-1] - int(TILT_S * 1e9)].mean(0)
+        yaw = self.livox_yaw.update(t, imu['gyro'], imu['acc'])
+        mk.set_yaw(yaw_text('REL', -math.degrees(yaw)), f'Livox Mid-360: accelerometer tilt. Yaw is the gyro integrated about the vertical '
+                   f'since the preview started, drifts, no heading. {YAW_NOTE}')
         if np.linalg.norm(a) >= MIN_G:
-            mk.set_quat(quat_from_tilt(*tilt_from_accel(a)))
+            mk.set_quat(quat_from_euler(*tilt_from_accel(a), yaw))

@@ -97,3 +97,13 @@ def test_find_python_and_list(tmp_path, monkeypatch):
     monkeypatch.undo()
     monkeypatch.setenv('LYNX_ZED_PYTHON', good)
     assert probe.candidates()[0] == good
+
+
+def test_mag_status():
+    from types import SimpleNamespace as N
+
+    m = N(is_available=True, magnetic_heading=123.456, magnetic_heading_accuracy=4.0, magnetic_heading_state=N(name='GOOD'),
+          get_magnetic_field_calibrated=lambda: [1.234, -2.0, 30.0])
+    assert cap.mag_status(m) == {'heading_deg': 123.46, 'state': 'GOOD', 'accuracy_deg': 4.0, 'field_uT': [1.23, -2.0, 30.0]}
+    m.is_available, m.magnetic_heading_state = False, N(name='MAG_NOT_AVAILABLE')
+    assert cap.mag_status(m)['heading_deg'] is None and cap.mag_status(m)['state'] == 'MAG_NOT_AVAILABLE'

@@ -9,7 +9,8 @@
 - Preview: latest left rectified image in /dev/shm/lynx-zed-<serial> (see shm.py); full resolution while
   shm.full_res_flag(serial) exists or with --preview-width 0.
 - Status JSON every 500 ms at shm.status_path(serial) (/run/user/<uid>/lynx-zed-<serial>.json), with the latest IMU
-  orientation as `imu_quat_xyzw` (the SDK's fused IMU pose, camera frame: x right, y down, z forward), and `intrinsics`:
+  orientation as `imu_quat_xyzw` (the SDK's fused IMU pose, camera frame: x right, y down, z forward), the magnetometer
+  as `mag` ({heading_deg, state (sl.HEADING_STATE name), accuracy_deg, field_uT [x, y, z] calibrated}), and `intrinsics`:
   the factory pinhole of the rectified left image at the camera resolution (fx fy cx cy width height, px; baseline_m).
 - Normally run by rigd (`rigd preview|record --zed SERIAL:RES:FPS`), which restarts, stops and records it.
 - SIGTERM/SIGINT: stop, close the SVO and streams, final state 'stopped'. Exit 0 on a clean stop, 1 on failure.
@@ -74,6 +75,17 @@ def unpack_frame(b):
 
 def pack_imu(ts, acc, gyro_rad, quat_xyzw):
     return _SENSOR[IMU].pack(IMU, ts, *acc, *gyro_rad, *quat_xyzw)
+
+
+def mag_status(m):
+    """The status file's `mag` from an sl.MagnetometerData: the SDK's magnetic heading with its state and accuracy (degrees),
+    and the calibrated field (uT). Without a magnetometer only the state, MAG_NOT_AVAILABLE."""
+    state = m.magnetic_heading_state.name
+    if not m.is_available:
+        return {'heading_deg': None, 'state': state, 'accuracy_deg': None, 'field_uT': None}
+    return {'heading_deg': round(float(m.magnetic_heading), 2), 'state': state,
+            'accuracy_deg': round(float(m.magnetic_heading_accuracy), 2),
+            'field_uT': [round(float(v), 2) for v in m.get_magnetic_field_calibrated()]}
 
 
 def pack_mag(ts, ut):
@@ -230,7 +242,7 @@ class Capture:
             'imu_hz': 0.0, 'temperature_c': {}, 'link_mbps': None, 'exposure_pct': None, 'exposure_us': None,
             'gain': None, 'exposure_cap_ms': a.exposure_cap_ms, 'exposure_mode': None, 'recording': a.record,
             'svo_bytes': 0, 'rpk_bytes': 0, 'imu_records': 0, 'latency_ms': None, 'priority': None,
-            'imu_quat_xyzw': None, 'intrinsics': None, 'clock': None, 'preview': shm.shm_path(a.serial), 'state': 'opening', 'error': None, 'pid': os.getpid(),
+            'imu_quat_xyzw': None, 'mag': None, 'intrinsics': None, 'clock': None, 'preview': shm.shm_path(a.serial), 'state': 'opening', 'error': None, 'pid': os.getpid(),
             'updated_ns': 0,
         }
         self.status_file = shm.status_path(a.serial)
@@ -241,6 +253,7 @@ class Capture:
         self.exposure = (None, None, None)  # exposure %, us, gain
         self.temps = {}
         self.quat = None  # latest IMU orientation (x, y, z, w), camera frame
+        self.mag = None  # latest magnetometer reading for the status file, see mag_status
         self.error = None  # first failure after opening
 
     # --- status ---
@@ -424,6 +437,7 @@ class Capture:
                     if self.w_imu:  # the SDK reports Pa
                         self.w_imu.append(host, t, SYNC_UNKNOWN, pack_baro(t, b.pressure / 100))
             if batch:
+                self.mag = mag_status(batch[-1].get_magnetometer_data())
                 td = batch[-1].get_temperature_data()
                 L = sl.SENSOR_LOCATION
                 self.temps = {n: round(td.get(loc), 1) for n, loc in
@@ -497,7 +511,7 @@ class Capture:
             frames=self.frames, dropped_sdk=sdk_drop, dropped_gaps=self.gap_frames, dropped=max(sdk_drop, self.gap_frames), duplicates=self.duplicates,
             grab_errors=dict(self.errors), temperature_c=self.temps, imu_records=self.w_imu.packets if self.w_imu else 0,
             exposure_pct=exp[0], exposure_us=exp[1], gain=exp[2],
-            imu_quat_xyzw=None if self.quat is None else [round(float(v), 5) for v in self.quat],
+            imu_quat_xyzw=None if self.quat is None else [round(float(v), 5) for v in self.quat], mag=self.mag,
             svo_bytes=os.path.getsize(self.svo) if self.svo and os.path.exists(self.svo) else 0,
             rpk_bytes=sum(w.bytes for w in (self.w_imu, self.w_frame) if w), **kw)
 
