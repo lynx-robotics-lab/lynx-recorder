@@ -207,6 +207,7 @@ class Capture:
         self.lat = []  # host_rx - image_ts (ns) since the last status
         self.exposure = (None, None, None)  # exposure %, us, gain
         self.temps = {}
+        self.error = None  # first failure after opening
 
     # --- status ---
     def publish(self, **kw):
@@ -381,9 +382,20 @@ class Capture:
             time.sleep(0.005)
 
     # --- main ---
+    def worker(self, f):
+        """Any exception in a thread stops the whole capture with that reason, so the SVO is still closed."""
+        try:
+            f()
+        except Exception as e:  # noqa: BLE001 - reported in status, then a clean shutdown
+            self.error = self.error or f'{f.__name__}: {type(e).__name__}: {e}'
+            self.stop.set()
+
     def run(self):
         self.publish()  # state 'opening'
-        err = self.open()
+        try:
+            err = self.open()
+        except Exception as e:  # noqa: BLE001
+            err = f'{type(e).__name__}: {e}'
         if err:
             self.close()
             return self.fail(err)
@@ -391,26 +403,33 @@ class Capture:
             self.close()
             self.publish(state='stopped')
             return 0
-        threads = [threading.Thread(target=f, name=f.__name__, daemon=True) for f in (self.grab_loop, self.sensors_loop)]
+        threads = [threading.Thread(target=self.worker, args=(f,), name=f.__name__, daemon=True)
+                   for f in (self.grab_loop, self.sensors_loop)]
         for t in threads:
             t.start()
         self.publish(state='running')
         hist = collections.deque([(time.monotonic(), 0, 0)], maxlen=5)  # rates over the last 2 s
-        while not self.stop.wait(0.5):
+
+        def tick():
             for w in (self.w_imu, self.w_frame):
                 if w:
                     w.flush()
             hist.append((time.monotonic(), self.frames, self.imu_n))
             (t0, f0, i0), (t1, f1, i1) = hist[0], hist[-1]
             self.report(f1 - f0, i1 - i0, t1 - t0)
+
+        while not self.stop.wait(0.5):
+            self.worker(tick)
         for t in threads:
             t.join(5)
         stuck = [t.name for t in threads if t.is_alive()]
-        self.report(0, 0, 0)  # SDK drop count, while the camera is open
+        if stuck:  # closing the camera under a running grab could crash the SDK: leave it to process exit
+            return self.fail(f'{self.error or "stopped"}; {", ".join(stuck)} did not finish')
+        self.worker(lambda: self.report(0, 0, 0))  # SDK drop count, while the camera is open
         self.close()
-        self.report(0, 0, 0)  # final file sizes
-        if stuck:
-            return self.fail(f'stopped, but {", ".join(stuck)} did not finish')
+        self.worker(lambda: self.report(0, 0, 0))  # final file sizes
+        if self.error:
+            return self.fail(self.error)
         self.publish(state='stopped')
         return 0
 
@@ -433,17 +452,21 @@ class Capture:
             rpk_bytes=sum(w.bytes for w in (self.w_imu, self.w_frame) if w), **kw)
 
     def close(self):
+        """Close everything that is open; each step is attempted even if an earlier one fails."""
+        steps = []
         if self.cam:
             if self.a.record:
-                self.cam.disable_recording()
-            self.cam.close()
-            self.cam = None
-        for w in (self.w_imu, self.w_frame):
-            if w:
-                w.close()
+                steps.append(self.cam.disable_recording)
+            steps.append(self.cam.close)
+        steps += [w.close for w in (self.w_imu, self.w_frame) if w]
         if self.shm:
-            self.shm.close()
-            self.shm = None
+            steps.append(self.shm.close)
+        for f in steps:
+            try:
+                f()
+            except Exception as e:  # noqa: BLE001
+                self.error = self.error or f'closing: {type(e).__name__}: {e}'
+        self.cam = self.shm = None
 
 
 def main(argv=None):
