@@ -1,0 +1,476 @@
+"""lynx-zed: the one process that owns a ZED camera (design.md section 13). Runs on the interpreter that can
+`import pyzed` (see `probe.find_python`), with `lynx_recorder` on its path. stdlib + numpy + pyzed + rigpy, no Qt.
+
+    python3 -m lynx_recorder.zed.capture --serial S --resolution HD720 --fps 30 --out DIR --name zed_S
+        [--record] [--exposure-cap-ms 8] [--preview-width 960]
+
+- With --record: DIR/<name>.svo2 (H.265, NVENC when present), DIR/<name>_imu.rpk (kind 5) and
+  DIR/<name>_frame.rpk (kind 6), names as in rig_rec::streams. Without it nothing is written to DIR.
+- Preview: latest left rectified image in /dev/shm/lynx-zed-<serial> (see shm.py); full resolution while
+  shm.full_res_flag(serial) exists or with --preview-width 0.
+- Status JSON every 500 ms at shm.status_path(serial) (/run/user/<uid>/lynx-zed-<serial>.json).
+- SIGTERM/SIGINT: stop, close the SVO and streams, final state 'stopped'. Exit 0 on a clean stop, 1 on failure.
+
+Timestamps: the SDK gives image and IMU times already in the host clock (get_timestamp_clock() is SYSTEM_CLOCK,
+i.e. CLOCK_REALTIME ns); they are stored as sensor_ts_ns, sync 0, and host_rx_ns is time.time_ns() when the
+call returned.
+"""
+import argparse
+import collections
+import json
+import math
+import os
+import signal
+import struct
+import sys
+import threading
+import time
+
+from lynx_recorder.system.usb import USB3_SPEED, ZED2I_MODES, zed_budget_mbps
+from lynx_recorder.zed import shm
+
+try:
+    import pyzed.sl as sl
+except ImportError:  # unit tests and the UI import this module without the SDK
+    sl = None
+
+KIND_ZED_IMU = 5  # rig_rec::KIND_ZED_IMU
+KIND_ZED_FRAME = 6  # rig_rec::KIND_ZED_FRAME
+SYNC_UNKNOWN = 0
+
+# zed_frame payload: frame_number (index in the SVO when recording), image_ts_ns, exposure_us, gain, flags.
+FRAME = struct.Struct('<QQIHH')
+FLAG_RECORDING = 1  # the frame went into the SVO
+FLAG_GAP = 2  # image timestamp more than 1.5 frame periods after the previous frame's
+FLAG_EXPOSURE_ESTIMATED = 4  # exposure_us = EXPOSURE % x frame period (the ZED 2i has no EXPOSURE_TIME)
+FLAG_EXPOSURE_CAPPED = 8  # exposure held at or below the cap by this process (gain steered instead)
+
+# zed_imu payload: u8 type, u64 sensor ts, then per type (all f32):
+IMU, MAG, BARO = 0, 1, 2
+_SENSOR = {
+    IMU: struct.Struct('<BQ3f3f4f'),  # accel m/s^2 xyz, gyro rad/s xyz, orientation quaternion xyzw
+    MAG: struct.Struct('<BQ3f'),  # calibrated magnetic field uT xyz
+    BARO: struct.Struct('<BQf'),  # pressure hPa
+}
+
+# Below USB 3 the ZED 2i only streams small modes. ponytail: ~35 MB/s is the practical USB 2 rate, not measured on a ZED.
+USB2_MBPS = 35.0
+TARGET_MEAN = 110  # preview mean brightness (0-255) the capped exposure steers to: about what the SDK's auto picks
+
+
+def pack_frame(frame_number, image_ts_ns, exposure_us, gain, flags):
+    return FRAME.pack(frame_number, image_ts_ns, min(exposure_us, 0xFFFFFFFF), gain, flags)
+
+
+def unpack_frame(b):
+    """(frame_number, image_ts_ns, exposure_us, gain, flags)."""
+    return FRAME.unpack(b)
+
+
+def pack_imu(ts, acc, gyro_rad, quat_xyzw):
+    return _SENSOR[IMU].pack(IMU, ts, *acc, *gyro_rad, *quat_xyzw)
+
+
+def pack_mag(ts, ut):
+    return _SENSOR[MAG].pack(MAG, ts, *ut)
+
+
+def pack_baro(ts, hpa):
+    return _SENSOR[BARO].pack(BARO, ts, hpa)
+
+
+def unpack_sensor(b):
+    """(type, ts, values...): IMU -> 10 floats (acc, gyro, quat), MAG -> 3, BARO -> 1."""
+    return _SENSOR[b[0]].unpack(b)
+
+
+def check_mode(resolution, fps):
+    """None if the ZED 2i supports `resolution`@`fps`, else a plain-English reason."""
+    if resolution not in ZED2I_MODES:
+        return f'{resolution} is not a ZED 2i resolution; choose one of {", ".join(ZED2I_MODES)}'
+    allowed = ZED2I_MODES[resolution][2]
+    if fps not in allowed:
+        return f'{resolution} runs at {"/".join(map(str, allowed))} fps on a ZED 2i, not {fps}'
+    return None
+
+
+def check_link(resolution, fps, speed):
+    """None if a link of `speed` Mb/s (None: unknown) carries the mode, else the reason."""
+    if speed is None or speed >= USB3_SPEED:
+        return None
+    w, h, _ = ZED2I_MODES[resolution]
+    if zed_budget_mbps(w, h, fps) > USB2_MBPS:
+        return f'USB 2 link ({speed:g} Mb/s): {resolution}@{fps} needs USB 3. Use a USB 3 port and cable'
+    return None
+
+
+def link_speed(video_path, sys_root='/sys'):
+    """Negotiated USB speed (Mb/s) of the video device `video_path` (/dev/videoN), or None.
+
+    The serial number sits on the camera's 12 Mb/s HID device; the speed that matters is the video device's.
+    """
+    d = os.path.realpath(os.path.join(sys_root, 'class/video4linux', os.path.basename(video_path), 'device'))
+    while d.startswith(sys_root) and len(d) > len(sys_root):
+        try:
+            with open(os.path.join(d, 'speed')) as f:
+                return float(f.read())
+        except (OSError, ValueError):
+            d = os.path.dirname(d)
+    return None
+
+
+class CappedExposure:
+    """Auto exposure with the exposure time capped. The ZED 2i has no exposure-range setting and setting EXPOSURE
+    turns the SDK's AEC/AGC off, so this steers EXPOSURE (%, up to the cap) and then GAIN from the preview's mean.
+    ponytail: bang-bang steps every few frames; a proper AE loop if it hunts in flickering light.
+    """
+
+    def __init__(self, cap_pct, gain=50):
+        self.cap = max(1, cap_pct)
+        self.exp = self.cap
+        self.gain = gain
+
+    def update(self, mean):
+        """New (exposure %, gain), or None if unchanged."""
+        if abs(mean - TARGET_MEAN) <= 15:
+            return None
+        step = 4 if abs(mean - TARGET_MEAN) > 50 else 1
+        exp, gain = self.exp, self.gain
+        if mean < TARGET_MEAN:
+            if exp < self.cap:
+                exp = min(self.cap, exp + step)
+            else:
+                gain = min(100, gain + step)
+        elif gain > 0:
+            gain = max(0, gain - step)
+        else:
+            exp = max(1, exp - step)
+        if (exp, gain) == (self.exp, self.gain):
+            return None
+        self.exp, self.gain = exp, gain
+        return exp, gain
+
+
+def raise_priority():
+    """Raise the calling thread's priority where permitted: 'fifo', 'nice-5' or 'none'."""
+    try:
+        os.sched_setscheduler(0, os.SCHED_FIFO, os.sched_param(10))
+        return 'fifo'
+    except (OSError, AttributeError):
+        pass
+    try:
+        os.setpriority(os.PRIO_PROCESS, threading.get_native_id(), -5)  # this thread only (Linux)
+        return 'nice-5'
+    except OSError:
+        return 'none'
+
+
+def running_pid(serial):
+    """pid of a live lynx-zed for `serial` according to its status file, else None."""
+    try:
+        with open(shm.status_path(serial)) as f:
+            st = json.load(f)
+        if st.get('state') in ('opening', 'running') and st.get('pid') != os.getpid():
+            os.kill(st['pid'], 0)
+            return st['pid']
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return None
+
+
+def write_json_atomic(path, obj):
+    tmp = path + '.tmp'
+    with open(tmp, 'w') as f:
+        json.dump(obj, f, indent=1)
+    os.replace(tmp, path)
+
+
+class Capture:
+    def __init__(self, a):
+        self.a = a
+        self.stop = threading.Event()
+        self.lock = threading.Lock()
+        self.period_ns = round(1e9 / a.fps)
+        self.status = {
+            'serial': a.serial, 'model': None, 'fw': None, 'resolution': a.resolution, 'fps_target': a.fps,
+            'fps': 0.0, 'frames': 0, 'dropped_sdk': 0, 'dropped_gaps': 0, 'dropped': 0, 'duplicates': 0, 'grab_errors': {},
+            'imu_hz': 0.0, 'temperature_c': {}, 'link_mbps': None, 'exposure_pct': None, 'exposure_us': None,
+            'gain': None, 'exposure_cap_ms': a.exposure_cap_ms, 'exposure_mode': None, 'recording': a.record,
+            'svo_bytes': 0, 'rpk_bytes': 0, 'imu_records': 0, 'latency_ms': None, 'priority': None,
+            'clock': None, 'preview': shm.shm_path(a.serial), 'state': 'opening', 'error': None, 'pid': os.getpid(),
+            'updated_ns': 0,
+        }
+        self.status_file = shm.status_path(a.serial)
+        self.cam = self.shm = self.w_imu = self.w_frame = self.svo = None
+        self.frames = self.gap_frames = self.duplicates = self.imu_n = 0
+        self.errors = collections.Counter()
+        self.lat = []  # host_rx - image_ts (ns) since the last status
+        self.exposure = (None, None, None)  # exposure %, us, gain
+        self.temps = {}
+
+    # --- status ---
+    def publish(self, **kw):
+        with self.lock:
+            self.status.update(kw)
+            self.status['updated_ns'] = time.time_ns()
+            write_json_atomic(self.status_file, self.status)
+
+    def fail(self, msg):
+        print(f'lynx-zed {self.a.serial}: {msg}', file=sys.stderr)
+        self.publish(state='failed', error=msg)
+        return 1
+
+    # --- startup ---
+    def open(self):
+        a = self.a
+        err = check_mode(a.resolution, a.fps)
+        if err:
+            return err
+        dev = next((d for d in sl.Camera.get_device_list() if d.serial_number == a.serial), None)
+        if dev is None:  # a camera open in another process is not listed at all
+            return f'camera S/N {a.serial} not found (unplugged, or open in another program such as ZED Explorer)'
+        if dev.camera_state != sl.CAMERA_STATE.AVAILABLE:
+            return f'camera S/N {a.serial} is already in use by another program'
+        speed = link_speed(dev.path)
+        self.publish(link_mbps=speed)
+        err = check_link(a.resolution, a.fps, speed)
+        if err:
+            return err
+        ip = sl.InitParameters()
+        ip.set_from_serial_number(a.serial)
+        ip.camera_resolution = getattr(sl.RESOLUTION, a.resolution)
+        ip.camera_fps = a.fps
+        ip.depth_mode = sl.DEPTH_MODE.NONE
+        ip.sdk_verbose = 0
+        self.cam = sl.Camera()
+        e = self.cam.open(ip)
+        if e != sl.ERROR_CODE.SUCCESS:
+            self.cam = None
+            if e == sl.ERROR_CODE.CAMERA_NOT_DETECTED:
+                return f'camera S/N {a.serial} not found'
+            if e in (sl.ERROR_CODE.LOW_USB_BANDWIDTH, sl.ERROR_CODE.CAMERA_EXCEEDS_BANDWIDTH):
+                return f'not enough USB bandwidth for {a.resolution}@{a.fps} (link {speed} Mb/s)'
+            return f'could not open camera S/N {a.serial}: {e}'
+        ci = self.cam.get_camera_information()
+        cc = ci.camera_configuration
+        want = ZED2I_MODES[a.resolution][:2]
+        if (cc.resolution.width, cc.resolution.height) != want or round(cc.fps) != a.fps:
+            return (f'camera opened at {cc.resolution.width}x{cc.resolution.height}@{cc.fps:g} '
+                    f'instead of {a.resolution}@{a.fps}')
+        self.full = (cc.resolution.width, cc.resolution.height)
+        self.publish(model=str(ci.camera_model), fw=cc.firmware_version,
+                     clock=f'host CLOCK_REALTIME ({self.cam.get_timestamp_clock()}), SDK-synthesised')
+        self.setup_exposure()
+        if a.record:
+            os.makedirs(a.out, exist_ok=True)
+            import rigpy
+            self.svo = os.path.join(a.out, f'{a.name}.svo2')
+            if os.path.exists(self.svo):
+                return f'{self.svo} already exists'
+            self.w_imu = rigpy.StreamWriter(os.path.join(a.out, f'{a.name}_imu.rpk'), KIND_ZED_IMU)
+            self.w_frame = rigpy.StreamWriter(os.path.join(a.out, f'{a.name}_frame.rpk'), KIND_ZED_FRAME)
+            rp = sl.RecordingParameters(self.svo, sl.SVO_COMPRESSION_MODE.H265)
+            e = self.cam.enable_recording(rp)
+            if e != sl.ERROR_CODE.SUCCESS:
+                return f'could not start SVO recording to {self.svo}: {e}'
+        self.shm = shm.ShmWriter(shm.shm_path(a.serial), self.full[0] * self.full[1] * 3)
+        return None
+
+    def setup_exposure(self):
+        V = sl.VIDEO_SETTINGS
+        cap = self.a.exposure_cap_ms
+        self.ae = None
+        if cap <= 0:
+            self.cam.set_camera_settings(V.AEC_AGC, 1)
+            mode = 'sdk_auto'
+        elif self.cam.is_camera_setting_supported(V.AUTO_EXPOSURE_TIME_RANGE) and self.cam.set_camera_settings_range(
+                V.AUTO_EXPOSURE_TIME_RANGE, 28, int(cap * 1000)) == sl.ERROR_CODE.SUCCESS:
+            mode = 'sdk_auto_capped'  # cameras with an exposure-range control (not the ZED 2i)
+        else:
+            self.ae = CappedExposure(int(cap * 1e6 / self.period_ns * 100))
+            self.cam.set_camera_settings(V.EXPOSURE, self.ae.exp)
+            self.cam.set_camera_settings(V.GAIN, self.ae.gain)
+            mode = 'capped_by_app'
+        self.publish(exposure_mode=mode)
+
+    # --- threads ---
+    def grab_loop(self):
+        self.publish(priority=raise_priority())
+        V = sl.VIDEO_SETTINGS
+        rt = sl.RuntimeParameters()
+        mat = sl.Mat()
+        flags_base = (FLAG_RECORDING if self.a.record else 0) | FLAG_EXPOSURE_ESTIMATED | (FLAG_EXPOSURE_CAPPED if self.ae else 0)
+        last_ts = None
+        full_req = self.a.preview_width <= 0
+        while not self.stop.is_set():
+            e = self.cam.grab(rt)
+            host = time.time_ns()
+            if e != sl.ERROR_CODE.SUCCESS:
+                self.errors[str(e)] += 1
+                time.sleep(0.01)
+                continue
+            ts = self.cam.get_timestamp(sl.TIME_REFERENCE.IMAGE).get_nanoseconds()
+            if ts == last_ts:  # the SDK handed the previous image again; the SVO does not store it twice
+                self.duplicates += 1
+                continue
+            flags = flags_base
+            if last_ts is not None and ts - last_ts > 1.5 * self.period_ns:
+                flags |= FLAG_GAP
+                self.gap_frames += round((ts - last_ts) / self.period_ns) - 1
+            last_ts = ts
+            if self.ae:
+                exp_pct, gain = self.ae.exp, self.ae.gain
+            else:
+                exp_pct, gain = self.cam.get_camera_settings(V.EXPOSURE)[1], self.cam.get_camera_settings(V.GAIN)[1]
+            exp_us = round(exp_pct / 100 * self.period_ns / 1000)
+            if self.w_frame:
+                self.w_frame.append(host, ts, SYNC_UNKNOWN, pack_frame(self.frames, ts, exp_us, gain, flags))
+            self.frames += 1
+            self.lat.append(host - ts)
+            self.exposure = (exp_pct, exp_us, gain)
+            # preview
+            if self.frames % 15 == 0:
+                full_req = self.a.preview_width <= 0 or os.path.exists(shm.full_res_flag(self.a.serial))
+            fw, fh = self.full
+            pw = fw if full_req else min(fw, self.a.preview_width)
+            res = sl.Resolution(pw, round(fh * pw / fw / 2) * 2)
+            if self.cam.retrieve_image(mat, sl.VIEW.LEFT, sl.MEM.CPU, res) == sl.ERROR_CODE.SUCCESS:
+                img = mat.get_data()[:, :, :3]  # BGRA -> BGR
+                self.shm.publish(img, ts)
+                if self.ae and self.frames % 5 == 0:
+                    upd = self.ae.update(float(img[::8, ::8].mean()))
+                    if upd:
+                        self.cam.set_camera_settings(V.EXPOSURE, upd[0])
+                        self.cam.set_camera_settings(V.GAIN, upd[1])
+
+    def sensors_loop(self):
+        """get_sensors_data_batch returns every IMU sample since the last call (400 Hz on a ZED 2i); magnetometer
+        and barometer values repeat in each sample, so they are kept only when their timestamp moves."""
+        last = {IMU: 0, MAG: 0, BARO: 0}
+        while not self.stop.is_set():
+            batch = []
+            self.cam.get_sensors_data_batch(batch)
+            host = time.time_ns()
+            for sd in batch:
+                imu = sd.get_imu_data()
+                t = imu.timestamp.get_nanoseconds()
+                if t > last[IMU]:
+                    last[IMU] = t
+                    self.imu_n += 1
+                    if self.w_imu:
+                        g = [math.radians(v) for v in imu.get_angular_velocity()]
+                        q = imu.get_pose().get_orientation().get()
+                        self.w_imu.append(host, t, SYNC_UNKNOWN, pack_imu(t, imu.get_linear_acceleration(), g, q))
+                m = sd.get_magnetometer_data()
+                t = m.timestamp.get_nanoseconds()
+                if m.is_available and t > last[MAG]:
+                    last[MAG] = t
+                    if self.w_imu:
+                        self.w_imu.append(host, t, SYNC_UNKNOWN, pack_mag(t, m.get_magnetic_field_calibrated()))
+                b = sd.get_barometer_data()
+                t = b.timestamp.get_nanoseconds()
+                if b.is_available and t > last[BARO]:
+                    last[BARO] = t
+                    if self.w_imu:  # the SDK reports Pa
+                        self.w_imu.append(host, t, SYNC_UNKNOWN, pack_baro(t, b.pressure / 100))
+            if batch:
+                td = batch[-1].get_temperature_data()
+                L = sl.SENSOR_LOCATION
+                self.temps = {n: round(td.get(loc), 1) for n, loc in
+                              (('imu', L.IMU), ('left', L.ONBOARD_LEFT), ('right', L.ONBOARD_RIGHT))}
+            time.sleep(0.005)
+
+    # --- main ---
+    def run(self):
+        self.publish()  # state 'opening'
+        err = self.open()
+        if err:
+            self.close()
+            return self.fail(err)
+        if self.stop.is_set():  # signalled while opening
+            self.close()
+            self.publish(state='stopped')
+            return 0
+        threads = [threading.Thread(target=f, name=f.__name__, daemon=True) for f in (self.grab_loop, self.sensors_loop)]
+        for t in threads:
+            t.start()
+        self.publish(state='running')
+        hist = collections.deque([(time.monotonic(), 0, 0)], maxlen=5)  # rates over the last 2 s
+        while not self.stop.wait(0.5):
+            for w in (self.w_imu, self.w_frame):
+                if w:
+                    w.flush()
+            hist.append((time.monotonic(), self.frames, self.imu_n))
+            (t0, f0, i0), (t1, f1, i1) = hist[0], hist[-1]
+            self.report(f1 - f0, i1 - i0, t1 - t0)
+        for t in threads:
+            t.join(5)
+        stuck = [t.name for t in threads if t.is_alive()]
+        self.report(0, 0, 0)  # SDK drop count, while the camera is open
+        self.close()
+        self.report(0, 0, 0)  # final file sizes
+        if stuck:
+            return self.fail(f'stopped, but {", ".join(stuck)} did not finish')
+        self.publish(state='stopped')
+        return 0
+
+    def report(self, df, di, dt):
+        lat, self.lat = self.lat, []
+        kw = {}
+        if dt > 0:
+            kw.update(fps=round(df / dt, 2), imu_hz=round(di / dt, 1))
+        if lat:
+            lat.sort()
+            kw['latency_ms'] = {'min': round(lat[0] / 1e6, 2), 'mean': round(sum(lat) / len(lat) / 1e6, 2),
+                                'max': round(lat[-1] / 1e6, 2)}
+        sdk_drop = self.cam.get_frame_dropped_count() if self.cam else self.status['dropped_sdk']
+        exp = self.exposure
+        self.publish(
+            frames=self.frames, dropped_sdk=sdk_drop, dropped_gaps=self.gap_frames, dropped=max(sdk_drop, self.gap_frames), duplicates=self.duplicates,
+            grab_errors=dict(self.errors), temperature_c=self.temps, imu_records=self.w_imu.packets if self.w_imu else 0,
+            exposure_pct=exp[0], exposure_us=exp[1], gain=exp[2],
+            svo_bytes=os.path.getsize(self.svo) if self.svo and os.path.exists(self.svo) else 0,
+            rpk_bytes=sum(w.bytes for w in (self.w_imu, self.w_frame) if w), **kw)
+
+    def close(self):
+        if self.cam:
+            if self.a.record:
+                self.cam.disable_recording()
+            self.cam.close()
+            self.cam = None
+        for w in (self.w_imu, self.w_frame):
+            if w:
+                w.close()
+        if self.shm:
+            self.shm.close()
+            self.shm = None
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog='lynx-zed', description=__doc__.split('\n\n')[0])
+    p.add_argument('--serial', type=int, required=True)
+    p.add_argument('--resolution', default='HD720')
+    p.add_argument('--fps', type=int, default=30)
+    p.add_argument('--out', help='session folder (needed with --record)')
+    p.add_argument('--name', help='file stem, default zed_<serial>')
+    p.add_argument('--record', action='store_true')
+    p.add_argument('--exposure-cap-ms', type=float, default=8.0, help='0: SDK auto exposure, uncapped')
+    p.add_argument('--preview-width', type=int, default=960, help='0: full resolution')
+    a = p.parse_args(argv)
+    a.name = a.name or f'zed_{a.serial}'
+    if a.record and not a.out:
+        p.error('--record needs --out')
+    other = running_pid(a.serial)
+    if other:  # its status file is not ours to overwrite
+        print(f'lynx-zed {a.serial}: already running as pid {other}', file=sys.stderr)
+        return 1
+    c = Capture(a)
+    signal.signal(signal.SIGTERM, lambda *_: c.stop.set())
+    signal.signal(signal.SIGINT, lambda *_: c.stop.set())
+    if sl is None:
+        return c.fail('ZED SDK not installed (pyzed not importable by this python)')
+    return c.run()
+
+
+if __name__ == '__main__':
+    sys.exit(main())
