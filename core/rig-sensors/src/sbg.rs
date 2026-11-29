@@ -674,7 +674,7 @@ impl Worker {
             let p = &f.payload;
             (f.class == CLASS_CMD && f.id == CMD_ACK && p.len() == 4 && p[0] == CMD_OUTPUT_CONF && p[1] == CLASS_CMD).then(|| p[2] == 0 && p[3] == 0)
         };
-        let mut changed = Vec::new(); // (log, previous mode, wanted mode)
+        let mut outs = Vec::new(); // (log, previous mode, wanted mode)
         for (m, want) in OUTPUTS {
             let got = self.ask(r, &conf(m, None), |f| {
                 let p = &f.payload;
@@ -682,32 +682,42 @@ impl Worker {
             })?;
             match got {
                 None => return Ok(Some("The SBG did not answer the output-configuration query: kept the rates it streams".into())),
-                Some(prev) if prev != want => changed.push((m, prev, want)),
-                Some(_) => self.lock().config.push((log_name(m), 200.0 / want as f64, true)),
+                Some(prev) => outs.push((m, prev, want)),
             }
         }
-        if changed.is_empty() {
-            return Ok(None);
-        }
+        let changed: Vec<_> = outs.iter().copied().filter(|&(_, prev, want)| prev != want).collect();
+        // Set, then watch the rates. A stop in between still puts the RAM settings back (no ACK wait).
         let mut nacked = Vec::new();
-        for &(m, _, want) in &changed {
-            if self.ask(r, &conf(m, Some(want)), ack)? != Some(true) {
-                nacked.push(log_name(m));
-            }
-        }
         let mut counts: BTreeMap<u8, u32> = BTreeMap::new();
-        let t = Instant::now();
-        while nacked.is_empty() && t.elapsed() < VERIFY {
-            for f in self.pump(r)? {
-                *counts.entry(f.id).or_default() += u32::from(f.class == sbg::CLASS_LOG);
+        let mut set_and_watch = || -> Result<(), bool> {
+            for &(m, _, want) in &changed {
+                if self.ask(r, &conf(m, Some(want)), ack)? != Some(true) {
+                    nacked.push(log_name(m));
+                }
             }
+            let t = Instant::now();
+            while nacked.is_empty() && t.elapsed() < VERIFY {
+                for f in self.pump(r)? {
+                    *counts.entry(f.id).or_default() += u32::from(f.class == sbg::CLASS_LOG);
+                }
+            }
+            Ok(())
+        };
+        if let Err(reconnect) = set_and_watch() {
+            if !reconnect {
+                for &(m, prev, _) in &changed {
+                    let _ = r.link.file.write_all(&conf(m, Some(prev)));
+                }
+                let _ = termios::tcdrain(&r.link.file);
+            }
+            return Err(reconnect);
         }
         let hz = |m: u8| counts.get(&m).copied().unwrap_or(0) as f64 / VERIFY.as_secs_f64();
         let applied = |m: u8, want: u16| nacked.is_empty() && hz(m) >= 0.75 * 200.0 / want as f64;
-        for &(m, _, want) in &changed {
+        for &(m, _, want) in &outs {
             self.lock().config.push((log_name(m), 200.0 / want as f64, applied(m, want)));
         }
-        if changed.iter().all(|&(m, _, want)| applied(m, want)) {
+        if outs.iter().all(|&(m, _, want)| applied(m, want)) {
             return Ok(None);
         }
         for &(m, prev, _) in &changed {
@@ -715,6 +725,12 @@ impl Worker {
         }
         Ok(Some(if !nacked.is_empty() {
             format!("Output configuration not acknowledged ({}): kept the rates the SBG streams", nacked.join(", "))
+        } else if changed.is_empty() {
+            format!(
+                "IMU at {:.0} Hz, not 200: the 200 Hz output setting is pending in the SBG's RAM but not active (firmware applies it only \
+                 after a save and reboot). A power cycle clears it; to keep 200 Hz, set IMU_SHORT 5 ms and EKF_QUAT 20 ms in sbgCenter and save",
+                hz(id::IMU_SHORT)
+            )
         } else {
             format!(
                 "IMU at {:.0} Hz, not 200: the SBG accepted the faster outputs but its firmware applies them only after a settings save and reboot, \
