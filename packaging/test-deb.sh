@@ -25,7 +25,7 @@ docker run --rm -e DEB="$deb" -v "$repo/dist/$deb:/tmp/$deb:ro" "$image" bash -e
   for f in /usr/bin/lynx-recorder /usr/libexec/lynx-recorder/lynx-rig-helper /opt/lynx-recorder/bin/rigd \
            /usr/share/applications/lynx-recorder.desktop /usr/share/icons/hicolor/256x256/apps/lynx-recorder.png \
            /usr/share/icons/hicolor/scalable/apps/lynx-recorder.svg /usr/share/polkit-1/actions/com.lynxrobotics.recorder.policy \
-           /etc/linuxptp/lynx-ptp4l.conf /usr/lib/systemd/system/lynx-ptp4l@.service; do test -e $f || fail "missing $f"; done
+           /etc/linuxptp/lynx-ptp4l.conf /usr/lib/systemd/system/lynx-ptp4l@.service /lib/udev/rules.d/99-lynx-sbg-latency.rules; do test -e $f || fail "missing $f"; done
   grep -q "exec.path\">/usr/libexec/lynx-recorder/lynx-rig-helper<" /usr/share/polkit-1/actions/com.lynxrobotics.recorder.policy || fail "policy exec.path"
   ! test -e /etc/lynx-recorder || fail "install must not create /etc/lynx-recorder or configure the NIC"
   desktop-file-validate /usr/share/applications/lynx-recorder.desktop 2>/dev/null || true

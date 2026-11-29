@@ -12,6 +12,8 @@ import urllib.error
 import urllib.request
 from typing import NamedTuple, Optional
 
+from .system import usb
+
 WANT_RCVBUF = 16 << 20  # what the sensors ask for (SO_RCVBUF, see rig-sensors); the kernel clamps it to rmem_max
 FIX_RMEM = 134_217_728  # the value the fix command sets (design.md: raised, 128 MB)
 WANT_SNDBUF = 4 << 20  # what rigd asks for on the tap socket (SO_SNDBUF, see rigd tap.rs); the kernel clamps it to wmem_max
@@ -136,6 +138,21 @@ def check_lidar(name, ip, reachable, cmd):
     return Check(reachable, f'{name} {ip} ' + ('reachable' if reachable else 'not reachable'), None if reachable else cmd)
 
 
+def check_serial_latency(scan_result):
+    """One check per FTDI-style serial port (the SBG cable): its latency_timer delays each frame by up to that many ms."""
+    out = []
+    for s in scan_result.serials:
+        if s.latency_ms is None:
+            continue
+        if s.latency_ms <= usb.MAX_LATENCY_MS:
+            out.append(Check(True, f'Serial latency {s.latency_ms} ms on {s.tty}'))
+        else:
+            out.append(Check(False, f'Serial latency {s.latency_ms} ms on {s.tty}: SBG timestamps jitter by up to {s.latency_ms} ms',
+                             f'echo {usb.MAX_LATENCY_MS} | sudo tee /sys/bus/usb-serial/devices/{s.tty}/latency_timer',
+                             ('usb', 'latency', s.tty, str(usb.MAX_LATENCY_MS))))
+    return out
+
+
 def livox_reachable(livox_status, ping_fn):
     """rigd already hears the Livox (status `connected`), else the ping (only run then)."""
     return bool((livox_status or {}).get('connected')) or bool(ping_fn())
@@ -188,6 +205,10 @@ def read_wmem_max(path=WMEM_PATH):
     return read_rmem_max(path)
 
 
+def usb_scan():
+    return usb.scan()
+
+
 def probe(settings, raw):
     """Run every check. Returns {'checks': [Check x6], 'ptp': {'running', 'nic', 'by_app'}}. `raw` is rigd's status dict."""
     ip_json = sh(['ip', '-j', 'addr'])
@@ -203,6 +224,7 @@ def probe(settings, raw):
         check_sndbuf(read_wmem_max(), raw.get('tap_sndbuf') or None),
         check_lidar('Hesai', settings.hesai_ip, http_reachable(settings.hesai_ip), f'curl -m 1 -I http://{settings.hesai_ip}/'),
         check_lidar('Livox', settings.livox_ip, livox_reachable(raw.get('livox'), lambda: ping(settings.livox_ip)), f'ping -c 3 {settings.livox_ip}'),
+        *check_serial_latency(usb_scan()),
     ]
     return {'checks': checks, 'ptp': {'running': bool(procs), 'nic': nic, 'by_app': unit, 'software': bool(procs) and procs[0]['software'],
                                       'role': ptp_role() if procs else None}}

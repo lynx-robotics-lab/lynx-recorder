@@ -72,6 +72,9 @@ if [ -d /etc/polkit-1/rules.d ]; then
   $I -m 0644 "$REPO/install/polkit/49-lynx-recorder.rules" /etc/polkit-1/rules.d/
 fi
 if [ -d /run/systemd/system ]; then systemctl daemon-reload; else echo "systemd is not PID 1 here: skipped daemon-reload"; fi
+# FTDI serial adapters (the SBG cable) at 1 ms latency; applied now to a plugged-in one too.
+$I -D -m 0644 "$REPO/install/udev/99-lynx-sbg-latency.rules" /etc/udev/rules.d/99-lynx-sbg-latency.rules
+if command -v udevadm >/dev/null && [ -d /run/udev ]; then udevadm control --reload-rules && udevadm trigger --subsystem-match=usb-serial --action=add || true; fi
 
 log "6/8 group lynx-recorder"
 getent group lynx-recorder >/dev/null || groupadd --system lynx-recorder

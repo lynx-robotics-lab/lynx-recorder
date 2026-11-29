@@ -240,3 +240,45 @@ def test_static_files():
     for k in ("Identity=unix-group:lynx-recorder", "Action=com.lynxrobotics.recorder.helper",
               "ResultActive=yes", "ResultInactive=no", "ResultAny=no"):
         assert k in pkla
+
+
+@pytest.fixture
+def usb(h, monkeypatch, tmp_path):
+    base = tmp_path / "usb-serial"
+    (base / "ttyUSB0").mkdir(parents=True)
+    (base / "ttyUSB0" / "latency_timer").write_text("16\n")
+    (base / "ttyUSB1").mkdir()  # not FTDI: no latency_timer
+    monkeypatch.setattr(h, "USB_SERIAL", str(base))
+    return base
+
+
+@pytest.mark.parametrize("tty", ["ttyUSB0;id", "ttyACM0", "ttyUSB", "../ttyUSB0", "ttyUSB0\n", "ttyusb0", "ttyUSB1234", "", "-ttyUSB0"])
+def test_usb_latency_bad_name(h, capsys, usb, tty):
+    rc, out = go(h, capsys, "usb", "latency", tty, "1")
+    assert rc == 1 and not out["ok"]
+    assert (usb / "ttyUSB0" / "latency_timer").read_text() == "16\n"
+
+
+@pytest.mark.parametrize("ms", ["0", "17", "-1", "1.5", "01x", " 1", "1\n", "", "100"])
+def test_usb_latency_bad_ms(h, capsys, usb, ms):
+    rc, out = go(h, capsys, "usb", "latency", "ttyUSB0", ms)
+    assert rc == 1 and not out["ok"]
+    assert (usb / "ttyUSB0" / "latency_timer").read_text() == "16\n"
+
+
+def test_usb_latency_needs_the_sysfs_file(h, capsys, usb):
+    for tty in ("ttyUSB1", "ttyUSB7"):  # no latency_timer / no such port
+        rc, out = go(h, capsys, "usb", "latency", tty, "1")
+        assert rc == 1 and "latency_timer" in out["detail"]
+
+
+def test_usb_latency_writes(h, capsys, usb):
+    rc, out = go(h, capsys, "usb", "latency", "ttyUSB0", "1")
+    assert (rc, out) == (0, {"ok": True, "action": "usb latency", "detail": 1})
+    assert (usb / "ttyUSB0" / "latency_timer").read_text() == "1\n"
+    assert h.calls == []  # a sysfs write, no command run
+
+
+def test_udev_rule():
+    rule = (HELPER.parents[1] / "udev/99-lynx-sbg-latency.rules").read_text().splitlines()
+    assert 'ACTION=="add", SUBSYSTEM=="usb-serial", DRIVERS=="ftdi_sio", ATTR{latency_timer}="1"' in rule

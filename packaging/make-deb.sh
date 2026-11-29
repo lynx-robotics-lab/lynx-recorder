@@ -59,6 +59,7 @@ $I -D -m 0755 install/helper/lynx-rig-helper "$STAGE/usr/libexec/lynx-recorder/l
 $I -D -m 0644 install/polkit/com.lynxrobotics.recorder.policy "$STAGE/usr/share/polkit-1/actions/com.lynxrobotics.recorder.policy"
 $I -D -m 0644 install/linuxptp/lynx-ptp4l.conf "$STAGE/etc/linuxptp/lynx-ptp4l.conf"
 $I -D -m 0644 install/systemd/lynx-ptp4l@.service "$STAGE/usr/lib/systemd/system/lynx-ptp4l@.service"
+$I -D -m 0644 install/udev/99-lynx-sbg-latency.rules "$STAGE/lib/udev/rules.d/99-lynx-sbg-latency.rules"
 CONFFILES=(/etc/linuxptp/lynx-ptp4l.conf)
 case "$CODENAME" in
   jammy) # polkit 0.105 reads .pkla, not JS rules

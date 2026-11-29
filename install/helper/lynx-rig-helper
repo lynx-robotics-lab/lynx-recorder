@@ -3,6 +3,7 @@
   ptp start|stop|status <nic>
   net ensure <nic> <ip/prefix>
   sysctl rmem|wmem <bytes>
+  usb latency <ttyUSBn> <ms>
 Prints one JSON line and exits 0 (ok) or 1 (error). No shell, absolute paths only."""
 import fcntl
 import glob
@@ -27,6 +28,8 @@ NIC_RE = re.compile(r"[a-zA-Z0-9_.-]{1,15}")
 IPV4_RE = re.compile(r"[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}")
 UUID_RE = re.compile(r"[0-9a-fA-F-]{36}")
 UINT_RE = re.compile(r"[0-9]{1,10}")
+TTY_RE = re.compile(r"ttyUSB[0-9]{1,3}")
+USB_SERIAL = "/sys/bus/usb-serial/devices"  # <tty>/latency_timer exists for FTDI-style adapters (the SBG cable)
 ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"}
 SYSTEMCTL, PGREP, PMC, NMCLI, SYSCTL = (
     "/usr/bin/systemctl", "/usr/bin/pgrep", "/usr/sbin/pmc", "/usr/bin/nmcli", "/usr/sbin/sysctl")
@@ -175,6 +178,23 @@ def sysctl_set(what, arg):
     return True, n
 
 
+def usb_latency(tty, ms):
+    """FTDI latency_timer of `tty` (1..16 ms): how long the adapter holds bytes before sending a short USB packet."""
+    if not TTY_RE.fullmatch(tty):
+        raise Bad("invalid serial port: %r (ttyUSB<n>)" % tty)
+    if not re.fullmatch(r"[0-9]{1,2}", ms) or not 1 <= int(ms) <= 16:
+        raise Bad("latency must be 1..16 ms: %r" % ms)
+    path = os.path.join(USB_SERIAL, tty, "latency_timer")
+    if not os.path.isfile(path):
+        raise Bad("%s has no latency_timer (not an FTDI-style USB serial adapter)" % tty)
+    fd = os.open(path, os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW)  # sysfs ignores O_TRUNC
+    try:
+        os.write(fd, b"%d\n" % int(ms))
+    finally:
+        os.close(fd)
+    return True, int(ms)
+
+
 def dispatch(a):
     if len(a) == 3 and a[0] == "ptp":
         return ptp(a[1], a[2])
@@ -182,7 +202,9 @@ def dispatch(a):
         return net_ensure(a[2], a[3])
     if len(a) == 3 and a[0] == "sysctl" and a[1] in SYSCTL_KEYS:
         return sysctl_set(a[1], a[2])
-    raise Bad("usage: ptp start|stop|status <nic> | net ensure <nic> <ip/prefix> | sysctl rmem|wmem <bytes>")
+    if len(a) == 4 and a[:2] == ["usb", "latency"]:
+        return usb_latency(a[2], a[3])
+    raise Bad("usage: ptp start|stop|status <nic> | net ensure <nic> <ip/prefix> | sysctl rmem|wmem <bytes> | usb latency <ttyUSBn> <ms>")
 
 
 def main(a):

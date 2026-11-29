@@ -11,6 +11,7 @@ from lynx_recorder import system_checks as sc
 from lynx_recorder.main_window import MainWindow
 from lynx_recorder.settings import Settings
 from lynx_recorder.sync import screen as S
+from lynx_recorder.system import usb
 
 IP_JSON = json.dumps([
     {'ifname': 'lo', 'flags': ['LOOPBACK', 'UP'], 'addr_info': [{'family': 'inet', 'local': '127.0.0.1', 'prefixlen': 8}]},
@@ -129,6 +130,7 @@ def test_probe_with_nothing_running(monkeypatch):
     monkeypatch.setattr(sc, 'ping', lambda ip: False)
     monkeypatch.setattr(sc, 'read_rmem_max', lambda path=None: 134217728)
     monkeypatch.setattr(sc, 'read_wmem_max', lambda path=None: 4 << 20)
+    monkeypatch.setattr(sc, 'usb_scan', lambda: usb.Scan([], []))
     r = sc.probe(SimpleNamespace(nic='', host_ip='192.168.1.100', hesai_ip='192.168.1.201', livox_ip='192.168.1.3'), {})
     ok = [c.ok for c in r['checks']]
     assert ok == [True, False, True, True, False, False] and r['ptp']['running'] is False
@@ -155,6 +157,7 @@ def build(qapp, xdg, monkeypatch, ip_json='[]'):
     monkeypatch.setattr(sc, 'ping', lambda ip: False)
     monkeypatch.setattr(sc, 'read_rmem_max', lambda path=None: 134217728)
     monkeypatch.setattr(sc, 'read_wmem_max', lambda path=None: 4 << 20)
+    monkeypatch.setattr(sc, 'usb_scan', lambda: usb.Scan([], []))  # this PC's real serial ports must not add checks
     win = MainWindow(Settings())
     win.go(3)
     return win, win.findChildren(S.SyncScreen)[0]
@@ -230,3 +233,11 @@ def test_skew_and_status_from_the_live_pipeline(qapp, xdg, mini_session_files, m
             except ProcessLookupError:
                 pass
         win.close()
+
+
+def test_serial_latency_check_and_fix():
+    port = lambda ms: usb.SerialPort('ttyUSB0', '1-2', 'ftdi_sio', ms)
+    assert sc.check_serial_latency(usb.Scan([], [port(None)])) == []  # not FTDI-style: no check
+    assert sc.check_serial_latency(usb.Scan([], [port(1)]))[0].ok
+    c = sc.check_serial_latency(usb.Scan([], [port(16)]))[0]
+    assert not c.ok and c.text.startswith('Serial latency 16 ms on ttyUSB0') and c.fix == ('usb', 'latency', 'ttyUSB0', '1')

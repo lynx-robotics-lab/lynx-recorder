@@ -12,7 +12,9 @@ rm -f /usr/local/bin/lynx-recorder /usr/libexec/lynx-recorder/lynx-rig-helper /u
   /usr/share/applications/lynx-recorder.desktop /usr/share/icons/hicolor/scalable/apps/lynx-recorder.svg \
   /usr/share/polkit-1/actions/com.lynxrobotics.recorder.policy /etc/polkit-1/rules.d/49-lynx-recorder.rules \
   /etc/linuxptp/lynx-ptp4l.conf /etc/systemd/system/lynx-ptp4l@.service /etc/sysctl.d/90-lynx-recorder.conf \
-  /etc/polkit-1/localauthority/50-local.d/49-lynx-recorder.pkla /etc/lynx-recorder/rig-nic
+  /etc/polkit-1/localauthority/50-local.d/49-lynx-recorder.pkla /etc/lynx-recorder/rig-nic \
+  /etc/udev/rules.d/99-lynx-sbg-latency.rules
+command -v udevadm >/dev/null && [ -d /run/udev ] && udevadm control --reload-rules || true
 rmdir /etc/lynx-recorder /usr/libexec/lynx-recorder 2>/dev/null || true
 [ -d /run/systemd/system ] && systemctl daemon-reload || true
 command -v update-desktop-database >/dev/null && update-desktop-database -q /usr/share/applications || true

@@ -12,6 +12,11 @@ configure)
         echo "Lynx Recorder: add each user with: sudo usermod -aG lynx-recorder USER (then log out and in)." >&2
     fi
     if [ -d /run/systemd/system ]; then systemctl daemon-reload || true; fi
+    # the FTDI (SBG cable) latency rule: also for an adapter plugged in now
+    if command -v udevadm >/dev/null 2>&1 && [ -d /run/udev ]; then
+        udevadm control --reload-rules || true
+        udevadm trigger --subsystem-match=usb-serial --action=add || true
+    fi
     if command -v gtk-update-icon-cache >/dev/null 2>&1; then gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true; fi
     if command -v update-desktop-database >/dev/null 2>&1; then update-desktop-database -q /usr/share/applications || true; fi
     ;;
