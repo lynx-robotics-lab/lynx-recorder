@@ -226,3 +226,50 @@ def test_zed_tiles_on_screen_and_configure(qapp, xdg, monkeypatch):
     scr.on_scan({'sdk': True, 'cameras': [{'serial': 1, 'model': 'MODEL.ZED2i', 'state': 'AVAILABLE', 'path': ''}], 'usb': zed_usb(), 'error': None})
     assert list(scr.zed_tiles) == [32957407, 1] and scr.grid.getItemPosition(scr.grid.indexOf(scr.zed_tiles[1]))[:2] == (2, 0)
     win.close()
+
+
+def test_sbg_apply_and_save_stops_and_restarts_preview(qapp, xdg, monkeypatch):
+    import sys
+    import time
+
+    win, scr = build(qapp, xdg)
+    rigd = scr.rigd
+    calls, state = [], {'v': view('running', 'preview', {'sbg': {'connected': True, 'port': '/dev/ttyUSB3', 'baud': 460800}}, pid=9)}
+    monkeypatch.setattr(rigd, 'view', lambda: state['v'])
+    monkeypatch.setattr(rigd, 'stop', lambda back=True: calls.append(('stop', back, rigd.hold)))
+    monkeypatch.setattr(rigd, 'start', lambda mode, name=None: calls.append(('start', mode, rigd.hold)))
+    ran = []
+    fake = 'import json, sys, time; time.sleep(0.5); print("noise"); print(json.dumps({"ok": True, "detail": "saved: " + " ".join(sys.argv[1:])}))'
+    monkeypatch.setattr(D, 'sbg_apply_command', lambda port, baud: ran.append((port, baud)) or (sys.executable, ['-c', fake, port, str(baud)]))
+    rigd.changed.emit(state['v'])
+    assert scr.sbg_btn.text() == 'Apply & save to device' and scr.sbg_btn.isEnabled()
+    monkeypatch.setattr(scr, 'confirm_sbg', lambda: False)
+    scr.apply_sbg()
+    assert not calls and scr.sbg.job is None  # declined: nothing happens
+    monkeypatch.setattr(scr, 'confirm_sbg', lambda: True)
+    scr.apply_sbg()
+    assert calls == [('stop', False, rigd.hold)] and rigd.hold and not ran  # rigd is held off before it lets go of the port
+    assert scr.sbg_btn.text() == 'Saving…' and not scr.sbg_btn.isEnabled()
+    state['v'] = view()  # rigd gone: the save runs on the port rigd last reported
+    rigd.changed.emit(state['v'])
+    assert ran == [('/dev/ttyUSB3', 460800)]
+    win.build('White')  # a theme rebuild mid-save: the save carries on, the new screen shows it
+    scr = win.stack.widget(4)
+    assert scr.sbg_btn.text() == 'Saving…'
+    end = time.monotonic() + 10
+    while scr.sbg.job and time.monotonic() < end:
+        qapp.processEvents()
+        time.sleep(0.01)
+    assert rigd.hold == '' and calls[-1] == ('start', 'preview', '')  # rigd may start again, and the preview does
+    assert 'SAVED  ·  saved: /dev/ttyUSB3 460800' in scr.tiles['sbg'].notes.text() and scr.sbg_btn.isEnabled()
+    state['v'] = view('running', 'record', pid=10)
+    rigd.changed.emit(state['v'])
+    assert not scr.sbg_btn.isEnabled()  # never while recording
+    state['v'] = view()  # closing with a "recording" would ask what to do with it
+    win.close()
+
+
+def test_sbg_result_parsing():
+    assert D.sbg_result('x\n{"ok": false, "detail": "save failed"}\n') == 'FAILED  ·  save failed'
+    assert D.sbg_result('Traceback\nOSError: busy\n') == 'FAILED  ·  OSError: busy'
+    assert D.sbg_result('') == 'FAILED  ·  no output'

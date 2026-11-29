@@ -82,6 +82,7 @@ class RigdClient(QObject):
         self.sock, self.status_file, self.pid_file, self.log = (rt / n for n in ('tap.sock', 'status.json', 'rigd.pid', 'rigd.log'))
         self.pid = self.proc = self.pending = self.stop_t = None
         self.mode, self.message, self.detail, self.last, self.unresponsive = None, '', '', None, False
+        self.hold = ''  # non-empty: why rigd may not start now (another program has a sensor port, e.g. the SBG save)
         self._adopt()
         self.timer = QTimer(self, interval=interval, timeout=self.poll)
         self.timer.start()
@@ -174,6 +175,10 @@ class RigdClient(QObject):
         self.changed.emit(self.view())
 
     def _launch(self, mode, name):
+        if self.hold:
+            self.message, self.detail = f'cannot start rigd: {self.hold}', ''
+            self.changed.emit(self.view())
+            return
         self.message = self.detail = ''
         # a stale `failed` status must not read as this run's, but files naming a live rigd stay
         for f, pid in ((self.pid_file, pid_of(self.pid_file)), (self.status_file, (read_json(self.status_file) or {}).get('pid'))):

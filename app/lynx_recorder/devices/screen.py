@@ -10,12 +10,14 @@ camera is open (rigd's preview) the SDK does not list it, so USB (`system.usb`),
 fill in. Live figures come from rigd's `zed` status.
 """
 import ipaddress
+import json
+import sys
 import threading
 
-from PySide6.QtCore import QObject, Qt, Signal
-from PySide6.QtWidgets import QCheckBox, QComboBox, QDialog, QFrame, QGridLayout, QLineEdit, QPushButton, QScrollArea, QWidget
+from PySide6.QtCore import QObject, QProcess, Qt, Signal
+from PySide6.QtWidgets import QCheckBox, QComboBox, QDialog, QFrame, QGridLayout, QLineEdit, QMessageBox, QPushButton, QScrollArea, QWidget
 
-from ..settings import zed_streams
+from ..settings import app_dir, zed_streams
 from ..system import usb
 from ..theme import T
 from ..widgets import H, L, V, panel
@@ -30,6 +32,9 @@ NO_SDK = 'ZED SDK not installed — install the ZED SDK for Ubuntu 22.04/24.04 f
 DEFAULT_MODE = ('HD720', 30)
 ZED_STATE = {'running': '● STREAMING', 'opening': 'OPENING', 'starting': 'STARTING', 'stale': 'NOT RESPONDING', 'failed': 'FAILED',
              'stopped': 'STOPPED'}
+SBG_APPLY = ("This writes the SBG's flash: IMU output 200 Hz, quaternion 50 Hz. The SBG then reboots (about 10 s).\n\n"
+             'A running preview is stopped during it and restarted after.')
+SBG_DEFAULT = ('/dev/ttyUSB0', 921600)
 FIX = {'NO_SOLUTION': 'NO FIX', 'SINGLE': '3D FIX', 'PSRDIFF': 'DGNSS', 'RTK_FLOAT': 'RTK FLOAT', 'RTK_INT': 'RTK FIXED'}
 
 
@@ -277,6 +282,67 @@ class IpDialog(QDialog):
         self.accept()
 
 
+def sbg_apply_command(port, baud):
+    """(program, args) of the one-time SBG save (`sbg_config`), run with this app's python."""
+    return sys.executable, ['-m', 'lynx_recorder.sbg_config', port, str(baud)]
+
+
+def sbg_result(out):
+    """The line to show from `sbg_config`'s output (its last JSON line), or what went wrong."""
+    for line in reversed(out.strip().splitlines()):
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(r, dict):
+            return ('SAVED  ·  ' if r.get('ok') else 'FAILED  ·  ') + str(r.get('detail') or '')
+    return 'FAILED  ·  ' + (out.strip().splitlines() or ['no output'])[-1]
+
+
+class SbgSave(QObject):
+    """The one-time SBG save (sbg_config: IMU 200 Hz / quaternion 50 Hz to flash). rigd holds the port, so a preview is
+    stopped first (and rigd held off) and restarted after; never during a recording. Owned by the window, child of the
+    RigdClient, so rebuilding the Devices screen mid-save neither kills it nor leaves rigd held."""
+
+    def __init__(self, rigd):
+        super().__init__(rigd)
+        self.rigd, self.port, self.job, self.resume, self.msg, self.proc = rigd, SBG_DEFAULT, None, False, '', None
+        rigd.changed.connect(self.on_view)
+
+    def on_view(self, v):
+        sbg = v['raw'].get('sbg') if v['state'] == 'running' else None
+        if sbg and sbg.get('port') and sbg.get('baud'):
+            self.port = (sbg['port'], int(sbg['baud']))
+        if self.job == 'waiting' and v['pid'] is None:  # rigd has let go of the port
+            self.run()
+
+    def start(self):
+        v = self.rigd.view()
+        self.resume = v['pid'] is not None and v['mode'] == 'preview'
+        self.job, self.msg = 'waiting', 'SAVING TO DEVICE…'
+        self.rigd.hold = 'the SBG settings are being saved (about 20 s)'  # before the stop: nothing may grab the port meanwhile
+        if v['pid'] is not None:
+            self.rigd.stop(False)  # on_view runs the save once rigd is gone
+        self.rigd.changed.emit(self.rigd.view())
+
+    def run(self):
+        self.job = 'running'
+        self.proc = p = QProcess(self)
+        p.setWorkingDirectory(app_dir())
+        p.setProcessChannelMode(QProcess.MergedChannels)
+        p.finished.connect(lambda *_: self.done(sbg_result(bytes(p.readAll()).decode(errors='replace'))))
+        p.errorOccurred.connect(lambda e: e == QProcess.FailedToStart and self.done(f'FAILED  ·  cannot start: {p.errorString()}'))
+        p.start(*sbg_apply_command(*self.port))
+
+    def done(self, msg):
+        self.job, self.msg, self.proc = None, msg, None
+        self.rigd.hold = ''
+        if self.resume:
+            self.resume = False
+            self.rigd.start('preview')
+        self.rigd.changed.emit(self.rigd.view())
+
+
 class _Scanned(QObject):
     done = Signal(dict)  # emitted from the worker thread: delivered queued on the UI thread
 
@@ -295,7 +361,10 @@ class DevicesScreen(QWidget):
             self.tiles[sid] = t = Tile(name, sub, lambda _checked=False, sid=sid: self.configure(sid))  # clicked(bool) must not land in sid
             grid.addWidget(t, 0, i)
         self.tiles['sbg'] = t = Tile('SBG Ellipse-D', 'DGNSS / INS  ·  BUILT-IN DRIVER', None)  # port and baud are found by rigd
-        t.findChild(QPushButton).hide()  # nothing to configure: rigd finds the port and baud
+        self.sbg_btn = t.findChild(QPushButton)  # nothing to configure (rigd finds the port and baud): one-time rate save instead
+        self.sbg_btn.setText('Apply & save to device')
+        self.sbg_btn.clicked.connect(self.apply_sbg)
+        self.sbg = win.sbg_save = getattr(win, 'sbg_save', None) or SbgSave(win.rigd)  # outlives a theme rebuild of this screen
         grid.addWidget(t, 1, 0)
         self.refresh = QPushButton('Refresh cameras')
         self.refresh.setObjectName('outline')
@@ -371,9 +440,19 @@ class DevicesScreen(QWidget):
                 status, live, rows, notes = zed_tile_info(serial, self.scan, v, self.settings)
                 t.set_rows(status, live, rows)
             t.set_notes(notes)
-        self.tiles['sbg'].set_notes(sbg_rows(v['raw'].get('sbg') if v['state'] == 'running' else None)[1])
+        sb = self.sbg
+        self.tiles['sbg'].set_notes(sbg_rows(v['raw'].get('sbg') if v['state'] == 'running' else None)[1] + ([sb.msg] if sb.msg else []))
+        self.sbg_btn.setEnabled(sb.job is None and v['mode'] != 'record')
+        self.sbg_btn.setText('Saving…' if sb.job else 'Apply & save to device')
         stale = v['pid'] is not None and v['pid'] == getattr(self.win, 'ips_pending_pid', None)
         self.pending.setText('NEW ADDRESSES APPLY WHEN RIGD RESTARTS' if stale else '')
+
+    def confirm_sbg(self):
+        return QMessageBox.question(self, 'Apply & save to SBG', SBG_APPLY) == QMessageBox.Yes
+
+    def apply_sbg(self):
+        if self.sbg.job is None and self.rigd.view()['mode'] != 'record' and self.confirm_sbg():
+            self.sbg.start()
 
     def configure(self, sid='hesai'):
         v = self.rigd.view()
