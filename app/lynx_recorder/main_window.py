@@ -20,7 +20,7 @@ from .system.helper import Ptp
 from .sync.screen import SyncScreen
 from .theme import T
 from .icons import brand_pixmap, icon
-from .widgets import H, L, fbtn, ibtn, panel
+from .widgets import H, L, ThemeSwitch, fbtn, ibtn, panel
 
 
 def placeholder(name):
@@ -87,16 +87,7 @@ class MainWindow(QMainWindow):
         hd.setFixedHeight(56)
         mark = QLabel()
         mark.setPixmap(brand_pixmap(22))
-        modes = QWidget()
-        mh = QHBoxLayout(modes)
-        mh.setContentsMargins(0, 0, 0, 0)
-        mh.setSpacing(2)
-        self.mode_btns = {}
-        for m, ic in (('Black', 'moon'), ('White', 'sun')):
-            b = ibtn(ic, f'{m} mode', 18, T['acc_ink'] if m == mode else T['fg4'])
-            b.clicked.connect(lambda _=False, m=m: self.set_theme(m))
-            mh.addWidget(b)
-            self.mode_btns[m] = b
+        modes = self.theme_switch = ThemeSwitch(mode, self.set_theme)
         gear = ibtn('settings', 'Settings', 18)
         gear.clicked.connect(lambda: self.settings_menu(gear))
         self.status = L('NO SENSORS RUNNING', 'status')

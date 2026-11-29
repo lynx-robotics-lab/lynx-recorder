@@ -146,3 +146,41 @@ def polyline(p, xs, ys):
     """Draw a polyline through (xs, ys) with one QPolygonF (never QPainterPath.lineTo loops)."""
     xs, ys = np.asarray(xs, float).tolist(), np.asarray(ys, float).tolist()
     p.drawPolyline(QPolygonF([QPointF(x, y) for x, y in zip(xs, ys)]))
+
+
+class ThemeSwitch(QPushButton):
+    """One sun/moon toggle for the colour mode: a pill track with a knob that carries the current mode's icon
+    (moon right = Black, sun left = White). A click asks for the other mode via `on_toggle(mode)`."""
+
+    def __init__(self, mode, on_toggle):
+        super().__init__()
+        self.mode = mode
+        self.setObjectName('themeswitch')
+        self.setFixedSize(46, 24)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setToolTip(f"{'Black' if mode == 'Black' else 'White'} mode — click for {'White' if mode == 'Black' else 'Black'}")
+        self.setAccessibleName('Colour mode')
+        self.clicked.connect(lambda: on_toggle('White' if self.mode == 'Black' else 'Black'))
+
+    def paintEvent(self, _e):
+        from PySide6.QtCore import QRectF
+        from PySide6.QtGui import QColor, QPainter, QPen
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        dark = self.mode == 'Black'
+        p.setPen(QPen(QColor(T['edge']), 1))
+        p.setBrush(QColor(T['chrome']))
+        p.drawRoundedRect(r, r.height() / 2, r.height() / 2)
+        # the other mode's icon, faint, on the free side
+        d = r.height() - 6
+        knob = QRectF(r.right() - d - 3 if dark else r.left() + 3, r.top() + 3, d, d)
+        free = QRectF(r.left() + 5 if dark else r.right() - 5 - 12, r.center().y() - 6, 12, 12)
+        p.drawPixmap(free.toRect(), icon('sun' if dark else 'moon', T['fg4'], 12).pixmap(12, 12))
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(T['acc_ink']))
+        p.drawEllipse(knob)
+        s = int(d) - 6
+        p.drawPixmap(int(knob.center().x() - s / 2), int(knob.center().y() - s / 2),
+                     icon('moon' if dark else 'sun', T['void'], s).pixmap(s, s))
+        p.end()

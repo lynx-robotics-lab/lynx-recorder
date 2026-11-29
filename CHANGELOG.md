@@ -51,6 +51,9 @@ Live viewers. Plan: `docs/superpowers/plans/2026-11-29-sensors.md`; design: `doc
 - **Recording format:** record kinds 4 (`sbg`), 5 (`zed_imu`) and 6 (`zed_frame`); the UDP port is optional per stream.
 - `rigpy.StreamWriter` / `read_records` and SBG samples from the live tap.
 
+### Changed
+- The header's two colour-mode buttons are now one sun/moon toggle switch.
+
 ### Fixed
 - **A switched-off lidar no longer stops rigd:** it is skipped and reported (`skipped_sensors`), and the other sensors
   run. A Hesai that is off is detected in about 1.5 s, down from about 20 s.

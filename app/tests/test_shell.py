@@ -39,8 +39,11 @@ def test_theme_toggle_persists_and_keeps_tab(qapp, xdg):
     win = MainWindow(Settings())
     assert win.mode == 'Black'
     win.go(2)
-    win.mode_btns['White'].click()
+    win.theme_switch.click()
     assert win.mode == 'White' and win.stack.currentIndex() == 2 and win.group.checkedId() == 2
+    win.theme_switch.click()  # one switch: a second click goes back
+    assert win.mode == 'Black' and win.theme_switch.mode == 'Black'
+    win.theme_switch.click()
     win.close()
     ini = configparser.ConfigParser()
     ini.read(xdg / 'lynx-recorder' / 'settings.ini')  # on disk, not just QSettings' in-process cache
@@ -94,7 +97,7 @@ def test_rebuilds_and_menus_do_not_leak(qapp, xdg):
         win.set_theme('Black')
     for _ in range(3):
         QTimer.singleShot(0, lambda: QApplication.activePopupWidget().close())
-        win.settings_menu(win.mode_btns['Black'])
+        win.settings_menu(win.theme_switch)
     qapp.sendPostedEvents(None, QEvent.DeferredDelete)  # flush deleteLater
     assert len(win.findChildren(QButtonGroup)) == groups
     assert len(win.findChildren(QMenu)) == 0
@@ -182,7 +185,7 @@ def test_point_colours_are_per_mode(qapp, xdg):
 def test_all_buttons_styled(qapp, xdg):
     """Every button carries a stylesheet role, so none render with the native look."""
     win = MainWindow(Settings())
-    roles = ('tab', 'ib', 'mt', 'primary', 'legend', 'rec', 'outline', 'fb')
+    roles = ('tab', 'ib', 'mt', 'primary', 'legend', 'rec', 'outline', 'fb', 'themeswitch')
     assert all(b.objectName() in roles and f'#{b.objectName()}' in qapp.styleSheet() for b in win.findChildren(QPushButton))
     win.close()
 
