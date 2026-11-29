@@ -67,8 +67,13 @@ impl Drop for Rigd {
 
 impl Rigd {
     fn spawn(home: &Path, args: &[&str]) -> Self {
+        Self::spawn_env(home, args, &[])
+    }
+
+    fn spawn_env(home: &Path, args: &[&str], env: &[(&str, &str)]) -> Self {
         let mut child = Command::new(RIGD)
             .args(args)
+            .envs(env.iter().copied())
             .arg("--no-sbg") // never the SBG that may be on this PC's USB
             .env("HOME", home)
             .stdout(Stdio::piped())
@@ -786,4 +791,189 @@ fn second_rigd_does_not_clobber_live_status() {
     sigterm(&a.child);
     assert_eq!(a.wait().code(), Some(0), "stderr: {}", a.stderr());
     assert!(!status_file.exists());
+}
+
+// ---------------------------------------------------------------- ZED children (a fake lynx-zed, no camera)
+
+/// Stands in for `python3 -m lynx_recorder.zed.capture`: writes its status where lynx-zed does (with its argv and
+/// PYTHONPATH), copies `$FAKE_ZED_SRC/zed_{imu,frame}.rpk` into `--out` as `<name>_*.rpk` plus a `<name>.svo2` when
+/// recording, exits 1 after `$FAKE_ZED_EXIT_AFTER` s, and 0 with state `stopped` on SIGTERM.
+const FAKE_ZED: &str = r#"#!/usr/bin/env python3
+import json, os, shutil, signal, sys, time
+a = sys.argv[1:]
+assert a[:2] == ['-m', 'lynx_recorder.zed.capture'], a
+opt = lambda k: a[a.index(k) + 1] if k in a else None
+serial, name, out = opt('--serial'), opt('--name'), opt('--out')
+run = f'/run/user/{os.getuid()}'
+path = os.path.join(run if os.path.isdir(run) else '/tmp', f'lynx-zed-{serial}.json')
+stop = []
+signal.signal(signal.SIGTERM, lambda *_: stop.append(1))
+def st(state):
+    with open(path + '.tmp', 'w') as f:
+        json.dump({'serial': int(serial), 'state': state, 'pid': os.getpid(), 'updated_ns': time.time_ns(), 'fps': 30.0,
+                   'argv': a, 'pythonpath': os.environ.get('PYTHONPATH'), 'imu_quat_xyzw': [0, 0, 0, 1], 'error': None}, f)
+    os.replace(path + '.tmp', path)
+if '--record' in a:
+    for suf in ('_imu.rpk', '_frame.rpk'):
+        shutil.copy(os.path.join(os.environ['FAKE_ZED_SRC'], 'zed' + suf), os.path.join(out, name + suf))
+    open(os.path.join(out, name + '.svo2'), 'wb').write(b'svo')
+die, t0 = float(os.environ.get('FAKE_ZED_EXIT_AFTER', '1e9')), time.monotonic()
+while not stop:
+    st('running')
+    if time.monotonic() - t0 > die:
+        st('failed')
+        sys.exit(1)
+    time.sleep(0.1)
+st('stopped')
+"#;
+
+struct FakeZed {
+    script: PathBuf,
+    src: PathBuf,
+    serial: u64,
+}
+
+impl FakeZed {
+    /// The script and its source streams (3 IMU records, 2 frame records) in `dir`.
+    fn new(dir: &Path, serial: u64) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join("fake-lynx-zed");
+        std::fs::write(&script, FAKE_ZED).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let src = dir.join("zed_src");
+        std::fs::create_dir(&src).unwrap();
+        for (file, kind, n) in [("zed_imu.rpk", rig_rec::KIND_ZED_IMU, 3), ("zed_frame.rpk", rig_rec::KIND_ZED_FRAME, 2)] {
+            let mut w = rig_rec::StreamWriter::create(&src.join(file)).unwrap();
+            for i in 0..n {
+                let h = rig_rec::RecHeader { host_rx_ns: T0 + i, sensor_ts_ns: T0 + i, sync: 0, kind, len: 0 };
+                w.append(h, &[kind; 8]).unwrap();
+            }
+            w.flush_sync().unwrap();
+        }
+        let _ = std::fs::remove_file(rigd::zed::status_path(serial));
+        Self { script, src, serial }
+    }
+
+    fn args(&self) -> Vec<String> {
+        let s = self.serial;
+        ["--streams", &format!("zed_{s}_imu,zed_{s}_frame"), "--zed", &format!("{s}:HD720:30"), "--zed-python", self.script.to_str().unwrap(), "--zed-app-dir", "/fake/app"]
+            .map(String::from)
+            .to_vec()
+    }
+
+    fn env(&self) -> [(&str, &str); 1] {
+        [("FAKE_ZED_SRC", self.src.to_str().unwrap())]
+    }
+
+    fn status_file(&self) -> Value {
+        serde_json::from_slice(&std::fs::read(rigd::zed::status_path(self.serial)).unwrap()).unwrap()
+    }
+}
+
+impl Drop for FakeZed {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(rigd::zed::status_path(self.serial));
+    }
+}
+
+/// The first status line `f` accepts.
+fn wait_line(r: &Rigd, f: impl Fn(&Value) -> bool) -> Value {
+    let deadline = Instant::now() + TIMEOUT;
+    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+        let Ok(l) = r.lines.recv_timeout(left) else { break };
+        let v: Value = serde_json::from_str(&l).unwrap();
+        if f(&v) {
+            return v;
+        }
+    }
+    panic!("no matching status line within {TIMEOUT:?}");
+}
+
+/// Record with a ZED: rigd runs lynx-zed with --record into the session folder, merges its status, stops it with
+/// SIGTERM, and lists its streams (readable) and SVO2 in session.json.
+#[test]
+fn zed_child_recorded_into_session() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = FakeZed::new(tmp.path(), 99_000_001);
+    let root = tmp.path().join("root");
+    let mut args = vec!["record", "--root", root.to_str().unwrap(), "--name", "t", "--no-hesai", "--no-livox"].iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    args.extend(fake.args());
+    let mut r = Rigd::spawn_env(tmp.path(), &args.iter().map(String::as_str).collect::<Vec<_>>(), &fake.env());
+    let v = wait_line(&r, |v| v["zed"]["99000001"]["state"] == "running");
+    let z = &v["zed"]["99000001"];
+    assert_eq!((z["supervisor"].as_str(), z["restarts"].as_u64(), z["name"].as_str()), (Some("running"), Some(0), Some("zed_99000001")), "{z}");
+    assert_eq!(z["imu_quat_xyzw"], serde_json::json!([0, 0, 0, 1]));
+    assert_eq!(z["pythonpath"].as_str().unwrap().split(':').next(), Some("/fake/app"));
+    let argv: Vec<&str> = z["argv"].as_array().unwrap().iter().map(|a| a.as_str().unwrap()).collect();
+    let dir = session_dir(&root);
+    assert!(argv.windows(2).any(|w| w == ["--out", dir.to_str().unwrap()]) && argv.contains(&"--record"), "{argv:?}");
+    sigterm(&r.child);
+    assert_eq!(r.wait().code(), Some(0), "stderr: {}", r.stderr());
+    assert_eq!(fake.status_file()["state"], "stopped", "the child got SIGTERM and stopped cleanly");
+    let s = SessionReader::open(&dir).unwrap();
+    for (name, kind, n) in [("zed_99000001_imu", 5, 3), ("zed_99000001_frame", 6, 2)] {
+        let m = &s.session().streams[name];
+        assert_eq!((m.kind, m.packets), (kind, n), "{name}");
+        assert_eq!(s.stream(name).unwrap().iter().count(), n as usize);
+    }
+    let m = s.session().sensors.iter().find(|m| m.id == "zed_99000001").expect("zed sensor entry");
+    assert_eq!(m.streams, ["zed_99000001_imu", "zed_99000001_frame"]);
+    assert_eq!(m.settings["svo2"], "zed_99000001.svo2");
+    assert!(dir.join("zed_99000001.svo2").exists());
+}
+
+/// A child that dies is restarted after the backoff; in record mode each run gets its own files, all listed.
+#[test]
+fn zed_child_restarted_with_new_segment() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = FakeZed::new(tmp.path(), 99_000_002);
+    let root = tmp.path().join("root");
+    let mut args = vec!["record", "--root", root.to_str().unwrap(), "--name", "t", "--duration", "4"].iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    args.extend(fake.args());
+    let mut env = fake.env().to_vec();
+    env.push(("FAKE_ZED_EXIT_AFTER", "0.3"));
+    let mut r = Rigd::spawn_env(tmp.path(), &args.iter().map(String::as_str).collect::<Vec<_>>(), &env);
+    let v = wait_line(&r, |v| v["zed"]["99000002"]["restarts"].as_u64() >= Some(1));
+    assert!(v["zed"]["99000002"]["last_exit"].as_str().unwrap().contains("exited unexpectedly"), "{v}");
+    assert_eq!(r.wait().code(), Some(0), "stderr: {}", r.stderr());
+    let dir = session_dir(&root);
+    let s = SessionReader::open(&dir).unwrap();
+    for n in ["zed_99000002_imu", "zed_99000002_r1_imu", "zed_99000002_r1_frame"] {
+        assert_eq!(s.stream(n).map(|r| r.iter().count() > 0), Some(true), "{n}: {:?}", s.session().streams.keys());
+    }
+    let m = s.session().sensors.iter().find(|m| m.id == "zed_99000002").unwrap();
+    assert_eq!(m.settings["svo2_parts"][1], "zed_99000002_r1.svo2");
+}
+
+/// kill -9 rigd: its lynx-zed goes too (PR_SET_PDEATHSIG).
+#[test]
+fn zed_child_dies_with_rigd() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = FakeZed::new(tmp.path(), 99_000_003);
+    let mut args = vec!["preview".to_string()];
+    args.extend(fake.args());
+    let mut r = Rigd::spawn_env(tmp.path(), &args.iter().map(String::as_str).collect::<Vec<_>>(), &fake.env());
+    let v = wait_line(&r, |v| v["zed"]["99000003"]["state"] == "running");
+    let pid = v["zed"]["99000003"]["child_pid"].as_u64().unwrap();
+    r.child.kill().unwrap();
+    r.child.wait().unwrap();
+    let gone = || std::fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |s| s.rsplit(')').next().unwrap().trim_start().starts_with('Z'));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !gone() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(gone(), "lynx-zed {pid} outlived rigd");
+    assert_eq!(fake.status_file()["state"], "stopped", "it got SIGTERM, not SIGKILL");
+}
+
+#[test]
+fn zed_stream_names_are_checked() {
+    let tmp = tempfile::tempdir().unwrap();
+    for bad in [&["--streams", "zed_x_imu"][..], &["--zed", "1:HD4K:30"]] {
+        let mut args = vec!["preview"];
+        args.extend(bad);
+        let mut r = Rigd::spawn(tmp.path(), &args);
+        assert_eq!(r.wait().code(), Some(1), "{bad:?}");
+        assert!(r.stderr().contains("zed"), "{bad:?}");
+    }
 }

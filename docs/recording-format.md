@@ -29,6 +29,13 @@ Streams (`rig_rec::STREAMS`, the single source for names, kinds and ports):
 | `livox_points` | 1 | 56301 | raw Mid-360 point UDP payloads |
 | `livox_imu` | 2 | 56401 | raw Mid-360 IMU UDP payloads |
 
+ZED cameras (`rigd --zed SERIAL:RES:FPS`) are recorded by their own `lynx-zed` process into the same folder:
+`zed_<serial>.svo2` (H.265 images), `zed_<serial>_imu.rpk` (kind 5) and `zed_<serial>_frame.rpk` (kind 6),
+payloads as in `app/lynx_recorder/zed/capture.py`. They are not in `rig_rec::STREAMS`: rigd lists them in
+`streams` at finish (only files that exist and open), and adds a `sensors` entry `zed_<serial>` whose `streams`
+are those names and whose `settings` hold `serial`, `resolution`, `fps`, `svo2` (first file), `svo2_parts` and
+`final_status`. A camera process restarted during a recording writes `zed_<serial>_r<n>` files, all listed.
+
 ## `.rpk` stream file
 
 8 bytes of magic `RIGPK001`, then records:
@@ -171,6 +178,7 @@ first failure to write the file is reported on stderr; later ones are silent.
 | `session_dir` | the session folder being written, null in preview |
 | `started_utc` | when sensors were up and the session (or preview) started, RFC 3339 ms UTC |
 | `hesai_correction` | absolute path of `hesai_correction.csv` (below), or null without a Hesai, a status file of its own, or a correction |
+| `zed` | per `--zed` camera (key: serial), lynx-zed's own status (`fps`, `dropped`, `imu_hz`, `temperature_c`, `exposure_us`, `link_mbps`, `imu_quat_xyzw`, `error`, ...; see capture.py), its `state` turned `stale` when the process is gone or silent for 2 s, plus `supervisor` (`running`, `restarting`, `gave_up`), `restarts`, `last_exit`, `child_pid`, `name` |
 | `sensors` | per running sensor, a compact summary for the UI (null = not known yet, never guessed): Hesai `{model, ip, firmware, spin_code, spin_rpm, clock_source, return_mode}` (codes as the sensor reports them; `spin_rpm` is set only for `spin_code` `"2"`, 600 RPM; `return_mode` only if the config has `ReturnMode`), Livox `{model, ip, serial, fw_type}`; a replay reports `model: "replay"` and nulls |
 
 With `--status-file`, once the sensors have started rigd writes the Hesai angle-correction CSV it read

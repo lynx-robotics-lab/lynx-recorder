@@ -5,3 +5,4 @@ pub mod record;
 pub mod replay;
 pub mod status;
 pub mod tap;
+pub mod zed;

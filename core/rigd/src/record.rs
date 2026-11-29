@@ -5,6 +5,7 @@ use crate::ports::busy_report;
 use crate::replay::{now_ns, ReplaySensor};
 use crate::status::{write_atomic, RunFiles};
 use crate::tap::Tap;
+use crate::zed::{self, ZedChild, ZedSpec};
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use crossbeam_channel::{bounded, unbounded, Receiver, RecvTimeoutError, Sender};
@@ -12,6 +13,7 @@ use rig_rec::{stream_by_kind, RecHeader, SensorMeta, SessionWriter, KIND_HESAI, 
 use rig_sensors::livox::{discover, DISCOVERY_PORT};
 use rig_sensors::{Hesai, HesaiCgi, Livox, RawPacket, Sbg, Sensor, SensorStatus, SyncState};
 use serde_json::{json, Value};
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::fmt::Display;
 use std::io::{self, Write};
@@ -73,8 +75,9 @@ pub struct Live {
     pub no_livox: bool,
     #[arg(long)]
     pub no_sbg: bool,
-    /// Streams to record, comma separated (default all): hesai, livox_points, livox_imu, sbg. A sensor is
-    /// opened if any of its streams is listed; the other streams of an opened sensor are not written.
+    /// Streams to record, comma separated (default all): hesai, livox_points, livox_imu, sbg, and
+    /// zed_<serial>_imu / zed_<serial>_frame for a `--zed` camera. A sensor is opened if any of its streams is
+    /// listed; the other streams of an opened lidar are not written (a ZED always writes both).
     #[arg(long, value_delimiter = ',', value_parser = parse_stream)]
     pub streams: Option<Vec<String>>,
     /// SBG serial port (default: auto, the first ttyUSB* showing sbgECom frames, FTDI adapters first).
@@ -83,6 +86,17 @@ pub struct Live {
     /// Set the SBG outputs on connect (IMU 200 Hz, EKF quaternion 50 Hz; RAM only, never saved). `--sbg-config false` keeps what it streams.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     pub sbg_config: bool,
+    /// ZED camera to run, SERIAL:RESOLUTION:FPS (repeatable), e.g. 32957407:HD720:30: rigd supervises one `lynx-zed`
+    /// process per camera; a recording gets its SVO2 and its zed_<serial>_imu / zed_<serial>_frame streams.
+    #[arg(long = "zed", value_parser = zed::parse_spec)]
+    pub zed: Vec<ZedSpec>,
+    /// Interpreter that can `import pyzed` (default: $LYNX_ZED_PYTHON, else /usr/bin/python3).
+    #[arg(long)]
+    pub zed_python: Option<PathBuf>,
+    /// Directory holding the `lynx_recorder` package, put on the child's PYTHONPATH (default: $LYNX_APP_DIR, else found
+    /// from rigd's own location).
+    #[arg(long)]
+    pub zed_app_dir: Option<PathBuf>,
     /// Do not set PTP clock, sync angle and UDP sequence on the Hesai.
     #[arg(long)]
     pub no_configure: bool,
@@ -114,10 +128,10 @@ pub struct Live {
 const SELECTABLE: [&str; 4] = ["hesai", "livox_points", "livox_imu", "sbg"];
 
 fn parse_stream(s: &str) -> Result<String, String> {
-    if SELECTABLE.contains(&s) {
+    if SELECTABLE.contains(&s) || zed::stream_serial(s).is_some() {
         Ok(s.to_string())
     } else {
-        Err(format!("unknown stream {s:?}; rigd can record: {}", SELECTABLE.join(", ")))
+        Err(format!("unknown stream {s:?}; rigd can record: {}, zed_<serial>_imu, zed_<serial>_frame", SELECTABLE.join(", ")))
     }
 }
 
@@ -138,6 +152,11 @@ impl Live {
     /// Never with a replay source: tests must not open (and configure) a real SBG on this machine.
     fn sbg_on(&self) -> bool {
         !self.no_sbg && self.replay_pcap.is_none() && self.wants("sbg")
+    }
+
+    /// The `--zed` cameras with a selected stream.
+    fn zeds_on(&self) -> Vec<ZedSpec> {
+        self.zed.iter().filter(|z| self.wants(&format!("{}_imu", z.base())) || self.wants(&format!("{}_frame", z.base()))).cloned().collect()
     }
 }
 
@@ -200,8 +219,9 @@ fn data_port(kind: u8) -> u16 {
 
 /// `rec` None is preview: no session, nothing written but the status file.
 fn record(o: &Live, rec: Option<&Opts>, files: &RunFiles, stop: Arc<AtomicBool>) -> Result<i32> {
-    if !o.hesai_on() && !o.livox_on() && !o.sbg_on() {
-        bail!("no sensor to run (--no-hesai, --no-livox, --no-sbg and --streams leave nothing)");
+    let zed_specs = o.zeds_on();
+    if !o.hesai_on() && !o.livox_on() && !o.sbg_on() && zed_specs.is_empty() {
+        bail!("no sensor to run (--no-hesai, --no-livox, --no-sbg, --zed and --streams leave nothing)");
     }
     let tap_dropped = Arc::new(AtomicU64::new(0));
     let tap = match &o.tap {
@@ -301,7 +321,7 @@ fn record(o: &Live, rec: Option<&Opts>, files: &RunFiles, stop: Arc<AtomicBool>)
     if let Some(r) = rec {
         std::fs::create_dir_all(&r.root).with_context(|| format!("create {:?}", r.root))?;
         let mut w = SessionWriter::create(&r.root, &r.name, started).with_context(|| format!("create session in {:?}", r.root))?;
-        if let Err(e) = setup_session(&mut w, o, &sensors, &hesai_extra) {
+        if let Err(e) = setup_session(&mut w, o, &sensors, &hesai_extra, &zed_specs) {
             drop(sensors);
             w.session.notes = format!("setup failed: {e}");
             let reason = io_stop_reason(&e);
@@ -315,6 +335,8 @@ fn record(o: &Live, rec: Option<&Opts>, files: &RunFiles, stop: Arc<AtomicBool>)
     // The folder SessionWriter::create made (it has no accessor): `<root>/<UTC start>_<name>`.
     let session_dir = rec.map(|r| r.root.join(format!("{}_{}", started.format("%Y-%m-%d_%H-%M-%S"), r.name)));
     files.note("session_dir", json!(session_dir));
+    // After the session folder exists (record mode writes into it). Dropping `zeds` on any early return stops them.
+    let zeds = RefCell::new(start_zeds(o, &zed_specs, session_dir.as_deref()));
     let meta = json!({
         "pid": std::process::id(),
         "mode": if rec.is_some() { "record" } else { "preview" },
@@ -355,6 +377,7 @@ fn record(o: &Live, rec: Option<&Opts>, files: &RunFiles, stop: Arc<AtomicBool>)
         status: &status_tx,
         livox_events: livox_events.as_ref(),
         bytes: &bytes,
+        zeds: &zeds,
     };
     let reason = main_loop(&ctx);
     let mut stopping = ctx.meta;
@@ -363,6 +386,8 @@ fn record(o: &Live, rec: Option<&Opts>, files: &RunFiles, stop: Arc<AtomicBool>)
     stopping["state"] = json!("stopping");
     stopping["stop_reason"] = json!(reason);
     files.write_status(&stopping.to_string());
+    let mut zeds = zeds.into_inner();
+    zed::stop_all(&mut zeds); // first: each closes its SVO while the lidars stop
 
     // Stop order: sensors (join), forward their last events, close the channel, drain it in the writer, finish.
     for s in sensors.iter_mut() {
@@ -402,6 +427,22 @@ fn record(o: &Live, rec: Option<&Opts>, files: &RunFiles, stop: Arc<AtomicBool>)
             m.settings["final_status"] = serde_json::to_value(s.status()).unwrap_or(Value::Null);
             if let Some(d) = s.detail() {
                 m.settings["final_detail"] = d;
+            }
+        }
+    }
+    if let Some(dir) = &session_dir {
+        for z in &zeds {
+            let (streams, svos) = zed::collect_files(z, dir, |n, k| w.add_external_stream(n, k));
+            let st = z.status();
+            if let Some(m) = w.session.sensors.iter_mut().find(|m| m.id == z.spec.base()) {
+                m.streams = streams;
+                m.firmware = st["fw"].as_u64().map(|f| f.to_string()).or_else(|| st["fw"].as_str().map(str::to_string));
+                if let Some(model) = st["model"].as_str() {
+                    m.model = model.into();
+                }
+                m.settings["svo2"] = json!(svos.first());
+                m.settings["svo2_parts"] = json!(svos);
+                m.settings["final_status"] = st;
             }
         }
     }
@@ -520,8 +561,23 @@ fn configure_hesai(cgi: &HesaiCgi) -> Value {
     out
 }
 
+/// The started `lynx-zed` children; none if no interpreter or app dir can be found for them (reported).
+fn start_zeds(o: &Live, specs: &[ZedSpec], session_dir: Option<&std::path::Path>) -> Vec<ZedChild> {
+    if specs.is_empty() {
+        return vec![];
+    }
+    let python = o.zed_python.clone().or_else(|| std::env::var_os("LYNX_ZED_PYTHON").filter(|p| !p.is_empty()).map(PathBuf::from));
+    let python = python.unwrap_or_else(|| "/usr/bin/python3".into());
+    let app_dir = o.zed_app_dir.clone().or_else(zed::default_app_dir);
+    if app_dir.is_none() {
+        diag("lynx_recorder package not found for lynx-zed (pass --zed-app-dir or set LYNX_APP_DIR); trying the interpreter's own path");
+    }
+    specs.iter().map(|s| ZedChild::start(s.clone(), python.clone(), app_dir.clone(), session_dir.map(PathBuf::from))).collect()
+}
+
 /// Sensor metadata, side files and empty streams; then rewrites `session.json` so a crash keeps them.
-fn setup_session(w: &mut SessionWriter, o: &Live, sensors: &[Box<dyn Sensor>], hesai_extra: &Value) -> io::Result<()> {
+/// A ZED is listed as a sensor `zed_<serial>` now; its streams and SVO2 are filled in when it stops.
+fn setup_session(w: &mut SessionWriter, o: &Live, sensors: &[Box<dyn Sensor>], hesai_extra: &Value, zeds: &[ZedSpec]) -> io::Result<()> {
     w.session.app_version = env!("CARGO_PKG_VERSION").into();
     w.session.clock_source = "pc_ptp".into();
     for s in sensors {
@@ -537,6 +593,18 @@ fn setup_session(w: &mut SessionWriter, o: &Live, sensors: &[Box<dyn Sensor>], h
             w.stream(st.name, st.kind)?;
         }
         w.session.sensors.push(m);
+    }
+    for z in zeds {
+        let b = z.base();
+        w.session.sensors.push(SensorMeta {
+            id: b.clone(),
+            model: "ZED 2i".into(),
+            ip: String::new(),
+            firmware: None,
+            settings: json!({"serial": z.serial, "resolution": z.resolution, "fps": z.fps, "svo2": format!("{b}.svo2"),
+                             "clock": "host CLOCK_REALTIME (SDK-synthesised image and IMU timestamps)"}),
+            streams: vec![format!("{b}_imu"), format!("{b}_frame")],
+        });
     }
     let cal = calibration_path(std::env::var_os("XDG_CONFIG_HOME"), std::env::var_os("HOME"));
     match cal.and_then(|p| std::fs::read(p).ok()) {
@@ -736,11 +804,12 @@ struct Loop<'a> {
     status: &'a Sender<String>,
     livox_events: Option<&'a Receiver<Value>>,
     bytes: &'a AtomicU64,
+    zeds: &'a RefCell<Vec<ZedChild>>,
 }
 
 /// Runs until a stop condition; returns the stop reason. Writer failure returns "error" (refined by the caller).
 fn main_loop(c: &Loop) -> &'static str {
-    let Loop { o, files, rec, ref meta, tap_dropped, tap_sndbuf, sensors, stop, writer, tx, ev, status, livox_events, bytes } = *c;
+    let Loop { o, files, rec, ref meta, tap_dropped, tap_sndbuf, sensors, stop, writer, tx, ev, status, livox_events, bytes, zeds } = *c;
     let t0 = Instant::now();
     let start_ns = now_ns();
     let mut next_sec = t0;
@@ -770,6 +839,7 @@ fn main_loop(c: &Loop) -> &'static str {
         if let Some(rx) = livox_events {
             rx.try_iter().for_each(event);
         }
+        zeds.borrow_mut().iter_mut().for_each(ZedChild::poll);
         let now = Instant::now();
         let now_ns = now_ns();
         let statuses: Vec<SensorStatus> = sensors.iter().map(|s| s.status()).collect();
@@ -830,6 +900,7 @@ fn main_loop(c: &Loop) -> &'static str {
                 "tap_dropped": tap_dropped.load(Relaxed),
                 "tap_sndbuf": tap_sndbuf,
                 "sensors": sensors.iter().map(|s| (s.id().to_string(), sensor_info(&s.meta()))).collect::<serde_json::Map<_, _>>(),
+                "zed": zeds.borrow().iter().map(|z| (z.spec.serial.to_string(), z.status())).collect::<serde_json::Map<_, _>>(),
             });
             line.as_object_mut().expect("object").extend(meta.as_object().expect("object").clone());
             let line = line.to_string();

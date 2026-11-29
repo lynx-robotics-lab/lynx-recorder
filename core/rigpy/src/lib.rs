@@ -188,10 +188,12 @@ impl Session {
         json_loads(py, &s)
     }
 
-    /// Streams present, in `rig_rec::STREAMS` order.
+    /// Streams present: `rig_rec::STREAMS` order, then the per-camera ones (`zed_<serial>_imu`, ...) by name.
     #[getter]
-    fn streams(&self) -> Vec<&'static str> {
-        STREAMS.iter().filter(|d| self.rd.stream(d.name).is_some()).map(|d| d.name).collect()
+    fn streams(&self) -> Vec<String> {
+        let mut v: Vec<String> = STREAMS.iter().filter(|d| self.rd.stream(d.name).is_some()).map(|d| d.name.to_string()).collect();
+        v.extend(self.rd.stream_names().filter(|n| rig_rec::stream_by_name(n).is_none()).map(str::to_string));
+        v
     }
 
     #[getter]

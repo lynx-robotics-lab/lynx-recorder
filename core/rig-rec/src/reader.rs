@@ -196,6 +196,11 @@ impl SessionReader {
         &self.session
     }
 
+    /// Every stream opened: the ones `session.json` lists, or for an unfinished session the `.rpk` files found.
+    pub fn stream_names(&self) -> impl Iterator<Item = &str> {
+        self.streams.keys().map(String::as_str)
+    }
+
     pub fn stream(&self, name: &str) -> Option<&StreamReader> {
         self.streams.get(name).map(|(r, _)| r)
     }

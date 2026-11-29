@@ -8,7 +8,9 @@
   DIR/<name>_frame.rpk (kind 6), names as in rig_rec::streams. Without it nothing is written to DIR.
 - Preview: latest left rectified image in /dev/shm/lynx-zed-<serial> (see shm.py); full resolution while
   shm.full_res_flag(serial) exists or with --preview-width 0.
-- Status JSON every 500 ms at shm.status_path(serial) (/run/user/<uid>/lynx-zed-<serial>.json).
+- Status JSON every 500 ms at shm.status_path(serial) (/run/user/<uid>/lynx-zed-<serial>.json), with the latest IMU
+  orientation as `imu_quat_xyzw` (the SDK's fused IMU pose, camera frame: x right, y down, z forward).
+- Normally run by rigd (`rigd preview|record --zed SERIAL:RES:FPS`), which restarts, stops and records it.
 - SIGTERM/SIGINT: stop, close the SVO and streams, final state 'stopped'. Exit 0 on a clean stop, 1 on failure.
 
 Timestamps: the SDK gives image and IMU times already in the host clock (get_timestamp_clock() is SYSTEM_CLOCK,
@@ -17,6 +19,7 @@ call returned.
 """
 import argparse
 import collections
+import glob
 import json
 import math
 import os
@@ -26,7 +29,7 @@ import sys
 import threading
 import time
 
-from lynx_recorder.system.usb import USB3_SPEED, ZED2I_MODES, zed_budget_mbps
+from lynx_recorder.system.usb import USB3_SPEED, ZED2I_MODES, ZED_VENDOR, scan, zed_budget_mbps
 from lynx_recorder.zed import shm
 
 try:
@@ -55,6 +58,7 @@ _SENSOR = {
 
 # Below USB 3 the ZED 2i only streams small modes. ponytail: ~35 MB/s is the practical USB 2 rate, not measured on a ZED.
 USB2_MBPS = 35.0
+REBOOT_WAIT_S = 30  # a rebooted ZED 2i is listed again after about 8 s
 TARGET_MEAN = 110  # preview mean brightness (0-255) the capped exposure steers to: about what the SDK's auto picks
 
 
@@ -151,6 +155,34 @@ class CappedExposure:
         return exp, gain
 
 
+def on_usb(serial, sys_root='/sys'):
+    """A ZED with this serial is enumerated on USB (its HID function carries the serial)."""
+    return any(d.vendor == ZED_VENDOR and d.serial == str(serial) for d in scan(sys_root).devices)
+
+
+def zed_video_in_use(sys_root='/sys', proc='/proc'):
+    """Some process (ZED Explorer, another lynx-zed) has a ZED's /dev/videoN open. Only processes we may inspect are seen."""
+    vdir = os.path.join(sys_root, 'class/video4linux')
+    zed = set()
+    for v in os.listdir(vdir) if os.path.isdir(vdir) else []:
+        d = os.path.realpath(os.path.join(vdir, v, 'device'))
+        while d.startswith(sys_root) and len(d) > len(sys_root) and not os.path.exists(os.path.join(d, 'idVendor')):
+            d = os.path.dirname(d)
+        try:
+            with open(os.path.join(d, 'idVendor')) as f:
+                if f.read().strip() == ZED_VENDOR:
+                    zed.add(f'/dev/{v}')
+        except OSError:
+            pass
+    for fd_dir in glob.glob(os.path.join(proc, '[0-9]*', 'fd')):
+        try:
+            if any(os.readlink(os.path.join(fd_dir, fd)) in zed for fd in os.listdir(fd_dir)):
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def raise_priority():
     """Raise the calling thread's priority where permitted: 'fifo', 'nice-5' or 'none'."""
     try:
@@ -197,7 +229,7 @@ class Capture:
             'imu_hz': 0.0, 'temperature_c': {}, 'link_mbps': None, 'exposure_pct': None, 'exposure_us': None,
             'gain': None, 'exposure_cap_ms': a.exposure_cap_ms, 'exposure_mode': None, 'recording': a.record,
             'svo_bytes': 0, 'rpk_bytes': 0, 'imu_records': 0, 'latency_ms': None, 'priority': None,
-            'clock': None, 'preview': shm.shm_path(a.serial), 'state': 'opening', 'error': None, 'pid': os.getpid(),
+            'imu_quat_xyzw': None, 'clock': None, 'preview': shm.shm_path(a.serial), 'state': 'opening', 'error': None, 'pid': os.getpid(),
             'updated_ns': 0,
         }
         self.status_file = shm.status_path(a.serial)
@@ -207,6 +239,7 @@ class Capture:
         self.lat = []  # host_rx - image_ts (ns) since the last status
         self.exposure = (None, None, None)  # exposure %, us, gain
         self.temps = {}
+        self.quat = None  # latest IMU orientation (x, y, z, w), camera frame
         self.error = None  # first failure after opening
 
     # --- status ---
@@ -227,7 +260,17 @@ class Capture:
         err = check_mode(a.resolution, a.fps)
         if err:
             return err
-        dev = next((d for d in sl.Camera.get_device_list() if d.serial_number == a.serial), None)
+        find = lambda: next((d for d in sl.Camera.get_device_list() if d.serial_number == a.serial), None)
+        dev = find()
+        if dev is None and on_usb(a.serial) and not zed_video_in_use():
+            # Seen on this rig: after a close the SDK stopped listing a camera that was still on USB, until it was rebooted.
+            print(f'lynx-zed {a.serial}: on USB but not listed by the SDK: rebooting the camera', file=sys.stderr)
+            self.publish(note='camera on USB but not listed: rebooted it')
+            sl.Camera.reboot(a.serial, True)
+            end = time.monotonic() + REBOOT_WAIT_S
+            while dev is None and time.monotonic() < end and not self.stop.is_set():
+                time.sleep(1)
+                dev = find()
         if dev is None:  # a camera open in another process is not listed at all
             return f'camera S/N {a.serial} not found (unplugged, or open in another program such as ZED Explorer)'
         if dev.camera_state != sl.CAMERA_STATE.AVAILABLE:
@@ -358,9 +401,10 @@ class Capture:
                 if t > last[IMU]:
                     last[IMU] = t
                     self.imu_n += 1
+                    q = imu.get_pose().get_orientation().get()
+                    self.quat = q  # the UI's orientation marker, through the status file
                     if self.w_imu:
                         g = [math.radians(v) for v in imu.get_angular_velocity()]
-                        q = imu.get_pose().get_orientation().get()
                         self.w_imu.append(host, t, SYNC_UNKNOWN, pack_imu(t, imu.get_linear_acceleration(), g, q))
                 m = sd.get_magnetometer_data()
                 t = m.timestamp.get_nanoseconds()
@@ -448,6 +492,7 @@ class Capture:
             frames=self.frames, dropped_sdk=sdk_drop, dropped_gaps=self.gap_frames, dropped=max(sdk_drop, self.gap_frames), duplicates=self.duplicates,
             grab_errors=dict(self.errors), temperature_c=self.temps, imu_records=self.w_imu.packets if self.w_imu else 0,
             exposure_pct=exp[0], exposure_us=exp[1], gain=exp[2],
+            imu_quat_xyzw=None if self.quat is None else [round(float(v), 5) for v in self.quat],
             svo_bytes=os.path.getsize(self.svo) if self.svo and os.path.exists(self.svo) else 0,
             rpk_bytes=sum(w.bytes for w in (self.w_imu, self.w_frame) if w), **kw)
 

@@ -14,6 +14,8 @@ pub struct SessionWriter {
     /// Metadata written to `session.json`; callers may fill `sensors`, `calibration`, `notes`.
     pub session: Session,
     streams: BTreeMap<String, (u8, StreamWriter)>,
+    /// Streams another process wrote into the folder (see [`SessionWriter::add_external_stream`]).
+    external: BTreeMap<String, StreamMeta>,
     events: BufWriter<File>,
     last_flush: Instant,
 }
@@ -64,6 +66,7 @@ impl SessionWriter {
             dir,
             session,
             streams: BTreeMap::new(),
+            external: BTreeMap::new(),
             events: BufWriter::new(events),
             last_flush: Instant::now(),
         };
@@ -85,6 +88,18 @@ impl SessionWriter {
             self.streams.insert(name.to_string(), (kind, sw));
         }
         Ok(&mut self.streams.get_mut(name).unwrap().1)
+    }
+
+    /// Lists `<name>.rpk`, written by another process (a ZED capture) and closed by now, in `session.json` at
+    /// [`SessionWriter::finish`]. Its records are counted now; fails if the file is missing or not a stream.
+    pub fn add_external_stream(&mut self, name: &str, kind: u8) -> io::Result<()> {
+        check_rel(name)?;
+        let file = format!("{name}.rpk");
+        let path = self.dir.join(&file);
+        let packets = crate::StreamReader::open(&path)?.iter().count() as u64;
+        let bytes = fs::metadata(&path)?.len();
+        self.external.insert(name.to_string(), StreamMeta { file, kind, packets, bytes });
+        Ok(())
     }
 
     pub fn event(&mut self, json: serde_json::Value) -> io::Result<()> {
@@ -132,6 +147,7 @@ impl SessionWriter {
                 (n.clone(), m)
             })
             .collect();
+        self.session.streams.extend(self.external.clone());
         self.session.ended_utc = Some(ts(now_utc));
         self.session.stop_reason = Some(stop_reason.to_string());
         let written = self.write_session();
