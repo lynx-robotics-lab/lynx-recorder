@@ -41,6 +41,7 @@ class LiveFuser:
         self.hes = self.liv = None  # (frame dict, arrival)
         self.seq = [0, 0]  # frames seen: tells a new frame from an old one (ids can be reused)
         self.imu = deque()  # (t_ns (N,), gyro (N,3), acc (N,3))
+        self.samples = []  # every IMU dict (livox_imu, sbg_imu, sbg_quat) since the last emitted frame: the IMU viewers
         self.times = {k: deque() for k in ('hes', 'liv', 'imu')}
         self.emitted = 0.0
 
@@ -82,10 +83,13 @@ class LiveFuser:
                 starts['liv'].append(int(o['start_ns']))
                 self.times['liv'].append(now)
                 new = True
-            else:
+            elif o['stream'] == 'livox_imu':
                 t = np.atleast_1d(o['t_ns'])
                 self.imu.append((t, np.atleast_2d(o['gyro']), np.atleast_2d(o['acc'])))
                 self.times['imu'].extend([now] * len(t))
+                self.samples.append(o)
+            elif o['stream'] in ('sbg_imu', 'sbg_quat'):
+                self.samples.append(o)
         if not new and now - self.emitted < EMIT_S:
             return None
         self.emitted = now
@@ -93,7 +97,8 @@ class LiveFuser:
         liv = self.liv[0] if self.liv and now - self.liv[1] < STALE_S and source != HESAI else None
         sig = (self.seq[0] if hes else 0, self.seq[1] if liv else 0, source, tuple(sorted(colors.items())), style)
         f = {'layers': None, 'hz': {k: rate(v, now) for k, v in self.times.items()}, 'no_correction': self.corr_key is None,
-             'uncalibrated': False, 'imu': None, 'imu_t': 0, 'starts': starts}
+             'uncalibrated': False, 'imu': None, 'imu_t': 0, 'starts': starts, 'samples': self.samples}
+        self.samples = []
         if sig != self.sig:
             self.sig, layers = sig, []
             if hes:

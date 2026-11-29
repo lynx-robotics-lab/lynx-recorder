@@ -316,3 +316,31 @@ def _timed(s, st):
     dt = time.perf_counter() - t
     assert len(f["intensity"]) > 0
     return dt
+
+
+def sbg_record(host, ts_us, msg_id, payload):
+    """A tap record as rigd sends it: kind 4, sensor_ts = unwrapped SBG µs * 1000, the whole sbgECom frame (CRC not checked)."""
+    frame = bytes([0xFF, 0x5A, msg_id, 0]) + struct.pack("<H", len(payload)) + payload + b"\0\0\x33"
+    return struct.pack("<QQBBH", host, ts_us * 1000, 1, 4, len(frame)) + frame
+
+
+def test_tap_decodes_sbg_imu_and_quaternion(tmp_path):
+    imu = struct.pack("<IH3i3ih", 5, 0, *(round(v * 1048576) for v in (0.5, -0.25, -9.75)),
+                      *(round(v * 67108864) for v in (0.125, -0.5, 1.0)), round(31.5 * 256))
+    quat = struct.pack("<I4f3fI", 5, 1, 0, 0, 0, 0.01, 0.02, 0.5, 0)
+    recs = [sbg_record(100 + i, 1_000 + 5_000 * i, 44, imu) for i in range(3)] + [sbg_record(200, 2_000, 7, quat),
+            sbg_record(201, 3_000, 2, b"\0" * 4)]  # UTC (too short anyway): ignored
+    out = rigpy.LiveAssembler(None).push(b"".join(recs))
+    assert [x["stream"] for x in out] == ["sbg_imu", "sbg_quat"]
+    i, q = out
+    assert i["t_ns"].tolist() == [1_000_000, 6_000_000, 11_000_000] and i["host_ns"].tolist() == [100, 101, 102]
+    assert np.allclose(i["acc"], [[0.5, -0.25, -9.75]] * 3) and np.allclose(i["gyro"], [[0.125, -0.5, 1.0]] * 3)
+    assert np.allclose(i["temp_c"], 31.5)
+    assert q["t_ns"].tolist() == [2_000_000] and np.allclose(q["q"], [[1, 0, 0, 0]]) and np.allclose(q["std"], [[0.01, 0.02, 0.5]])
+    f = Feeder(tmp_path, None)  # the reader thread keeps them for poll(), with the Livox IMU's host times
+    f.send(recs, per=2)
+    f.wait()
+    got = {x["stream"]: x for x in f.r.poll()}
+    assert set(got) == {"sbg_imu", "sbg_quat"} and len(got["sbg_imu"]["t_ns"]) == 3
+    assert f.r.poll() == []
+    f.r.close()

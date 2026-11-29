@@ -8,7 +8,8 @@ use rig_proto::{
     decode_hesai, decode_livox_imu, decode_livox_points, parse_hesai, parse_livox, HesaiCorrection, HesaiFramer,
     LivoxFramer, Point,
 };
-use rig_rec::{RecHeader, SessionReader, StreamReader, KIND_HESAI, KIND_LIVOX_IMU, KIND_LIVOX_POINTS, STREAMS};
+use rig_proto::sbg::{self, Log};
+use rig_rec::{RecHeader, SessionReader, StreamReader, KIND_HESAI, KIND_LIVOX_IMU, KIND_LIVOX_POINTS, KIND_SBG, STREAMS};
 use socket2::{Domain, SockAddr, Socket, Type};
 use std::collections::VecDeque;
 use std::io::ErrorKind;
@@ -59,14 +60,16 @@ impl Cols {
 #[derive(Default)]
 struct Imu {
     t_ns: Vec<u64>,
+    host_ns: Vec<u64>,
     gyro: Vec<f32>,
     acc: Vec<f32>,
 }
 
 impl Imu {
-    fn push(&mut self, pay: &[u8]) {
+    fn push(&mut self, pay: &[u8], host_ns: u64) {
         if let Some(s) = parse_livox(pay).ok().as_ref().and_then(decode_livox_imu) {
             self.t_ns.push(s.t_ns);
+            self.host_ns.push(host_ns);
             self.gyro.extend_from_slice(&s.gyro);
             self.acc.extend_from_slice(&s.acc);
         }
@@ -76,9 +79,106 @@ impl Imu {
         let d = PyDict::new(py);
         let n = self.t_ns.len();
         d.set_item("t_ns", self.t_ns.into_pyarray(py))?;
+        d.set_item("host_ns", self.host_ns.into_pyarray(py))?;
         d.set_item("gyro", self.gyro.into_pyarray(py).reshape([n, 3])?)?;
         d.set_item("acc", self.acc.into_pyarray(py).reshape([n, 3])?)?;
         Ok(d)
+    }
+}
+
+/// SBG IMU_SHORT and EKF_QUAT samples: rigd taps every sbgECom frame as a kind-4 record (the whole frame: sync, id,
+/// class, len, payload, crc, etx), stamped with the unwrapped device time in `sensor_ts_ns`.
+#[derive(Default)]
+struct Sbg {
+    imu_t: Vec<u64>,
+    imu_host: Vec<u64>,
+    gyro: Vec<f32>, // rad/s
+    acc: Vec<f32>,  // m/s^2
+    temp: Vec<f32>, // deg C
+    q_t: Vec<u64>,
+    q_host: Vec<u64>,
+    q: Vec<f32>,     // w x y z, body (x fwd, y right, z down) -> NED
+    q_std: Vec<f32>, // roll, pitch, yaw 1-sigma, rad
+}
+
+impl Sbg {
+    fn push(&mut self, h: &RecHeader, frame: &[u8]) {
+        let Some(len) = frame.get(4..6).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize) else { return };
+        let Some(body) = frame.get(6..6 + len) else { return };
+        match sbg::decode(frame[3], frame[2], body) {
+            Some(Log::ImuShort(m)) => {
+                self.imu_t.push(h.sensor_ts_ns);
+                self.imu_host.push(h.host_rx_ns);
+                self.gyro.extend(m.gyro.map(|v| v as f32));
+                self.acc.extend(m.accel.map(|v| v as f32));
+                self.temp.push(m.temp_c);
+            }
+            Some(Log::EkfQuat(m)) => {
+                self.q_t.push(h.sensor_ts_ns);
+                self.q_host.push(h.host_rx_ns);
+                self.q.extend(m.q);
+                self.q_std.extend([m.roll_std, m.pitch_std, m.yaw_std]);
+            }
+            _ => {}
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.imu_t.is_empty() && self.q_t.is_empty()
+    }
+
+    /// Appends `o`, then keeps only the newest `cap` samples of each kind.
+    fn extend(&mut self, o: Sbg, cap: usize) {
+        self.imu_t.extend(o.imu_t);
+        self.imu_host.extend(o.imu_host);
+        self.gyro.extend(o.gyro);
+        self.acc.extend(o.acc);
+        self.temp.extend(o.temp);
+        self.q_t.extend(o.q_t);
+        self.q_host.extend(o.q_host);
+        self.q.extend(o.q);
+        self.q_std.extend(o.q_std);
+        let k = self.imu_t.len().saturating_sub(cap);
+        if k > 0 {
+            self.imu_t.drain(..k);
+            self.imu_host.drain(..k);
+            self.gyro.drain(..3 * k);
+            self.acc.drain(..3 * k);
+            self.temp.drain(..k);
+        }
+        let k = self.q_t.len().saturating_sub(cap);
+        if k > 0 {
+            self.q_t.drain(..k);
+            self.q_host.drain(..k);
+            self.q.drain(..4 * k);
+            self.q_std.drain(..3 * k);
+        }
+    }
+
+    /// `{"stream": "sbg_imu", t_ns, host_ns, gyro, acc, temp_c}` and `{"stream": "sbg_quat", t_ns, host_ns, q, std}`,
+    /// each only when it has samples.
+    fn append_dicts(self, py: Python<'_>, out: &Bound<'_, PyList>) -> PyResult<()> {
+        let (n, m) = (self.imu_t.len(), self.q_t.len());
+        if n > 0 {
+            let d = PyDict::new(py);
+            d.set_item("stream", "sbg_imu")?;
+            d.set_item("t_ns", self.imu_t.into_pyarray(py))?;
+            d.set_item("host_ns", self.imu_host.into_pyarray(py))?;
+            d.set_item("gyro", self.gyro.into_pyarray(py).reshape([n, 3])?)?;
+            d.set_item("acc", self.acc.into_pyarray(py).reshape([n, 3])?)?;
+            d.set_item("temp_c", self.temp.into_pyarray(py))?;
+            out.append(d)?;
+        }
+        if m > 0 {
+            let d = PyDict::new(py);
+            d.set_item("stream", "sbg_quat")?;
+            d.set_item("t_ns", self.q_t.into_pyarray(py))?;
+            d.set_item("host_ns", self.q_host.into_pyarray(py))?;
+            d.set_item("q", self.q.into_pyarray(py).reshape([m, 4])?)?;
+            d.set_item("std", self.q_std.into_pyarray(py).reshape([m, 3])?)?;
+            out.append(d)?;
+        }
+        Ok(())
     }
 }
 
@@ -162,7 +262,7 @@ impl Session {
             let Some((h, pay)) = r.read_at(off) else { break };
             off += (HDR + pay.len()) as u64;
             if h.kind == KIND_LIVOX_IMU && (t0..t1).contains(&h.sensor_ts_ns) {
-                out.push(pay);
+                out.push(pay, h.host_rx_ns);
             }
         }
         out
@@ -265,6 +365,7 @@ struct Acc {
 struct Fed {
     frames: Vec<(usize, Acc)>,
     imu: Imu,
+    sbg: Sbg,
     records: u64,
     err: Option<&'static str>,
 }
@@ -309,7 +410,9 @@ impl Assembler {
             off += HDR + len as usize;
             fed.records += 1;
             if h.kind == KIND_LIVOX_IMU {
-                fed.imu.push(pay);
+                fed.imu.push(pay, h.host_rx_ns);
+            } else if h.kind == KIND_SBG {
+                fed.sbg.push(&h, pay);
             } else if let Some(f) = self.record(&h, pay) {
                 fed.frames.push(f);
             }
@@ -374,7 +477,8 @@ impl LiveAssembler {
     }
 
     /// Feeds one datagram. Returns completed frames (`stream`, `start_ns` plus the `read_frame`
-    /// keys) and, for IMU, one `{"stream": "livox_imu", "t_ns", "gyro", "acc"}` per datagram. A
+    /// keys) and, for IMU, one `{"stream": "livox_imu", "t_ns", "host_ns", "gyro", "acc"}` per datagram, then the SBG's
+    /// `sbg_imu` / `sbg_quat` dicts (see `Sbg::append_dicts`). A
     /// datagram whose first record is malformed raises ValueError; a malformed tail is dropped.
     fn push<'py>(&mut self, py: Python<'py>, datagram: &[u8]) -> PyResult<Bound<'py, PyList>> {
         let fed = py.detach(|| self.0.feed(datagram));
@@ -388,6 +492,7 @@ impl LiveAssembler {
         if !fed.imu.t_ns.is_empty() {
             out.append(imu_dict(py, fed.imu)?)?;
         }
+        fed.sbg.append_dicts(py, &out)?;
         Ok(out)
     }
 }
@@ -398,12 +503,13 @@ const TAP_KEEP: usize = 3;
 const IMU_RING: usize = 16_384;
 const RCVBUF: usize = 8 << 20;
 
-type ImuSample = (u64, [f32; 3], [f32; 3]);
+type ImuSample = (u64, u64, [f32; 3], [f32; 3]);
 
 #[derive(Default)]
 struct Out {
     frames: [VecDeque<Acc>; 2],
     imu: VecDeque<ImuSample>,
+    sbg: Sbg,
 }
 
 #[derive(Default)]
@@ -447,7 +553,7 @@ fn drain(sock: UnixDatagram, sh: Arc<TapShared>) {
         if fed.err.is_some() {
             c.recv_errors.fetch_add(1, Relaxed);
         }
-        if fed.frames.is_empty() && fed.imu.t_ns.is_empty() {
+        if fed.frames.is_empty() && fed.imu.t_ns.is_empty() && fed.sbg.is_empty() {
             continue;
         }
         let mut o = lock(&sh.out);
@@ -463,8 +569,9 @@ fn drain(sock: UnixDatagram, sh: Arc<TapShared>) {
             if o.imu.len() == IMU_RING {
                 o.imu.pop_front();
             }
-            o.imu.push_back((t, fed.imu.gyro[3 * i..3 * i + 3].try_into().unwrap(), fed.imu.acc[3 * i..3 * i + 3].try_into().unwrap()));
+            o.imu.push_back((t, fed.imu.host_ns[i], fed.imu.gyro[3 * i..3 * i + 3].try_into().unwrap(), fed.imu.acc[3 * i..3 * i + 3].try_into().unwrap()));
         }
+        o.sbg.extend(fed.sbg, IMU_RING);
     }
 }
 
@@ -523,11 +630,12 @@ impl TapReader {
 
     /// Completed frames since the last call (oldest first, at most 3 per stream: `stream`,
     /// `start_ns` plus the `read_frame` keys), then one IMU dict (`stream` "livox_imu", `t_ns`,
-    /// `gyro`, `acc`) if any samples arrived.
+    /// `host_ns`, `gyro`, `acc`) if any samples arrived, then `sbg_imu` / `sbg_quat` if any arrived (newest
+    /// 16384 of each kept between polls).
     fn poll<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        let (frames, samples) = py.detach(|| {
+        let (frames, samples, sbg) = py.detach(|| {
             let mut o = lock(&self.sh.out);
-            (std::mem::take(&mut o.frames), std::mem::take(&mut o.imu))
+            (std::mem::take(&mut o.frames), std::mem::take(&mut o.imu), std::mem::take(&mut o.sbg))
         });
         let out = PyList::empty(py);
         for (slot, q) in frames.into_iter().enumerate() {
@@ -537,13 +645,15 @@ impl TapReader {
         }
         if !samples.is_empty() {
             let mut imu = Imu::default();
-            for (t, g, a) in samples {
+            for (t, host, g, a) in samples {
                 imu.t_ns.push(t);
+                imu.host_ns.push(host);
                 imu.gyro.extend_from_slice(&g);
                 imu.acc.extend_from_slice(&a);
             }
             out.append(imu_dict(py, imu)?)?;
         }
+        sbg.append_dicts(py, &out)?;
         Ok(out)
     }
 
