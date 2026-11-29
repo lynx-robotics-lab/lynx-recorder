@@ -218,10 +218,14 @@ class QualityPanel(QWidget):
             if prev and prev.get('sbg') and dt > 0:
                 vals['drops'] = max(0, err(s) - err(prev['sbg'])) / dt
         self._show('sbg', SBG_METRICS, vals, now)
-        e = (s or {}).get('ekf')
+        self._sbg_marker(mk, (s or {}).get('ekf'), s)
+
+    @staticmethod
+    def _sbg_marker(mk, e, s):
+        """Marker from EKF Euler angles `e` (rad, NED; rigd's `sbg.ekf` or the tap's quaternion) and rigd's `sbg` status `s`."""
         if not e or any(e.get(k) is None for k in ('roll', 'pitch', 'yaw')):
             return mk.set_quat(None)
-        valid = bool(e.get('heading_valid', s.get('heading_referenced')))
+        valid = bool(e.get('heading_valid', (s or {}).get('heading_referenced')))
         mk.yaw_referenced = valid
         mk.set_quat(quat_from_euler(e['roll'], e['pitch'], -e['yaw']))
         std = e.get('yaw_std')
@@ -233,14 +237,26 @@ class QualityPanel(QWidget):
 
     def on_imu(self, imu):
         """The tap's Livox IMU window ({'t_ns', 'acc' in g, ...}) or None: the marker shows the tilt of the newest samples."""
-        mk = self.markers['livox']
-        if imu is None or not len(imu['t_ns']):
-            self.livox_yaw.reset()
-            return mk.set_quat(None)
-        t = np.asarray(imu['t_ns']).astype(np.int64)
-        a = np.asarray(imu['acc'], float)[t >= t[-1] - int(TILT_S * 1e9)].mean(0)
-        yaw = self.livox_yaw.update(t, imu['gyro'], imu['acc'])
-        mk.set_yaw(yaw_text('REL', -math.degrees(yaw)), f'Livox Mid-360: accelerometer tilt. Yaw is the gyro integrated about the vertical '
-                   f'since the preview started, drifts, no heading. {YAW_NOTE}')
-        if np.linalg.norm(a) >= MIN_G:
-            mk.set_quat(quat_from_euler(*tilt_from_accel(a), yaw))
+        livox_marker(self.markers['livox'], imu, self.livox_yaw)
+
+
+def sbg_euler(q_ned, std=None):
+    """`sbg.ekf`-style Euler dict (roll, pitch, yaw in rad, NED, yaw_std) from an EKF_QUAT quaternion (w, x, y, z)."""
+    R = quat_to_R(q_ned)
+    roll, pitch, yaw = math.atan2(R[2, 1], R[2, 2]), -math.asin(max(-1.0, min(1.0, R[2, 0]))), math.atan2(R[1, 0], R[0, 0])
+    return {'roll': roll, 'pitch': pitch, 'yaw': yaw, 'yaw_std': None if std is None else float(std[2])}
+
+
+def livox_marker(mk, imu, rel):
+    """Marker for the Livox: accelerometer tilt of the newest samples of `imu` ({'t_ns', 'gyro', 'acc' in g}) and the
+    relative yaw integrated by `rel` (a RelYaw), or greyed when there is none."""
+    if imu is None or not len(imu['t_ns']):
+        rel.reset()
+        return mk.set_quat(None)
+    t = np.asarray(imu['t_ns']).astype(np.int64)
+    a = np.asarray(imu['acc'], float)[t >= t[-1] - int(TILT_S * 1e9)].mean(0)
+    yaw = rel.update(t, imu['gyro'], imu['acc'])
+    mk.set_yaw(yaw_text('REL', -math.degrees(yaw)), f'Livox Mid-360: accelerometer tilt. Yaw is the gyro integrated about the vertical '
+               f'since the preview started, drifts, no heading. {YAW_NOTE}')
+    if np.linalg.norm(a) >= MIN_G:
+        mk.set_quat(quat_from_euler(*tilt_from_accel(a), yaw))

@@ -133,14 +133,13 @@ class RelYaw:
 
 class OrientationMarker(QWidget):
     """Body box and axes on the left; label, roll and pitch on the right; the yaw line (`set_yaw`) under both.
-    `set_quat(None)` greys it out."""
+    `set_quat(None)` greys it out. `box` is the side of the square the box and axes are drawn in."""
 
-    BOX = 86  # the box and axes are drawn in a square of this size
-
-    def __init__(self, label, yaw_referenced=True, parent=None):
+    def __init__(self, label, yaw_referenced=True, parent=None, box=86):
         super().__init__(parent)
         self.label, self.yaw_referenced, self.q, self.yaw_line = label, yaw_referenced, None, None
-        self.setFixedSize(164, self.BOX + 6)
+        self.BOX = box
+        self.setFixedSize(box + 78, box + 6)
 
     def set_quat(self, q):
         self.q = None if q is None else tuple(q)

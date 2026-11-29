@@ -1,25 +1,33 @@
-"""Live & Record screen (docs/ui-spec/preview2.py page_live): live viewport and IMU strip on the left; sensor cards and the
-recording panel on the right. All numbers come from rigd's status or from frames the tap actually delivered."""
+"""Live & Record screen (docs/ui-spec/preview2.py page_live): the viewers on the left, sensor cards, the recording panel and
+data quality on the right. All numbers come from rigd's status or from frames the tap actually delivered.
+
+Viewers (design.md section 13, Live viewers): LIDAR + CAMERAS (the point viewport and a camera strip in a splitter, the
+IMU strip under them), CAMERAS (`cameras.py`) and IMU (`imu.py`)."""
 import glob
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import QSize
+from PySide6.QtCore import QEvent, QSize
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QCheckBox, QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton, QScrollArea, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (QCheckBox, QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton, QScrollArea, QSplitter,
+                               QStackedWidget, QVBoxLayout, QWidget)
 
 from .. import calibration
+from ..calib.camlidar_flow import saved_T
+from ..calib.engine import to_T
 from ..icons import icon
 from ..replay.imu_strip import ImuStrip
 from ..replay.player import HESAI
 from ..replay.screen import timecode
 from ..theme import T
 from ..viewport import VERTEX, PointViewport
-from ..widgets import ElidedLabel, H, L, V, div, panel
+from ..widgets import ElidedLabel, H, L, V, div, panel, toggles
 from ..settings import zed_streams
-from .camera import CameraView
+from .camera import CameraStrip
+from .cameras import CamerasWorkspace
+from .imu import ImuWorkspace
 from .quality import QualityPanel
 from .rigd_client import safe_name
 from .tap import IMU_WINDOW_NS
@@ -29,6 +37,19 @@ STALE_STATUS_S = 3.0  # a status older than this is not "now": the gap is measur
 STREAM_ROWS = (('hesai', 'Hesai points'), ('livox_points', 'Livox points'), ('livox_imu', 'Livox IMU'), ('sbg', 'SBG Ellipse-D'))
 USB_SERIAL = '/sys/bus/usb-serial/devices'  # rigd looks for the SBG on these ttyUSB ports
 UNSYNCED_WARNING = 'Lidars are not synced yet; timestamps will be marked unsynced'
+VIEWERS = ('LIDAR + CAMERAS', 'CAMERAS', 'IMU')
+STRIP = {'right': 360, 'bottom': 240}  # default strip size (px) beside / under the lidar view
+MAX_PROJECTED = 80_000
+
+
+def lidar_in_livox(layers, ext):
+    """The tap's points in the Livox frame (what T_cam_lidar maps from): with an extrinsic every layer is in the Hesai frame,
+    so it is undone; without one only the Livox layer (raw) is."""
+    if ext is None:
+        return next((np.asarray(xyz) for n, xyz, _, _ in layers if n == 'liv'), np.empty((0, 3), np.float32))
+    pts = np.concatenate([xyz for _, xyz, _, _ in layers]) if layers else np.empty((0, 3), np.float32)
+    T = np.linalg.inv(to_T(ext))
+    return pts @ T[:3, :3].T + T[:3, 3]
 
 
 # ---------------------------------------------------------------- pure helpers (tested directly)
@@ -154,22 +175,35 @@ class LiveScreen(QWidget):
         self.view.styleChanged.connect(lambda st: setattr(self.tap, 'style', st))  # the tap's worker packs the next frames with it
         self.tap.extrinsic = calibration.load_latest()
 
+        self.zed_boxes, self.zed_shown = {}, None
+        self.strip = CameraStrip()  # one live image per enabled ZED, beside (or under) the point cloud
+        self.strip.projectionChanged.connect(self.project)
+        split = self.settings.live_split
+        self.orient = split.get('orient') if split.get('orient') in STRIP else 'right'
+        self.strip_btns = toggles(['RIGHT', 'BOTTOM'], list(STRIP).index(self.orient), lambda i: self.set_orient(list(STRIP)[i]))
+        self.strip_box = QWidget()
+        self.strip_box.setLayout(V(H(L('CAMERAS', 'meta'), None, self.strip_btns, margins=(8, 0, 0, 0)), self.strip, spacing=4,
+                                   margins=(0, 0, 0, 0)))
+        self.split = QSplitter(Qt.Horizontal if self.orient == 'right' else Qt.Vertical)
+        self.split.setChildrenCollapsible(False)
+        self.split.setHandleWidth(5)
+        self.split.addWidget(self.view)
+        self.split.addWidget(self.strip_box)
+        self.split.setStretchFactor(0, 1)
+        self.strip.set_orient(self.orient)
+        self.split.splitterMoved.connect(self.save_split)
+        lidar = QWidget()
+        lidar.setLayout(V(self.split, self.imu, spacing=1, margins=(18, 6, 18, 18)))
+        self.cams_ws, self.imu_ws = CamerasWorkspace(self.settings), ImuWorkspace(self.settings)
+        self.pages = QStackedWidget()
+        for w in (lidar, self.cams_ws, self.imu_ws):
+            self.pages.addWidget(w)
+        self.pages.setCurrentIndex(self.settings.live_viewer)
+        self.viewers = toggles(list(VIEWERS), self.settings.live_viewer, self.set_viewer)
         left = QWidget()
-        lv = QVBoxLayout(left)
-        lv.setContentsMargins(18, 18, 18, 18)
-        lv.setSpacing(1)
-        top = QHBoxLayout()
-        top.setSpacing(1)
-        top.addWidget(self.view, 1)
-        self.cams = QWidget()  # one live image per enabled ZED, beside the point cloud
-        self.cams.setFixedWidth(340)
-        self.cams_lay = QVBoxLayout(self.cams)
-        self.cams_lay.setContentsMargins(0, 0, 0, 0)
-        self.cams_lay.setSpacing(1)
-        self.cam_views, self.zed_boxes, self.zed_shown = {}, {}, None
-        top.addWidget(self.cams)
-        lv.addLayout(top, 1)
-        lv.addWidget(self.imu)
+        left.setLayout(V(H(self.viewers, margins=(18, 12, 18, 0)), self.pages, spacing=6, margins=(0, 0, 0, 0)))
+        self.split_sized = False
+        self.split.installEventFilter(self)
         h = QHBoxLayout(self)
         h.setContentsMargins(0, 0, 0, 0)
         h.setSpacing(0)
@@ -195,36 +229,75 @@ class LiveScreen(QWidget):
         self.sync_cameras()  # cameras are configured on the Devices screen
         super().showEvent(e)
 
+    def eventFilter(self, obj, e):
+        """The saved divider goes on once the splitter is shown with its real size (on a hidden page Qt would rescale it)."""
+        if obj is self.split and e.type() in (QEvent.Resize, QEvent.Show) and not self.split_sized and self.split.isVisible():
+            self.split_sized = True
+            sizes = self.settings.live_split.get('sizes')
+            ok = isinstance(sizes, list) and len(sizes) == 2 and all(isinstance(x, int) and x > 0 for x in sizes)
+            self.default_split(sizes[1] if ok else None)
+        return False
+
+    # ---------------------------------------------------------------- viewers
+    def set_viewer(self, i):
+        self.pages.setCurrentIndex(i)
+        self.settings.live_viewer = i
+
+    def default_split(self, strip=None):
+        """The strip `strip` px wide (high), default STRIP; the lidar view takes the rest, and later any resize."""
+        total = sum(self.split.sizes()) or (self.split.width() if self.orient == 'right' else self.split.height())
+        strip = strip or STRIP[self.orient]
+        self.split.setSizes([max(1, total - strip), strip])
+
+    def set_orient(self, orient):
+        """Camera strip to the right of the lidar view or under it; the divider goes back to its default."""
+        self.orient = orient
+        self.split.setOrientation(Qt.Horizontal if orient == 'right' else Qt.Vertical)
+        self.strip.set_orient(orient)
+        self.default_split()
+        self.save_split()
+
+    def save_split(self, *_):
+        self.settings.live_split = {'orient': self.orient, 'sizes': self.split.sizes()}
+
+    def project(self):
+        """PROJECT LIDAR toggled: the newest points go on at the next frame; tiles toggled off stop now."""
+        on = set(self.strip.projected())
+        for s, v in self.strip.tiles.items():
+            if s not in on:
+                v.set_projection(None, None)
+
     def sync_cameras(self):
         """Stream boxes and image views for the enabled cameras in the settings (rebuilt only when that set changes)."""
         cams = [c for c in self.settings.cameras if c['enabled']]
-        shown = tuple((c['serial'], c['resolution'], c['fps']) for c in cams)
+        self.strip.T = {c['serial']: saved_T(c['serial']) for c in cams}  # re-read on every show: a new calibration applies
+        shown = tuple((c['serial'], c['resolution'], c['fps'], self.strip.T[c['serial']] is not None) for c in cams)
         if shown == self.zed_shown:
             return
         self.zed_shown = shown
-        for lay in (self.zed_rows, self.cams_lay):
-            while lay.count():
-                it = lay.takeAt(0)
-                sub = it.layout()
-                for w in [it.widget()] + ([sub.itemAt(i).widget() for i in range(sub.count())] if sub else []):
-                    if w:
-                        w.setParent(None)
-                        w.deleteLater()
-        self.zed_boxes, self.cam_views = {}, {}
+        lay = self.zed_rows
+        while lay.count():
+            it = lay.takeAt(0)
+            sub = it.layout()
+            for w in [it.widget()] + ([sub.itemAt(i).widget() for i in range(sub.count())] if sub else []):
+                if w:
+                    w.setParent(None)
+                    w.deleteLater()
+        self.zed_boxes = {}
         selected = set(self.settings.streams)
         for c in cams:
             box = self.zed_boxes[c['serial']] = QCheckBox(f"ZED 2i {c['serial']}")
             box.setChecked(bool(set(zed_streams(c['serial'])) & selected))
             box.toggled.connect(self.streams_changed)
             self.zed_rows.addLayout(H(box, None, L(f"{c['resolution']} @ {c['fps']} FPS", 'meta')))
-            self.cam_views[c['serial']] = v = CameraView(c['serial'])
-            self.cams_lay.addWidget(v)
         if not cams:
             box = QCheckBox('ZED 2i')
             box.setEnabled(False)
             self.zed_rows.addLayout(H(box, None, L('CONFIGURE IN DEVICES', 'meta')))
-        self.cams_lay.addStretch(1)
-        self.cams.setVisible(bool(cams))
+        self.strip.set_cameras([c['serial'] for c in cams])
+        self.strip_box.setVisible(bool(cams))
+        self.cams_ws.sync(cams)
+        self.imu_ws.sync(cams)
 
     # ---------------------------------------------------------------- layout
     def right(self):
@@ -368,8 +441,10 @@ class LiveScreen(QWidget):
         for b in list(self.stream_boxes.values()) + list(self.zed_boxes.values()):
             b.setEnabled(not rec and not busy)
         zed = raw.get('zed') or {} if run else {}
-        for serial, view in self.cam_views.items():
+        for serial, view in self.strip.tiles.items():
             view.set_status(zed.get(str(serial)))
+        self.cams_ws.on_status(zed)
+        self.imu_ws.on_status(raw if run else {})
         sbg = sbg_detected(raw)
         self.stream_boxes['sbg'].setEnabled(not rec and not busy and sbg)
         self.sbg_note.setText('' if sbg else 'NO USB SERIAL PORT')
@@ -468,6 +543,14 @@ class LiveScreen(QWidget):
             self.layers_uncal = f['uncalibrated']
         self.imu.set_data(f['imu'], f['imu_t'])
         self.quality.on_imu(f['imu'])
+        self.imu_ws.on_frame(f)
+        on = self.strip.projected()
+        if on and f['layers'] is not None:
+            pts = lidar_in_livox(f['layers'], self.tap.extrinsic)
+            if len(pts) > MAX_PROJECTED:
+                pts = pts[:: len(pts) // MAX_PROJECTED + 1]
+            for s in on:
+                self.strip.tiles[s].set_projection(pts, self.strip.T[s])
         hz = f['hz']
         if self.v['state'] == 'running':
             self.h_hz.setText(f"{hz['hes']:.1f}")

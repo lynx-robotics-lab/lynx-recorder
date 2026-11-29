@@ -143,14 +143,18 @@ class Settings:
     def rigd_path(self, v):
         self._set('rigd_path', str(v))
 
-    @property
-    def point_style(self):
-        """The shared point display style (pointstyle.PointStyle.to_dict) as saved, {} when none or unreadable."""
+    def _json(self, key):
+        """A dict saved as JSON under `key`, {} when none or unreadable."""
         try:
-            d = json.loads(str(self.q.value('points/style', '')))
+            d = json.loads(str(self.q.value(key, '')))
         except ValueError:
             return {}
         return d if isinstance(d, dict) else {}
+
+    @property
+    def point_style(self):
+        """The shared point display style (pointstyle.PointStyle.to_dict) as saved, {} when none or unreadable."""
+        return self._json('points/style')
 
     @point_style.setter
     def point_style(self, d):
@@ -159,11 +163,7 @@ class Settings:
     @property
     def board(self):
         """The ChArUco board spec (calib.board.BoardSpec as a dict) as saved, {} when none or unreadable."""
-        try:
-            d = json.loads(str(self.q.value('calib/board', '')))
-        except ValueError:
-            return {}
-        return d if isinstance(d, dict) else {}
+        return self._json('calib/board')
 
     @board.setter
     def board(self, d):
@@ -188,3 +188,34 @@ class Settings:
             self._sync()
         else:
             self._set(f'points/{mode}/{key}', hexc)
+
+    @property
+    def live_viewer(self):
+        """The Live tab's viewer: 0 lidar + cameras, 1 cameras, 2 IMU."""
+        try:
+            return min(2, max(0, int(self.q.value('live/viewer', 0))))
+        except (TypeError, ValueError):
+            return 0
+
+    @live_viewer.setter
+    def live_viewer(self, i):
+        self._set('live/viewer', int(i))
+
+    @property
+    def live_split(self):
+        """The lidar | camera strip divider: {'orient': 'right' or 'bottom', 'sizes': [lidar px, strip px]}, {} = defaults."""
+        return self._json('live/split')
+
+    @live_split.setter
+    def live_split(self, d):
+        self._set('live/split', json.dumps(d))
+
+    VIEW_MODES = ('image', 'depth', 'cloud', 'sbs')  # the Cameras viewer's per-camera modes; all but 'image' compute depth
+
+    def view_mode(self, serial):
+        """Camera `serial`'s Cameras-viewer mode, 'image' (no depth computed) until the user picks another."""
+        m = self._json('zed/view_modes').get(str(serial))
+        return m if m in self.VIEW_MODES else 'image'
+
+    def set_view_mode(self, serial, mode):
+        self._set('zed/view_modes', json.dumps({**self._json('zed/view_modes'), str(serial): mode}))

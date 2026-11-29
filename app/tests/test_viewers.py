@@ -1,0 +1,160 @@
+"""Live viewers: camera grid and strip layout, depth to points, the Cameras cell's depth switch (off by default), the
+splitter's saved state, and the IMU viewer's history and time-offset estimate."""
+import math
+import os
+
+import numpy as np
+import pytest
+
+from lynx_recorder.live import cameras as C
+from lynx_recorder.live import imu as I
+from lynx_recorder.live.camera import strip_rects
+from lynx_recorder.settings import Settings
+from lynx_recorder.zed import shm
+
+
+@pytest.mark.parametrize('n, shape', [(0, (0, 0)), (1, (1, 1)), (2, (1, 2)), (3, (2, 2)), (4, (2, 2)), (5, (2, 3)),
+                                      (6, (2, 3)), (7, (3, 3)), (9, (3, 3)), (10, (3, 4))])
+def test_grid_shape(n, shape):
+    assert C.grid_shape(n) == shape
+    r, c = shape
+    assert r * c >= n
+
+
+def test_strip_tiles_fit_and_keep_16_9():
+    for orient, W, H in (('right', 360, 900), ('bottom', 1200, 240)):
+        for n in (1, 2, 3, 4):
+            rects = strip_rects(n, W, H, orient)
+            assert len(rects) == n
+            for x, y, w, h in rects:
+                assert x >= 0 and y >= 0 and x + w <= W and y + h <= H and abs(w / h - 16 / 9) < 0.02
+    assert strip_rects(4, 360, 900, 'right')[0][2] == 360  # four 16:9 tiles of 360 px fit in 900 px
+    assert strip_rects(4, 360, 600, 'right')[0][3] < 150  # they shrink to fit
+
+
+def test_depth_points_of_a_plane():
+    K = np.array([[100.0, 0, 50], [0, 100.0, 40], [0, 0, 1]])
+    depth = np.full((80, 100), 2.0, np.float32)
+    depth[0, 0], depth[0, 1], depth[0, 2] = np.nan, np.inf, 0  # no depth there
+    bgr = np.zeros((80, 100, 3), np.uint8)
+    bgr[30, 60] = (10, 20, 30)
+    xyz, rgb = C.depth_points(depth, bgr, K)
+    assert len(xyz) == 80 * 100 - 3 and xyz.dtype == np.float32 and rgb.dtype == np.uint8
+    assert np.allclose(xyz[:, 0], 2.0)  # 2 m in front of the camera is x = 2 in the viewport (x forward, y left, z up)
+    i = 30 * 100 + 60 - 3  # pixel (u 60, v 30): 0.2 m right and 0.2 m up of the optical axis
+    assert np.allclose(xyz[i], (2.0, -0.2, 0.2)) and tuple(rgb[i]) == (30, 20, 10)  # BGR -> RGB
+    xyz, _ = C.depth_points(depth, bgr, K, max_points=1000)
+    assert 0 < len(xyz) <= 1000
+
+
+def test_depth_colour_scale_and_invalid_pixels():
+    d = np.linspace(1, 5, 100, dtype=np.float32).reshape(10, 10)
+    d[0, 0] = np.nan
+    lo, hi = C.depth_range(d)
+    assert 1 <= lo < 1.2 and 4.8 < hi <= 5
+    img = C.colorize(d, lo, hi)
+    assert img.shape == (10, 10, 3) and not img[0, 0].any() and img[5, 5].any()
+    assert C.depth_range(np.full((4, 4), np.nan)) == (0.3, 10.0)
+
+
+def test_view_mode_defaults_to_image_and_depth_follows_the_switch(qapp, xdg, tmp_path, monkeypatch):
+    """First run: every camera shows IMAGE and asks for no depth. A depth mode keeps the flag fresh, IMAGE removes it, and
+    the choice is saved per camera."""
+    monkeypatch.setattr(shm, 'depth_flag', lambda s: str(tmp_path / f'{s}.depth'))
+    s = Settings()
+    assert s.view_mode(1234) == 'image'
+    cam = {'serial': 1234, 'resolution': 'HD720', 'fps': 30, 'enabled': True}
+    ws = C.CamerasWorkspace(s)
+    ws.sync([cam])
+    cell = ws.cells[1234]
+    assert cell.mode == 'image' and cell.cloud is None
+    ws.on_status({'1234': {'state': 'running', 'fps': 30.0, 'dropped': 0, 'depth': 'off'}})
+    assert not os.path.exists(tmp_path / '1234.depth') and not shm.depth_wanted(1234)
+    cell.set_mode([m for m, _ in C.MODES].index('depth'))
+    assert shm.depth_wanted(1234) and Settings().view_mode(1234) == 'depth'
+    assert cell.depth.note == 'DEPTH OFF'  # lynx-zed has not switched yet
+    ws.on_status({'1234': {'state': 'running', 'depth': 'paused'}})
+    assert cell.depth.note == 'DEPTH PAUSED WHILE RECORDING'
+    cell.set_mode(0)
+    assert not os.path.exists(tmp_path / '1234.depth') and Settings().view_mode(1234) == 'image'
+    assert C.header_text(cam, {'state': 'running', 'fps': 29.97, 'dropped': 2, 'temperature_c': {'imu': 36.4}, 'link_mbps': 5000.0}) \
+        == 'HD720 @ 30  ·  30.0 FPS  ·  2 DROPPED  ·  36.4 °C  ·  USB 3'
+
+
+def test_split_and_viewer_are_saved_and_restored(qapp, xdg):
+    from PySide6.QtCore import Qt
+
+    from lynx_recorder.live.screen import LiveScreen
+    from lynx_recorder.main_window import MainWindow
+
+    s = Settings()
+    s.cameras = [{'serial': 4321, 'resolution': 'HD720', 'fps': 30, 'enabled': True}]
+    w = MainWindow(s)
+    w.resize(1400, 900)
+    w.show()
+    qapp.processEvents()
+    lv = w.findChildren(LiveScreen)[0]
+    assert lv.orient == 'right' and lv.split.orientation() == Qt.Horizontal and lv.strip_box.isVisible()
+    lv.set_orient('bottom')
+    lv.split.setSizes([400, 300])
+    lv.save_split()
+    lv.set_viewer(2)
+    saved = Settings().live_split
+    assert saved['orient'] == 'bottom' and saved['sizes'] == lv.split.sizes() and Settings().live_viewer == 2
+    w.close()
+    w2 = MainWindow(Settings())
+    w2.resize(1400, 900)
+    w2.show()
+    qapp.processEvents()
+    lv2 = w2.findChildren(LiveScreen)[0]
+    assert lv2.pages.currentIndex() == 2 and lv2.split.orientation() == Qt.Vertical
+    lv2.set_viewer(0)  # the divider goes on when the lidar page first shows
+    qapp.processEvents()
+    assert lv2.split.sizes() == saved['sizes']
+    w2.close()
+
+
+def smooth_gyro(t_s, seed=0):
+    """A rotating rig: a few sines per axis (rad/s)."""
+    rng = np.random.default_rng(seed)
+    f, ph = rng.uniform(0.2, 2.0, (3, 4)), rng.uniform(0, 6, (3, 4))
+    return np.stack([np.sin(2 * np.pi * f[k] * t_s[:, None] + ph[k]).sum(1) for k in range(3)], 1)
+
+
+def test_time_offset_estimate_finds_the_lag_and_asks_for_motion():
+    t = np.arange(0, 30, 1 / 200)
+    t0 = 1_800_000_000_000_000_000
+    ta = t0 + (t * 1e9).astype(np.int64)
+    a = smooth_gyro(t)
+    b = smooth_gyro(t - 0.025)  # b(t) = a(t - 25 ms): b runs late, its lag is -25 ms
+    still = np.random.default_rng(1).normal(0, 0.002, a.shape)
+    res = I.estimate_offsets({'livox': (ta, a), 'zed:1': (ta, b), 'sbg': (ta, still)}, 'livox')
+    lag, corr = res['zed:1']
+    assert abs(lag + 25) < 1 and corr > 0.9
+    assert res['sbg'].startswith('Move the rig')
+
+
+def test_host_times_map_a_device_clock_to_the_host():
+    rng = np.random.default_rng(2)
+    dev = np.arange(0, 10_000_000_000, 5_000_000, dtype=np.int64)  # 10 s at 200 Hz, device clock from boot
+    host = dev + 1_800_000_000_000_000_000 + rng.exponential(2e6, len(dev)).astype(np.int64) + 300_000
+    got = I.host_times({'t': dev, 'host': host})
+    assert np.abs(got - (dev + 1_800_000_000_000_000_000 + 300_000)).max() < 200_000
+    assert np.array_equal(I.host_times({'t': dev}), dev)  # a ZED stamps host time already
+
+
+def test_history_keeps_the_newest_window_and_restarts_with_the_clock():
+    h = I.History()
+    for k in range(80):  # 80 s at 10 Hz, in 1 s chunks
+        t = (k * 1_000_000_000 + np.arange(10) * 100_000_000).astype(np.int64)
+        h.add('livox', t=t, host=t, gyro=np.zeros((10, 3)), acc=np.zeros((10, 3)))
+    d = h.get('livox')
+    assert (d['t'][-1] - d['t'][0]) / 1e9 <= I.KEEP_S and len(h.get('livox', 10)['t']) == 101
+    h.add('livox', t=np.array([5]), host=np.array([5]), gyro=np.zeros((1, 3)), acc=np.zeros((1, 3)))
+    assert h.get('livox')['t'].tolist() == [5] and h.live('livox') and not h.live('sbg')
+    samples = [{'stream': 'sbg_imu', 't_ns': np.array([1, 2]), 'host_ns': np.array([3, 4]), 'gyro': np.zeros((2, 3)),
+                'acc': np.ones((2, 3)), 'temp_c': np.array([30.0, 30.5])},
+               {'stream': 'livox_imu', 't_ns': np.array([10]), 'host_ns': np.array([11]), 'gyro': np.zeros((1, 3)), 'acc': np.ones((1, 3))}]
+    h.add_tap(samples)
+    assert h.get('sbg')['temp'].shape == (2, 1) and math.isclose(h.get('livox')['acc'][-1, 0], I.G)  # Livox g -> m/s^2
+    assert I.altitude_m(1013.25) == 0 and 100 < I.altitude_m(1000) < 120

@@ -443,7 +443,7 @@ def test_zed_camera_on_the_record_screen(qapp, win):
     lv = live(win)
     lv.sync_cameras()
     box = lv.zed_boxes[serial]
-    assert not box.isChecked() and list(lv.cam_views) == [serial]
+    assert not box.isChecked() and list(lv.strip.tiles) == [serial] and list(lv.cams_ws.cells) == [serial]
     box.setChecked(True)
     assert f'zed_{serial}_imu' in win.settings.streams
     cmd = win.rigd.command('preview')

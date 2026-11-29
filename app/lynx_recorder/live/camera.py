@@ -1,9 +1,12 @@
-"""A ZED camera's live image on the Record screen: the left image lynx-zed publishes in shared memory (`zed/shm.py`), polled
-at ~15 Hz while visible, with rigd's view of the camera (fps, drops, state) drawn over it."""
-from PySide6.QtCore import QRectF, Qt, QTimer
+"""A ZED camera's live image: the left image lynx-zed publishes in shared memory (`zed/shm.py`), polled at ~15 Hz while
+visible, with rigd's view of the camera (fps, drops, state) drawn over it, and optionally the lidar points projected on it.
+`CameraStrip` is the Live tab's column (or row) of them beside the lidar view."""
+from PySide6.QtCore import QRect, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QImage, QPainter
-from PySide6.QtWidgets import QSizePolicy, QWidget
+from PySide6.QtWidgets import QPushButton, QSizePolicy, QWidget
 
+from ..calib.camlidar_flow import K_of
+from ..calib.camlidar_flow import overlay as project_points
 from ..fonts import MONO
 from ..theme import T
 from ..zed import shm
@@ -26,9 +29,12 @@ def overlay(serial, st):
 
 
 class CameraView(QWidget):
+    doubleClicked = Signal()
+
     def __init__(self, serial, parent=None):
         super().__init__(parent)
         self.serial, self.st, self.img, self.seq = serial, None, None, None
+        self.proj = None  # (lidar points (N,3) in the Livox frame, T_cam_lidar 4x4): drawn on the image, range-coloured
         self.setMinimumSize(200, 130)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         self.timer = QTimer(self, interval=POLL_MS, timeout=self.poll)
@@ -47,6 +53,13 @@ class CameraView(QWidget):
         self.timer.stop()
         super().hideEvent(e)
 
+    def mouseDoubleClickEvent(self, e):
+        self.doubleClicked.emit()
+
+    def set_projection(self, pts, T):
+        """Project `pts` (Livox frame) with `T` onto the next images; None stops."""
+        self.proj = None if pts is None else (pts, T)
+
     def set_status(self, st):
         """The camera's entry in rigd's `zed` status, or None."""
         self.st = st
@@ -64,6 +77,9 @@ class CameraView(QWidget):
         h, w, c = a.shape
         if c != 3:
             return
+        intr = self.st.get('intrinsics')
+        if self.proj is not None and intr:
+            a = project_points(a, self.proj[0], self.proj[1], K_of(intr, (w, h)), radius=1 if w < 800 else 2)
         self.img = QImage(a.data, w, h, w * 3, QImage.Format_BGR888).copy()  # copy: `a` is freed after this call
         self.update()
 
@@ -84,3 +100,80 @@ class CameraView(QWidget):
             p.setPen(QColor(T[col]))
             p.drawText(QRectF(9, y, r.width() + 4, 14), Qt.AlignLeft | Qt.AlignVCenter, text)
         p.end()
+
+
+class CameraStrip(QWidget):
+    """One tile per camera, stacked top to bottom ('right' of the lidar view) or left to right ('bottom'), each as large as
+    the strip allows at 16:9. Double-click a tile to give it the whole strip (again to restore). Each tile has a
+    PROJECT LIDAR toggle, enabled when calibration.json has that camera's T_cam_lidar."""
+    projectionChanged = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.orient, self.tiles, self.toggles, self.solo = 'right', {}, {}, None
+        self.T = {}  # serial -> T_cam_lidar (4x4) or None, set by the owner from calibration.json
+        self.setMinimumSize(160, 100)
+
+    def set_cameras(self, serials):
+        """Tiles for `serials` (in order); PROJECT LIDAR is enabled for those with a T_cam_lidar in `self.T`."""
+        for w in list(self.tiles.values()):
+            w.setParent(None)
+            w.deleteLater()
+        self.tiles, self.toggles, self.solo = {}, {}, None
+        for s in serials:
+            v = self.tiles[s] = CameraView(s, self)
+            v.doubleClicked.connect(lambda s=s: self.maximise(s))
+            b = self.toggles[s] = QPushButton('PROJECT LIDAR', v)
+            b.setObjectName('mt')
+            b.setCheckable(True)
+            cal = self.T.get(s) is not None
+            b.setEnabled(cal)
+            b.setToolTip('Overlay the lidar points on the image, coloured by range' if cal
+                         else 'Calibrate camera \u2194 lidar first (Calibrate tab)')
+            b.setStyleSheet(f"QPushButton#mt {{ background: rgba(0, 0, 0, 150); padding: 2px 6px; margin: 0; }}")
+            b.toggled.connect(self.projectionChanged)
+            b.adjustSize()
+            v.show()
+        self._layout()
+
+    def projected(self):
+        """Serials whose PROJECT LIDAR toggle is on."""
+        return [s for s, b in self.toggles.items() if b.isChecked()]
+
+    def set_orient(self, orient):
+        self.orient = orient
+        self._layout()
+
+    def maximise(self, serial):
+        self.solo = None if self.solo == serial else serial
+        self._layout()
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._layout()
+
+    def _layout(self):
+        shown = [s for s in self.tiles if self.solo in (None, s)]
+        for s, v in self.tiles.items():
+            v.setVisible(s in shown)
+        if not shown:
+            return
+        for (x, y, w, h), s in zip(strip_rects(len(shown), self.width(), self.height(), self.orient), shown):
+            v = self.tiles[s]
+            v.setGeometry(QRect(x, y, w, h))
+            b = self.toggles[s]
+            b.move(w - b.width() - 4, 4)
+
+
+def strip_rects(n, W, H, orient, gap=1):
+    """(x, y, w, h) of `n` 16:9 tiles: stacked down a W-wide column ('right') or along a H-tall row ('bottom'), each as large as
+    fits, centred in the other direction."""
+    if orient == 'right':
+        w = min(W, int((H - gap * (n - 1)) / n * 16 / 9)) if n else W
+        h = round(w * 9 / 16)
+        x = (W - w) // 2
+        return [(x, i * (h + gap), w, h) for i in range(n)]
+    h = min(H, int((W - gap * (n - 1)) / n * 9 / 16)) if n else H
+    w = round(h * 16 / 9)
+    y = (H - h) // 2
+    return [(i * (w + gap), y, w, h) for i in range(n)]
