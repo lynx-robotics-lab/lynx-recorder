@@ -130,7 +130,9 @@ impl ZedChild {
     }
 
     fn spawn(&mut self) {
-        let name = if self.spawns == 0 { self.spec.base() } else { format!("{}_r{}", self.spec.base(), self.spawns) };
+        // Record mode: the first stem with no files yet (a run that failed before writing leaves its name free).
+        let used = |n: &str| self.out.as_ref().is_some_and(|d| [".svo2", "_imu.rpk", "_frame.rpk"].iter().any(|f| d.join(format!("{n}{f}")).exists()));
+        let name = (0..).map(|i| if i == 0 { self.spec.base() } else { format!("{}_r{i}", self.spec.base()) }).find(|n| !used(n)).expect("unbounded");
         self.spawns += 1;
         let mut c = Command::new(&self.python);
         c.args(["-m", "lynx_recorder.zed.capture", "--serial", &self.spec.serial.to_string(), "--resolution", &self.spec.resolution])
@@ -167,7 +169,9 @@ impl ZedChild {
                 self.last_pid = Some(ch.id());
                 self.child = Some(ch);
                 self.started = Instant::now();
-                self.names.push(name);
+                if !self.names.contains(&name) {
+                    self.names.push(name);
+                }
             }
             Err(e) => self.exited(format!("cannot start {:?}: {e}", self.python)),
         }

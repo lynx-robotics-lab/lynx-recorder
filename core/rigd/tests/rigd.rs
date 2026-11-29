@@ -813,6 +813,11 @@ def st(state):
         json.dump({'serial': int(serial), 'state': state, 'pid': os.getpid(), 'updated_ns': time.time_ns(), 'fps': 30.0,
                    'argv': a, 'pythonpath': os.environ.get('PYTHONPATH'), 'imu_quat_xyzw': [0, 0, 0, 1], 'error': None}, f)
     os.replace(path + '.tmp', path)
+flag = os.environ.get('FAKE_ZED_FAIL_ONCE')
+if flag and not os.path.exists(flag):  # first run: fails before writing anything, like a camera not found
+    open(flag, 'w').close()
+    st('failed')
+    sys.exit(1)
 if '--record' in a:
     for suf in ('_imu.rpk', '_frame.rpk'):
         shutil.copy(os.path.join(os.environ['FAKE_ZED_SRC'], 'zed' + suf), os.path.join(out, name + suf))
@@ -976,4 +981,25 @@ fn zed_stream_names_are_checked() {
         assert_eq!(r.wait().code(), Some(1), "{bad:?}");
         assert!(r.stderr().contains("zed"), "{bad:?}");
     }
+}
+
+/// A run that failed before writing anything leaves the camera's plain file names to the restart.
+#[test]
+fn zed_restart_after_early_failure_keeps_base_name() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = FakeZed::new(tmp.path(), 99_000_004);
+    let root = tmp.path().join("root");
+    let flag = tmp.path().join("failed_once");
+    let mut args = vec!["record", "--root", root.to_str().unwrap(), "--name", "t", "--duration", "4"].iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    args.extend(fake.args());
+    let mut env = fake.env().to_vec();
+    env.push(("FAKE_ZED_FAIL_ONCE", flag.to_str().unwrap()));
+    let mut r = Rigd::spawn_env(tmp.path(), &args.iter().map(String::as_str).collect::<Vec<_>>(), &env);
+    assert_eq!(r.wait().code(), Some(0), "stderr: {}", r.stderr());
+    assert!(flag.exists());
+    let s = SessionReader::open(&session_dir(&root)).unwrap();
+    let m = s.session().sensors.iter().find(|m| m.id == "zed_99000004").unwrap();
+    assert_eq!(m.streams, ["zed_99000004_imu", "zed_99000004_frame"]);
+    assert_eq!(m.settings["svo2"], "zed_99000004.svo2");
+    assert_eq!(m.settings["final_status"]["restarts"], 1);
 }

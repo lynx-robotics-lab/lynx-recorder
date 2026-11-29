@@ -20,6 +20,7 @@ from ..system import usb
 from ..theme import T
 from ..widgets import H, L, V, panel
 from ..zed import probe
+from ..zed.capture import zed_video_in_use
 
 NOTE = 'Livox install attitude is reset to zero on connect; mounting offsets live in calibration.'
 APPLY = 'Changed addresses apply the next time rigd starts.'
@@ -109,7 +110,8 @@ def scan_cameras():
         out['usb'] = usb.scan()
         py = probe.find_python()
         out['sdk'] = py is not None
-        out['cameras'] = (probe.list_cameras(py) or []) if py else []
+        # The SDK's device list makes an open camera drop frames (2 per scan, measured): not while one streams.
+        out['cameras'] = (probe.list_cameras(py) or []) if py and not zed_video_in_use() else []
     except Exception as e:  # noqa: BLE001 - shown on the tile, the rest of the app keeps working
         out['error'] = f'{type(e).__name__}: {e}'
     return out
