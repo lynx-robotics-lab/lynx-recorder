@@ -78,7 +78,8 @@ def test_view_mode_defaults_to_image_and_depth_follows_the_switch(qapp, xdg, tmp
     cell.set_mode(0)
     assert not os.path.exists(tmp_path / '1234.depth') and Settings().view_mode(1234) == 'image'
     assert C.header_text(cam, {'state': 'running', 'fps': 29.97, 'dropped': 2, 'temperature_c': {'imu': 36.4}, 'link_mbps': 5000.0}) \
-        == 'HD720 @ 30  ·  30.0 FPS  ·  2 DROPPED  ·  36.4 °C  ·  USB 3'
+        == '30.0 FPS  ·  2 DROPPED  ·  36.4 °C  ·  USB 3  ·  HD720 @ 30'
+    assert C.header_text(cam, None) == 'NOT RUNNING  ·  HD720 @ 30'
 
 
 def test_split_and_viewer_are_saved_and_restored(qapp, xdg):
@@ -158,3 +159,11 @@ def test_history_keeps_the_newest_window_and_restarts_with_the_clock():
     h.add_tap(samples)
     assert h.get('sbg')['temp'].shape == (2, 1) and math.isclose(h.get('livox')['acc'][-1, 0], I.G)  # Livox g -> m/s^2
     assert I.altitude_m(1013.25) == 0 and 100 < I.altitude_m(1000) < 120
+
+
+def test_compare_traces_break_at_gaps():
+    t = np.concatenate([np.arange(0, 1, 0.01), np.arange(2, 3, 0.01)])
+    g = I.on_grid(np.arange(-0.5, 3.5, 0.005), t, np.ones_like(t))
+    grid = np.arange(-0.5, 3.5, 0.005)
+    assert np.isnan(g[(grid > 1.05) & (grid < 1.95)]).all() and np.isnan(g[grid < 0]).all() and np.isnan(g[grid > 3]).all()
+    assert (g[(grid > 0.1) & (grid < 0.9)] == 1).all() and (g[(grid > 2.1) & (grid < 2.9)] == 1).all()

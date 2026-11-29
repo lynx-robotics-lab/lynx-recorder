@@ -87,18 +87,21 @@ class CameraView(QWidget):
         p = QPainter(self)
         p.fillRect(self.rect(), QColor(T['void']))
         W, H = self.width(), self.height()
+        s = min(W / 16, H / 9)  # the image's place (16:9 until one arrives): the overlay lines sit on its corners
+        box = QRectF((W - 16 * s) / 2, (H - 9 * s) / 2, 16 * s, 9 * s)
         if self.img is not None:
             s = min(W / self.img.width(), H / self.img.height())
             w, h = self.img.width() * s, self.img.height() * s
+            box = QRectF((W - w) / 2, (H - h) / 2, w, h)
             p.setRenderHint(QPainter.SmoothPixmapTransform)
-            p.drawImage(QRectF((W - w) / 2, (H - h) / 2, w, h), self.img)
+            p.drawImage(box, self.img)
         top, bottom, live = overlay(self.serial, self.st)
         p.setFont(QFont(MONO, 8))
-        for y, text, col in ((4, top, 'fg2'), (H - 18, bottom, 'acc_ink' if live else 'warn' if self.st else 'fg3')):
+        for y, text, col in ((box.top() + 4, top, 'fg2'), (box.bottom() - 18, bottom, 'acc_ink' if live else 'warn' if self.st else 'fg3')):
             r = p.fontMetrics().boundingRect(text)
-            p.fillRect(QRectF(4, y, r.width() + 10, 14), QColor(0, 0, 0, 150))
+            p.fillRect(QRectF(box.left() + 4, y, r.width() + 10, 14), QColor(0, 0, 0, 150))
             p.setPen(QColor(T[col]))
-            p.drawText(QRectF(9, y, r.width() + 4, 14), Qt.AlignLeft | Qt.AlignVCenter, text)
+            p.drawText(QRectF(box.left() + 9, y, r.width() + 4, 14), Qt.AlignLeft | Qt.AlignVCenter, text)
         p.end()
 
 
@@ -130,7 +133,7 @@ class CameraStrip(QWidget):
             b.setEnabled(cal)
             b.setToolTip('Overlay the lidar points on the image, coloured by range' if cal
                          else 'Calibrate camera \u2194 lidar first (Calibrate tab)')
-            b.setStyleSheet(f"QPushButton#mt {{ background: rgba(0, 0, 0, 150); padding: 2px 6px; margin: 0; }}")
+            b.setStyleSheet("QPushButton#mt { background: rgba(0, 0, 0, 150); padding: 2px 6px; margin: 0; }")
             b.toggled.connect(self.projectionChanged)
             b.adjustSize()
             v.show()

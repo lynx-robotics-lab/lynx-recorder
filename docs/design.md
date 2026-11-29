@@ -255,6 +255,20 @@ The existing `replay/imu_strip.py` and theme are reused.
 - **App.** The SBG tile shows `/dev/lynx-sbg (pinned to <serial>)` when pinned. When connected but not pinned it shows the hint "Not pinned: pin it so other serial devices are never probed" and a **Pin this device** button (helper `serial pin sbg <tty>`). rigd uses the stable name from its next start.
 - **Limit.** A multi-port adapter (FT2232, FT4232) exposes several ttys with one serial, so it cannot be pinned.
 
+**Live viewers** (decided 2026-11-29). The Live tab's main area has three viewers; the sensor, stream, record and quality column stays.
+- **Lidar + Cameras:** the point viewport and a camera strip in a splitter. The strip sits right or bottom, and its size is saved. It has one 16:9 tile per camera; double-click a tile to give it the whole strip. **Project lidar** overlays the tap's points, range-coloured, using `cameras.<serial>.T_cam_lidar` (from the Livox frame: the fused Hesai-frame points are first mapped back through the lidar extrinsic). The toggle is greyed until that camera is calibrated.
+- **Cameras:** a grid (1, 1×2, 2×2, then ceil(√N) columns). Each cell has modes like ZED Depth Viewer: IMAGE | DEPTH | POINT CLOUD | SIDE BY SIDE (image, turbo depth with its range and a hover readout, and a GL cloud of ≤ 200 k points, in a resizable row). The header shows S/N, mode, fps, drops, IMU temperature and link.
+- **Depth is off by default.** It costs nothing until a camera is switched to a depth mode; the choice is saved per camera.
+  - **Request:** the UI keeps `/dev/shm/lynx-zed-<serial>.depth` fresh, a heartbeat on rigd's 2 Hz status. A flag older than 5 s counts as absent, so a crashed UI stops the GPU work.
+  - **Preview:** lynx-zed re-opens the camera with `NEURAL_LIGHT` (about 1.6 s), computes depth only on the grabs it publishes (about 15 Hz), and writes a ≤ 640 px BGR image plus float32 depth in metres to `/dev/shm/lynx-zed-<serial>-depth`. Without the flag it re-opens without depth.
+  - **Recording:** lynx-zed never re-opens (that would cut the SVO) and depth stays paused; the cell says so. At HD720@60, depth on cost 4 dropped frames in 34 s while recording, against 0 without.
+- **IMU:** modelled on ZED Sensor Viewer. A list on the left shows the Livox, the SBG and each ZED, greyed when silent. The selected IMU gets a large orientation marker with the Record screen's yaw rules, and accelerometer, gyroscope, magnetometer (ZED), barometer with altitude (ZED) and temperature plots over 10, 30 or 60 s.
+  - **Compare** shows every marker side by side with the |ω| traces overlaid.
+  - **Estimate time offsets** runs `timesync.gyro_offset` on the last 30 s against the Livox (else the SBG). Device clocks are first mapped to the host with `min_delay_fit` (ZED stamps are host time already). It asks for motion when the gyros barely move.
+- **Sample paths** (the 2 Hz status is too slow for plots):
+  - **ZED:** lynx-zed writes every IMU sample, with the newest magnetometer, barometer and temperature, to a ring in `/dev/shm/lynx-zed-<serial>-imu` (writer stores the record, then the count; the reader re-checks the count).
+  - **SBG:** rigd already taps every sbgECom frame (kind 4). `rigpy.TapReader` decodes IMU_SHORT and EKF_QUAT into `sbg_imu` and `sbg_quat` with device time and `host_rx`. The Livox IMU carries `host_ns` too.
+
 **Out of scope (Plan 4):**
 - sensor fusion;
 - camera and GNSS replay views (recorded data stays readable; replay shows lidar and IMU as today);

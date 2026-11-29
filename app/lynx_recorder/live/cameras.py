@@ -19,7 +19,7 @@ from ..calib.camlidar_flow import K_of
 from ..fonts import MONO
 from ..theme import T
 from ..viewport import PointViewport
-from ..widgets import H, L, V, toggles
+from ..widgets import ElidedLabel, H, L, V, toggles
 from ..zed import shm
 from .camera import CameraView
 
@@ -160,16 +160,16 @@ def cloud_view():
 
 
 def header_text(cam, st):
-    """The cell's meta line: mode asked for, then what rigd's status says (fps, drops, temperature, link)."""
-    parts = [f"{cam['resolution']} @ {cam['fps']}"]
-    if st and st.get('state') == 'running':
-        temp = (st.get('temperature_c') or {}).get('imu')
-        link = st.get('link_mbps')
-        parts += [f"{st.get('fps') or 0:.1f} FPS", f"{st.get('dropped') or 0} DROPPED"]
-        parts += [f'{temp:.1f} °C'] if temp is not None else []
-        parts += [('USB 3' if link >= 5000 else f'USB {link:g} MB/S') if link else 'LINK ?']
-    else:
-        parts.append((st or {}).get('state', 'not running').upper())
+    """The cell's meta line: what rigd's status says (fps, drops, temperature, link), then the mode asked for. The label
+    elides the middle when narrow, so fps, drops and the mode stay."""
+    mode = f"{cam['resolution']} @ {cam['fps']}"
+    if not (st and st.get('state') == 'running'):
+        return f"{(st or {}).get('state', 'not running').upper()}  ·  {mode}"
+    temp = (st.get('temperature_c') or {}).get('imu')
+    link = st.get('link_mbps')
+    parts = [f"{st.get('fps') or 0:.1f} FPS", f"{st.get('dropped') or 0} DROPPED"]
+    parts += [f'{temp:.1f} °C'] if temp is not None else []
+    parts += [('USB 3' if link >= 5000 else f'USB {link:g} MB/S') if link else 'LINK ?', mode]
     return '  ·  '.join(parts)
 
 
@@ -180,7 +180,7 @@ class CameraCell(QFrame):
         self.cam, self.settings, self.serial = cam, settings, cam['serial']
         self.st, self.seq, self.cloud = None, None, None
         self.mode = settings.view_mode(self.serial)
-        self.meta = L('', 'meta')
+        self.meta = ElidedLabel('meta')  # never forces the cell wider than its grid column
         names = [m for m, _ in MODES]
         self.modes = toggles([t for _, t in MODES], names.index(self.mode), self.set_mode)
         self.image = CameraView(self.serial)
@@ -190,12 +190,16 @@ class CameraCell(QFrame):
         self.split.setHandleWidth(3)
         self.split.addWidget(self.image)
         self.split.addWidget(self.depth)
-        self.setLayout(V(H(L(f'ZED 2i  {self.serial}', 'h'), self.meta, None, self.modes, spacing=14), self.split,
-                         spacing=8, margins=(10, 8, 10, 10)))
+        head = H(V(L(f'ZED 2i  {self.serial}', 'h'), self.meta, spacing=2), self.modes, spacing=14)
+        head.setStretch(0, 1)  # the name and meta line take the width the mode toggles leave
+        v = V(head, self.split, spacing=8, margins=(10, 8, 10, 10))
+        v.setStretch(1, 1)
+        self.setLayout(v)
         self.timer = QTimer(self, interval=DEPTH_POLL_MS, timeout=self.poll)
         self.apply_mode()
 
     def set_mode(self, i):
+        self.modes.group.button(i).setChecked(True)
         self.mode = MODES[i][0]
         self.settings.set_view_mode(self.serial, self.mode)
         self.apply_mode()
@@ -227,7 +231,7 @@ class CameraCell(QFrame):
     def set_status(self, st):
         self.st = st
         self.image.set_status(st)
-        self.meta.setText(header_text(self.cam, st))
+        self.meta.set_full(header_text(self.cam, st))
         state = (st or {}).get('depth', 'off') if (st or {}).get('state') == 'running' else None
         self.depth.note = 'CAMERA NOT RUNNING' if state is None else DEPTH_TEXT.get(state, 'WAITING FOR DEPTH…')
         if state == 'error' and st.get('depth_error'):

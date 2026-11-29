@@ -182,8 +182,9 @@ class LiveScreen(QWidget):
         self.orient = split.get('orient') if split.get('orient') in STRIP else 'right'
         self.strip_btns = toggles(['RIGHT', 'BOTTOM'], list(STRIP).index(self.orient), lambda i: self.set_orient(list(STRIP)[i]))
         self.strip_box = QWidget()
-        self.strip_box.setLayout(V(H(L('CAMERAS', 'meta'), None, self.strip_btns, margins=(8, 0, 0, 0)), self.strip, spacing=4,
-                                   margins=(0, 0, 0, 0)))
+        sv = V(H(L('CAMERAS', 'meta'), None, self.strip_btns, margins=(8, 0, 0, 0)), self.strip, spacing=4, margins=(0, 0, 0, 0))
+        sv.setStretch(1, 1)  # the tiles get the height, not the header
+        self.strip_box.setLayout(sv)
         self.split = QSplitter(Qt.Horizontal if self.orient == 'right' else Qt.Vertical)
         self.split.setChildrenCollapsible(False)
         self.split.setHandleWidth(5)
@@ -240,6 +241,7 @@ class LiveScreen(QWidget):
 
     # ---------------------------------------------------------------- viewers
     def set_viewer(self, i):
+        self.viewers.group.button(i).setChecked(True)
         self.pages.setCurrentIndex(i)
         self.settings.live_viewer = i
 

@@ -30,11 +30,12 @@ WINDOWS = (10, 30, 60)
 OFFSET_S = 30  # the time-offset estimate uses the last 30 s
 LIVE_S = 2.0  # an IMU with no sample for longer is greyed
 FRAME_MS = 33
+GAP_S = 0.25  # samples further apart are drawn as separate runs
 CMP_COLORS = ('#c6aaff', '#ffd08a', '#7fe3ff', '#7ff2c0', '#ff9ad5', '#ff8f7a')
 # (column, title, unit, scale, channel names); a source shows the plots whose column it has
-PLOTS = (('acc', 'ACCELEROMETER', 'm/s²', 1.0, 'XYZ'), ('gyro', 'GYROSCOPE', '°/s', 180 / math.pi, 'XYZ'),
-         ('mag', 'MAGNETOMETER', 'µT', 1.0, 'XYZ'), ('baro', 'BAROMETER', 'hPa', 1.0, ('P',)),
-         ('temp', 'TEMPERATURE', '°C', 1.0, ('T',)))
+PLOTS = (('acc', 'ACCELEROMETER', 'm/s²', 1.0, 'XYZ', 1.0), ('gyro', 'GYROSCOPE', '°/s', 180 / math.pi, 'XYZ', 2.0),
+         ('mag', 'MAGNETOMETER', 'µT', 1.0, 'XYZ', 4.0), ('baro', 'BAROMETER', 'hPa', 1.0, ('P',), 0.5),
+         ('temp', 'TEMPERATURE', '°C', 1.0, ('T',), 2.0))  # (..., smallest y range drawn: sensor noise never fills a plot)
 
 
 def altitude_m(hpa):
@@ -114,9 +115,9 @@ def estimate_offsets(series, ref):
 class Plot(QWidget):
     """Traces of (t seconds before the newest sample, values (N, k)) over a window, auto-scaled, current values on top."""
 
-    def __init__(self, title, unit, names, colors=AXIS_COLORS, h=96):
+    def __init__(self, title, unit, names, colors=AXIS_COLORS, h=96, span=1.0):
         super().__init__()
-        self.title, self.unit, self.names, self.colors = title, unit, names, colors
+        self.title, self.unit, self.names, self.colors, self.span = title, unit, names, colors, span  # span: smallest y range shown
         self.t = self.y = None
         self.window, self.extra = 30, ''
         self.setMinimumHeight(h)
@@ -155,11 +156,11 @@ class Plot(QWidget):
             p.end()
             return
         lo, hi = float(np.min(y[good])), float(np.max(y[good]))
-        pad = max((hi - lo) * 0.1, 1e-3 * max(1.0, abs(hi)), 0.05 if self.unit != 'hPa' else 0.02)
-        lo, hi = lo - pad, hi + pad
+        mid, half = (lo + hi) / 2, max((hi - lo) * 0.55, self.span / 2)  # sensor noise never fills the plot
+        lo, hi = mid - half, mid + half
         p.setPen(QColor(T['fg3']))
         for v, yy in ((hi, top), (lo, top + ph - 12)):
-            p.drawText(QRectF(0, yy, left - 6, 12), Qt.AlignRight | Qt.AlignVCenter, f'{v:.3g}')
+            p.drawText(QRectF(0, yy, left - 6, 12), Qt.AlignRight | Qt.AlignVCenter, f'{v:.1f}' if abs(v) >= 100 else f'{v:.3g}')
         p.drawText(QRectF(left, top + ph + 2, pw, 12), Qt.AlignRight, 'NOW')
         p.drawText(QRectF(left, top + ph + 2, pw, 12), Qt.AlignLeft, f'-{self.window} S')
         if lo < 0 < hi:
@@ -167,14 +168,17 @@ class Plot(QWidget):
             z = top + ph - (0 - lo) / (hi - lo) * ph
             p.drawLine(left, int(z), left + pw, int(z))
         step = max(1, len(t) // max(1, pw * 2))  # ponytail: stride decimation, min/max per pixel if spikes get lost
-        xs = left + pw + t[::step] / self.window * pw
+        ts = t[::step]
+        xs = left + pw + ts / self.window * pw
         p.setClipRect(QRectF(left, top, pw, ph))
         for j in range(y.shape[1]):
             p.setPen(QPen(QColor(self.colors[j % len(self.colors)]), 1.1))
             yj = y[::step, j]
             m = np.isfinite(yj)
-            if m.sum() > 1:
-                polyline(p, xs[m], top + ph - (yj[m] - lo) / (hi - lo) * ph)
+            idx = np.flatnonzero(m)
+            for run in np.split(idx, np.flatnonzero(np.diff(ts[idx]) > GAP_S) + 1):  # never bridge a dropout
+                if len(run) > 1:
+                    polyline(p, xs[run], top + ph - (yj[run] - lo) / (hi - lo) * ph)
         p.setClipping(False)
         x = 240
         for j, n in enumerate(self.names):  # current values, in each trace's colour
@@ -189,10 +193,23 @@ class Plot(QWidget):
         p.end()
 
 
+def on_grid(grid, t, y):
+    """`y` at times `t` interpolated onto `grid`, NaN outside the data and inside its gaps (> GAP_S)."""
+    out = np.interp(grid, t, y, left=np.nan, right=np.nan)
+    j = np.clip(np.searchsorted(t, grid), 1, len(t) - 1)
+    out[t[j] - t[j - 1] > GAP_S] = np.nan
+    return out
+
+
 def rate_hz(d):
     t = d['t'].astype(np.int64)
     t = t[t >= t[-1] - 2_000_000_000]
     return (len(t) - 1) / ((t[-1] - t[0]) / 1e9) if len(t) > 1 and t[-1] > t[0] else 0.0
+
+
+def marker_label(key, label):
+    """'LIVOX', 'SBG', 'ZED <serial>' (quality.py's tooltips read the camera after 'ZED ')."""
+    return f'ZED {key[4:]}' if key.startswith('zed:') else label.split()[0]
 
 
 class MarkerFeed:
@@ -242,20 +259,22 @@ class ImuWorkspace(QWidget):
         self.list.setFixedWidth(210)
         self.list.currentRowChanged.connect(self.pick)
         self.big = OrientationMarker('', box=190)
+        self.big.setFixedWidth(self.big.BOX + 130)
         self.feed = MarkerFeed(self.big)
         self.name, self.rate = L('', 'h'), L('', 'meta')
         self.rpy = [L('—', 'num') for _ in range(3)]
         self.yaw_note = L('', 'meta', wrap=True)
         read = V(self.name, self.rate, spacing=4)
         read.addSpacing(10)
-        for lab, cap in zip(self.rpy, ('ROLL', 'PITCH', 'YAW')):
-            read.addLayout(V(lab, L(cap, 'meta'), spacing=0))
+        self.yaw_cap = L('YAW', 'meta')
+        for lab, cap in zip(self.rpy, (L('ROLL', 'meta'), L('PITCH', 'meta'), self.yaw_cap)):
+            read.addLayout(V(lab, cap, spacing=0))
         read.addWidget(self.yaw_note)
         read.addStretch(1)
         side = QWidget()
         side.setFixedWidth(300)
         side.setLayout(V(self.big, read, spacing=12, margins=(0, 0, 0, 0)))
-        self.plots = {c: Plot(t, u, n) for c, t, u, _, n in PLOTS}
+        self.plots = {c: Plot(t, u, n, span=sp) for c, t, u, _, n, sp in PLOTS}
         plots = V(*self.plots.values(), spacing=6, margins=(0, 0, 0, 0))
         w = QWidget()
         w.setLayout(H(self.list, side, plots, spacing=18, margins=(0, 0, 0, 0)))
@@ -267,6 +286,7 @@ class ImuWorkspace(QWidget):
         self.omega = Plot('|GYRO|', '°/s', [], CMP_COLORS, h=180)
         self.est = QPushButton('Estimate time offsets')
         self.est.setObjectName('outline')
+        self.est.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         self.est.clicked.connect(self.estimate)
         self.est_out = L('', 'meta', wrap=True)
         self.est_out.setTextInteractionFlags(Qt.TextSelectableByMouse)
@@ -275,7 +295,9 @@ class ImuWorkspace(QWidget):
         markers = QFrame()
         markers.setLayout(self.cmp_row)
         w = QWidget()
-        w.setLayout(V(markers, self.omega, H(self.est, note, spacing=14), self.est_out, None, spacing=12, margins=(0, 0, 0, 0)))
+        v = V(markers, self.omega, H(self.est, note, spacing=14), self.est_out, spacing=12, margins=(0, 0, 0, 0))
+        v.setStretch(1, 1)
+        w.setLayout(v)
         return w
 
     def sync(self, cams):
@@ -298,7 +320,8 @@ class ImuWorkspace(QWidget):
                 it.widget().deleteLater()
         self.cmp_feeds = {}
         for k, label in sources:
-            mk = OrientationMarker(label.replace('MID-360', '').replace('ELLIPSE-D', '').strip(), box=110)
+            mk = OrientationMarker(marker_label(k, label), box=110)
+            mk.setFixedWidth(mk.BOX + 130)  # room for 'ZED 2i <serial>' beside the box
             self.cmp_feeds[k] = MarkerFeed(mk)
             self.cmp_row.addWidget(mk)
         self.cmp_row.addStretch(1)
@@ -316,7 +339,8 @@ class ImuWorkspace(QWidget):
     def pick(self, row):
         if 0 <= row < len(self.sources):
             self.key = self.sources[row][0]
-            self.big.label = self.sources[row][1]
+            self.name.setText(self.sources[row][1])
+            self.big.label = marker_label(self.key, self.sources[row][1])
             self.feed.rel.reset()
             self.tick()
 
@@ -359,7 +383,6 @@ class ImuWorkspace(QWidget):
         k = self.key
         d = self.hist.get(k, self.window) if self.hist.live(k) else None
         self.feed.update(k, self.hist, self.raw)
-        self.name.setText(self.big.label)
         if d is not None and len(d['t']) > 1:
             self.rate.setText(f'{rate_hz(d):.0f} HZ  ·  {len(d["t"]):,} SAMPLES IN VIEW')
         else:
@@ -369,14 +392,18 @@ class ImuWorkspace(QWidget):
             roll, pitch, _ = euler(quat_to_R(q))
             self.rpy[0].setText(f'{math.degrees(roll):+.1f}°')
             self.rpy[1].setText(f'{math.degrees(pitch):+.1f}°')
-            self.rpy[2].setText((self.big.yaw_line or '—').split('  ')[0])
+            words = (self.big.yaw_line or '').split()
+            ang = next((w for w in words if '°' in w), '—')
+            self.rpy[2].setText(ang)  # e.g. 'REL +3.1° mag NO CAL': the angle big, its source in the caption
+            self.yaw_cap.setText('YAW  ' + ' '.join(w for w in words if w != ang))
             self.yaw_note.setText(self.big.toolTip())
         else:
             for lab in self.rpy:
                 lab.setText('—')
+            self.yaw_cap.setText('YAW')
             self.yaw_note.setText('')
         t = None if d is None else (d['t'].astype(np.int64) - int(d['t'][-1])) / 1e9
-        for c, _, _, scale, _ in PLOTS:
+        for c, _, _, scale, _, _ in PLOTS:
             plot = self.plots[c]
             has = d is not None and c in d
             plot.setVisible(has or (c in ('acc', 'gyro')))
@@ -402,7 +429,7 @@ class ImuWorkspace(QWidget):
         grid = np.arange(-self.window, 0, 1 / 200)
         cols, it = [], iter(ys)
         for t in ts:
-            cols.append(np.full(len(grid), np.nan) if t is None else np.interp(grid, t, next(it), left=np.nan, right=np.nan))
+            cols.append(np.full(len(grid), np.nan) if t is None else on_grid(grid, t, next(it)))
         self.omega.set_data(grid if cols else None, np.column_stack(cols) if cols else None, self.window)
 
     # ---------------------------------------------------------------- time offsets
