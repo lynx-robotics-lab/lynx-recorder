@@ -238,7 +238,7 @@ def test_static_files():
         assert k in svc.splitlines()
     pkla = (root / "polkit/49-lynx-recorder.pkla").read_text().splitlines()
     for k in ("Identity=unix-group:lynx-recorder", "Action=com.lynxrobotics.recorder.helper",
-              "ResultActive=yes", "ResultInactive=no", "ResultAny=no"):
+              "ResultActive=yes", "ResultInactive=yes", "ResultAny=yes"):  # GNOME apps run outside the logind session
         assert k in pkla
 
 

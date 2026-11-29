@@ -1,7 +1,9 @@
 # polkit 0.105 (Ubuntu 22.04) ignores JS .rules; install to /etc/polkit-1/localauthority/50-local.d/
+# ResultAny/Inactive=yes: on 22.04 GNOME and the apps it launches run under user@<uid>.service, outside the logind
+# session, so polkit sees them as "any", never "active". The helper only runs its fixed, validated actions.
 [Lynx Recorder rig helper]
 Identity=unix-group:lynx-recorder
 Action=com.lynxrobotics.recorder.helper
-ResultAny=no
-ResultInactive=no
+ResultAny=yes
+ResultInactive=yes
 ResultActive=yes
