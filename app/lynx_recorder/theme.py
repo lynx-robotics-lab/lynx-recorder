@@ -107,7 +107,7 @@ QDoubleSpinBox#pspin::up-button, QDoubleSpinBox#pspin::down-button {{ width: 0; 
 QDoubleSpinBox:focus {{ border-color: {t['acc_line']}; }}
 QListWidget {{ background: transparent; border: none; outline: none; }}
 QListWidget::item {{ border-left: 2px solid transparent; }}
-QListWidget::item:selected {{ background: {t['raised']}; border-left: 2px solid {t['acc_line']}; }}
+QListWidget::item:selected {{ background: {t['raised']}; color: {t['fg']}; border-left: 2px solid {t['acc_line']}; }}
 QListWidget::item:hover:!selected {{ background: {t['raised']}; }}
 QPushButton#legend {{ background: transparent; border: none; border-radius: 2px; padding: 3px 8px 3px 6px; text-align: left;
                      font-family: '{MONO}'; font-size: 11px; letter-spacing: .6px; color: {t['fg2']}; }}

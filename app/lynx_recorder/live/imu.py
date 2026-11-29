@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (QApplication, QFrame, QListWidget, QListWidgetIte
 
 from ..fonts import MONO
 from ..orient import AXIS_COLORS, OrientationMarker, RelYaw, euler, quat_to_R
-from ..theme import T
+from ..theme import SWATCHES, T
 from ..timesync import gyro_offset, min_delay_fit
 from ..widgets import H, L, V, polyline, toggles
 from ..zed import shm
@@ -28,10 +28,10 @@ G = 9.80665
 KEEP_S = 65  # history per IMU (the longest window plus slack)
 WINDOWS = (10, 30, 60)
 OFFSET_S = 30  # the time-offset estimate uses the last 30 s
+MAX_LAG_S = 0.2  # and searches this far either way
 LIVE_S = 2.0  # an IMU with no sample for longer is greyed
 FRAME_MS = 33
 GAP_S = 0.25  # samples further apart are drawn as separate runs
-CMP_COLORS = ('#c6aaff', '#ffd08a', '#7fe3ff', '#7ff2c0', '#ff9ad5', '#ff8f7a')
 # (column, title, unit, scale, channel names); a source shows the plots whose column it has
 PLOTS = (('acc', 'ACCELEROMETER', 'm/s²', 1.0, 'XYZ', 1.0), ('gyro', 'GYROSCOPE', '°/s', 180 / math.pi, 'XYZ', 2.0),
          ('mag', 'MAGNETOMETER', 'µT', 1.0, 'XYZ', 4.0), ('baro', 'BAROMETER', 'hPa', 1.0, ('P',), 0.5),
@@ -104,11 +104,14 @@ def estimate_offsets(series, ref):
         if k == ref:
             continue
         try:
-            lag, corr = gyro_offset(ta, ga, tb, gb)
+            lag, corr = gyro_offset(ta, ga, tb, gb, MAX_LAG_S)
         except ValueError as e:
             out[k] = 'Move the rig: rotate it by hand for a few seconds' if 'barely moved' in str(e) else str(e)
             continue
-        out[k] = (lag * 1000, corr) if corr >= 0.5 else f'weak match (corr {corr:.2f}): move the rig more'
+        if abs(lag) >= MAX_LAG_S - 1e-3:  # the peak sits on the search edge: the true offset is probably larger
+            out[k] = f'offset beyond ±{MAX_LAG_S * 1000:.0f} ms (clocks not mapped?)'
+        else:
+            out[k] = (lag * 1000, corr) if corr >= 0.5 else f'weak match (corr {corr:.2f}): move the rig more'
     return out
 
 
@@ -283,7 +286,7 @@ class ImuWorkspace(QWidget):
     def _compare_page(self):
         self.cmp_row = H(spacing=10, margins=(0, 0, 0, 0))
         self.cmp_feeds = {}
-        self.omega = Plot('|GYRO|', '°/s', [], CMP_COLORS, h=180)
+        self.omega = Plot('|GYRO|', '°/s', [], [c for _, c in SWATCHES[T['mode']][2:]], h=180)  # readable in either mode
         self.est = QPushButton('Estimate time offsets')
         self.est.setObjectName('outline')
         self.est.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)

@@ -383,6 +383,8 @@ def overlay(img, pts, T, K, max_range=10.0, radius=2):
     uv = (q[:, :2] / q[:, 2:3]) @ K[:2, :2].T + K[:2, 2]
     h, w = out.shape[:2]
     m = (uv[:, 0] >= 0) & (uv[:, 0] < w) & (uv[:, 1] >= 0) & (uv[:, 1] < h)
+    if not m.any():  # all outside the image (cv2.applyColorMap fails on an empty array)
+        return out
     uv, r = uv[m].astype(int), np.linalg.norm(q[m], axis=1)
     col = cv2.applyColorMap(np.clip(r / max_range * 255, 0, 255).astype(np.uint8).reshape(-1, 1), cv2.COLORMAP_TURBO).reshape(-1, 3)
     for dy in range(-radius + 1, radius):

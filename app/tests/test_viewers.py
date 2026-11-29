@@ -133,6 +133,66 @@ def test_time_offset_estimate_finds_the_lag_and_asks_for_motion():
     lag, corr = res['zed:1']
     assert abs(lag + 25) < 1 and corr > 0.9
     assert res['sbg'].startswith('Move the rig')
+    pulses = lambda ts: np.stack([sum(np.exp(-((ts - c) / 0.4) ** 2) for c in (4, 11, 17, 24)) * 2] * 3, 1)  # four turns of the rig
+    far = I.estimate_offsets({'livox': (ta, pulses(t)), 'zed:1': (ta, pulses(t - 0.35))}, 'livox')  # beyond the +-200 ms search
+    assert far['zed:1'].startswith('offset beyond')
+
+
+def test_project_lidar_draws_points_on_the_tile(qapp, monkeypatch, tmp_path):
+    """PROJECT LIDAR: points in the Livox frame go through T_cam_lidar and the scaled intrinsics onto the image."""
+    from lynx_recorder.calib.engine import to_T
+    from lynx_recorder.live.camera import CameraStrip
+    from lynx_recorder.live.screen import lidar_in_livox
+
+    serial = 99000088
+    monkeypatch.setattr(shm, 'shm_path', lambda s: str(tmp_path / f'img-{s}'))
+    w = shm.ShmWriter(shm.shm_path(serial), 160 * 90 * 3)
+    w.publish(np.zeros((90, 160, 3), np.uint8), 1)
+    T = np.array([[0, -1, 0, 0], [0, 0, -1, 0], [1, 0, 0, 0], [0, 0, 0, 1.0]])  # Livox (x fwd, y left, z up) -> camera
+    strip = CameraStrip()
+    strip.T = {serial: T}
+    strip.set_cameras([serial])
+    assert strip.toggles[serial].isEnabled()
+    tile = strip.tiles[serial]
+    tile.set_status({'state': 'running', 'intrinsics': {'fx': 400.0, 'fy': 400.0, 'cx': 320.0, 'cy': 180.0, 'width': 640, 'height': 360}})
+    tile.set_projection(np.array([[3.0, 0, 0], [5.0, 1.0, 0.5]], np.float32), T)  # straight ahead: the image centre
+    tile.poll()
+    img = tile.img
+    assert img.pixelColor(80, 45).value() > 0 and img.pixelColor(5, 5).value() == 0
+    w.publish(np.zeros((90, 160, 3), np.uint8), 2)
+    tile.seq = None
+    tile.set_projection(np.array([[-3.0, 0, 0], [3.0, 50.0, 0]], np.float32), T)  # behind and far off to the side: nothing to draw
+    tile.poll()
+    assert tile.img.pixelColor(80, 45).value() == 0
+    w.close()
+    ext = {'x': 1.0, 'y': 0.0, 'z': 0.0, 'roll': 0.0, 'pitch': 0.0, 'yaw': 0.0}  # Livox -> Hesai: +1 m in x
+    hes = np.array([[2.0, 0, 0]], np.float32)
+    layers = [('hes', hes, None, None), ('liv', hes + [1, 0, 0], None, None)]
+    assert np.allclose(lidar_in_livox(layers, ext), [[1, 0, 0], [2, 0, 0]])  # both layers back in the Livox frame
+    assert np.allclose(lidar_in_livox(layers, None), [[3, 0, 0]])  # uncalibrated: the raw Livox layer only
+    assert np.allclose(to_T(ext)[:3, 3], [1, 0, 0])
+    strip.maximise(serial)  # double-click: the tile takes the whole strip, again to restore
+    assert strip.solo == serial
+    strip.tiles[serial].doubleClicked.emit()
+    assert strip.solo is None
+
+
+def test_depth_hover_reads_metres(qapp):
+    from PySide6.QtCore import QPointF
+    from PySide6.QtGui import QMouseEvent
+    from PySide6.QtCore import QEvent, Qt
+
+    v = C.DepthView()
+    v.resize(400, 251)
+    d = np.full((90, 160), 2.5, np.float32)
+    d[:, :80] = np.nan
+    v.set_depth(d)
+    r = v._rect()
+    for x, want in ((r.x() + r.width() * 0.75, 2.5), (r.x() + r.width() * 0.25, None)):
+        e = QMouseEvent(QEvent.MouseMove, QPointF(x, r.center().y()), QPointF(x, r.center().y()), Qt.NoButton, Qt.NoButton, Qt.NoModifier)
+        v.mouseMoveEvent(e)
+        assert (v.hover[1] == want) if want else np.isnan(v.hover[1])
+    v.grab()  # paints the legend and the readout without error
 
 
 def test_host_times_map_a_device_clock_to_the_host():

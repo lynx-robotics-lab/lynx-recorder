@@ -8,7 +8,7 @@ from PySide6.QtWidgets import QPushButton, QSizePolicy, QWidget
 from ..calib.camlidar_flow import K_of
 from ..calib.camlidar_flow import overlay as project_points
 from ..fonts import MONO
-from ..theme import T
+from ..theme import MODES, T
 from ..zed import shm
 
 POLL_MS = 66  # ~15 Hz: plenty for aiming a camera, and a 960x540 copy is ~1.5 MB
@@ -100,7 +100,7 @@ class CameraView(QWidget):
         for y, text, col in ((box.top() + 4, top, 'fg2'), (box.bottom() - 18, bottom, 'acc_ink' if live else 'warn' if self.st else 'fg3')):
             r = p.fontMetrics().boundingRect(text)
             p.fillRect(QRectF(box.left() + 4, y, r.width() + 10, 14), QColor(0, 0, 0, 150))
-            p.setPen(QColor(T[col]))
+            p.setPen(QColor(MODES['Black'][col]))  # on a dark box over the image: the dark mode's inks in either mode
             p.drawText(QRectF(box.left() + 9, y, r.width() + 4, 14), Qt.AlignLeft | Qt.AlignVCenter, text)
         p.end()
 
@@ -133,7 +133,8 @@ class CameraStrip(QWidget):
             b.setEnabled(cal)
             b.setToolTip('Overlay the lidar points on the image, coloured by range' if cal
                          else 'Calibrate camera \u2194 lidar first (Calibrate tab)')
-            b.setStyleSheet("QPushButton#mt { background: rgba(0, 0, 0, 150); padding: 2px 6px; margin: 0; }")
+            b.setStyleSheet("QPushButton#mt { background: rgba(0, 0, 0, 150); padding: 2px 6px; margin: 0; color: #c2c2c2; }"
+                            "QPushButton#mt:checked { color: #ffffff; } QPushButton#mt:disabled { color: #898989; }")
             b.toggled.connect(self.projectionChanged)
             b.adjustSize()
             v.show()
