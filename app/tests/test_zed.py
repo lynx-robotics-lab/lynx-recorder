@@ -107,3 +107,80 @@ def test_mag_status():
     assert cap.mag_status(m) == {'heading_deg': 123.46, 'state': 'GOOD', 'accuracy_deg': 4.0, 'field_uT': [1.23, -2.0, 30.0]}
     m.is_available, m.magnetic_heading_state = False, N(name='MAG_NOT_AVAILABLE')
     assert cap.mag_status(m)['heading_deg'] is None and cap.mag_status(m)['state'] == 'MAG_NOT_AVAILABLE'
+
+
+def test_shm_depth_roundtrip(tmp_path):
+    p = str(tmp_path / 'lynx-zed-1-depth')
+    w = shm.ShmWriter(p, 32 * 24 * 7)
+    img = np.full((24, 32, 3), 7, np.uint8)
+    w.publish(img, 5)
+    assert shm.read(p, depth=True) is None  # an image without depth
+    d = np.linspace(0.5, 9, 24 * 32, dtype=np.float32).reshape(24, 32)
+    d[0, 0] = np.nan
+    w.publish(img, 9, depth=d)
+    got, depth, ts, seq = shm.read(p, depth=True)
+    assert np.array_equal(got, img) and np.array_equal(depth, d, equal_nan=True) and ts == 9
+    assert np.array_equal(shm.read(p)[0], img)  # a plain reader still gets the image
+    with pytest.raises(ValueError):
+        w.publish(np.zeros((24, 33, 3), np.uint8), 0, depth=np.zeros((24, 33), np.float32))
+    w.close()
+
+
+def rec(i):
+    return (i, (i, 0, -9.8), (0.1 * i, 0, 0), (0, 0, 0, 1), (20, 0, 40), 1013.0, 31.5)
+
+
+def test_imu_ring_reads_new_records_and_survives_wraps(tmp_path):
+    p = str(tmp_path / 'lynx-zed-1-imu')
+    assert shm.read_ring(p) is None
+    w = shm.ImuRingWriter(p, capacity=8)
+    r, since = shm.read_ring(p)
+    assert len(r) == 0 and since == 0
+    for i in range(5):
+        w.push(*rec(i))
+    r, since = shm.read_ring(p)
+    assert r['t_ns'].tolist() == [0, 1, 2, 3, 4] and since == 5
+    assert np.allclose(r['acc'][3], (3, 0, -9.8)) and np.allclose(r['quat'][0], (0, 0, 0, 1)) and r['baro_hpa'][0] == 1013
+    for i in range(5, 20):  # wraps twice: the newest capacity - 1 are safe (the oldest slot is the next one written)
+        w.push(*rec(i))
+    r, since = shm.read_ring(p, since)
+    assert r['t_ns'].tolist() == list(range(13, 20)) and since == 20
+    assert len(shm.read_ring(p, since)[0]) == 0
+    w.close()
+    w = shm.ImuRingWriter(p, capacity=8)  # a restarted capture process: its count starts again
+    w.push(*rec(100))
+    r, since = shm.read_ring(p, 20)
+    assert r['t_ns'].tolist() == [100] and since == 1
+    w.close()
+
+
+def test_imu_ring_reader_drops_records_overwritten_while_copying(tmp_path, monkeypatch):
+    p = str(tmp_path / 'lynx-zed-1-imu')
+    w = shm.ImuRingWriter(p, capacity=8)
+    for i in range(8):
+        w.push(*rec(i))
+    real = shm._COUNT
+
+    class Racing:  # the writer adds 3 records between the copy and the second count read
+        pack_into = staticmethod(real.pack_into)
+
+        @staticmethod
+        def unpack_from(mm, off):
+            monkeypatch.setattr(shm, '_COUNT', real)
+            for i in range(8, 11):
+                w.push(*rec(i))
+            return real.unpack_from(mm, off)
+    monkeypatch.setattr(shm, '_COUNT', Racing)
+    r, since = shm.read_ring(p)
+    assert r['t_ns'].tolist() == [4, 5, 6, 7] and since == 8  # 0-3 were (or may have been) overwritten
+    w.close()
+
+
+def test_depth_flag_is_a_heartbeat(monkeypatch, tmp_path):
+    monkeypatch.setattr(shm, 'depth_flag', lambda s: str(tmp_path / f'{s}.depth'))
+    assert not shm.depth_wanted(1)
+    shm.want_depth(1, True)
+    assert shm.depth_wanted(1) and not shm.depth_wanted(1, now=os.stat(tmp_path / '1.depth').st_mtime + shm.DEPTH_FRESH_S + 1)
+    shm.want_depth(1, False)
+    shm.want_depth(1, False)  # idempotent
+    assert not shm.depth_wanted(1)

@@ -5,10 +5,19 @@ Header, little-endian: magic b'LZED', u32 version, u64 seq, u32 w, u32 h, u32 ch
 u64 image_ts_ns, zero padding to 64. Seqlock: the writer makes seq odd, writes the image and header fields,
 then makes seq even; a reader copies and accepts the copy only if seq was even and unchanged across it.
 The file is sized for the largest image up front, so readers never need to remap.
+
+`/dev/shm/lynx-zed-<serial>-depth`: the same layout with `reserved` = 1 (DEPTH): the BGR image, then a float32 depth map
+in metres of the same w*h (NaN / inf where the SDK has none). Published only while depth is asked for (`want_depth`).
+
+`/dev/shm/lynx-zed-<serial>-imu`: a ring of the newest IMU samples for live plots (the status JSON is 2 Hz). Header
+(64 bytes): magic b'LZIR', u32 version, u64 count (records ever written), u32 capacity, u32 record size; then
+`capacity` IMU_REC records, record n in slot n % capacity. The writer fills a record, then stores count; a reader
+copies, re-reads count and keeps only records the writer cannot have reached meanwhile.
 """
 import mmap
 import os
 import struct
+import time
 
 import numpy as np
 
@@ -18,10 +27,47 @@ HEADER = 64
 _HDR = struct.Struct('<4sIQIIIIQ')  # magic, version, seq, w, h, channels, reserved, image_ts_ns
 _SEQ = struct.Struct('<Q')
 _SEQ_OFF = 8
+DEPTH = 1  # header `reserved`: a float32 depth map follows the image
 
 
 def shm_path(serial):
     return f'/dev/shm/lynx-zed-{serial}'
+
+
+def depth_path(serial):
+    return f'/dev/shm/lynx-zed-{serial}-depth'
+
+
+def imu_path(serial):
+    return f'/dev/shm/lynx-zed-{serial}-imu'
+
+
+def depth_flag(serial):
+    """While this file is fresh (touched within DEPTH_FRESH_S) the capture process computes and publishes depth."""
+    return f'/dev/shm/lynx-zed-{serial}.depth'
+
+
+DEPTH_FRESH_S = 5.0  # the UI touches the flag every status tick: a crashed UI stops the GPU work within this
+
+
+def want_depth(serial, on):
+    """Ask for depth (touch the flag, a heartbeat: call it again at least every DEPTH_FRESH_S) or stop asking."""
+    p = depth_flag(serial)
+    if on:
+        with open(p, 'a'):
+            os.utime(p)
+    else:
+        try:
+            os.unlink(p)
+        except FileNotFoundError:
+            pass
+
+
+def depth_wanted(serial, now=None):
+    try:
+        return (time.time() if now is None else now) - os.stat(depth_flag(serial)).st_mtime < DEPTH_FRESH_S
+    except OSError:
+        return False
 
 
 def full_res_flag(serial):
@@ -50,16 +96,18 @@ class ShmWriter:
         self.mm[:HEADER] = bytes(HEADER)
         _HDR.pack_into(self.mm, 0, MAGIC, VERSION, 0, 0, 0, 0, 0, 0)
 
-    def publish(self, img, image_ts_ns):
-        """`img`: uint8 (h, w, channels)."""
+    def publish(self, img, image_ts_ns, depth=None):
+        """`img`: uint8 (h, w, channels); `depth`: float32 (h, w) metres, stored after the image (format DEPTH)."""
         h, w, c = img.shape
         n = h * w * c
-        if HEADER + n > len(self.mm):
+        if HEADER + n + (0 if depth is None else h * w * 4) > len(self.mm):
             raise ValueError(f'image {w}x{h}x{c} larger than the shared memory file')
         self.seq += 1
         _SEQ.pack_into(self.mm, _SEQ_OFF, self.seq)  # odd: writing
         np.frombuffer(self.mm, np.uint8, n, HEADER)[:] = np.ascontiguousarray(img, np.uint8).reshape(-1)
-        _HDR.pack_into(self.mm, 0, MAGIC, VERSION, self.seq, w, h, c, 0, image_ts_ns)
+        if depth is not None:
+            np.frombuffer(self.mm, np.float32, h * w, HEADER + n)[:] = np.asarray(depth, np.float32).reshape(-1)
+        _HDR.pack_into(self.mm, 0, MAGIC, VERSION, self.seq, w, h, c, 0 if depth is None else DEPTH, image_ts_ns)
         self.seq += 1
         _SEQ.pack_into(self.mm, _SEQ_OFF, self.seq)  # even: consistent
 
@@ -86,8 +134,9 @@ def _map(path):
     return mm
 
 
-def read(path, tries=5):
-    """(img BGR uint8 (h, w, c) copy, image_ts_ns, seq) or None if absent, empty or never consistent."""
+def read(path, tries=5, depth=False):
+    """(img BGR uint8 (h, w, c) copy, image_ts_ns, seq) or None if absent, empty or never consistent.
+    `depth`: (img, depth float32 (h, w) metres, image_ts_ns, seq), None unless the file carries depth."""
     try:
         mm = _map(path)
     except (OSError, ValueError):
@@ -95,17 +144,85 @@ def read(path, tries=5):
     if len(mm) < HEADER:
         return None
     for _ in range(tries):
-        magic, ver, seq, w, h, c, _r, ts = _HDR.unpack_from(mm, 0)
-        if magic != MAGIC or ver != VERSION or seq == 0:
+        magic, ver, seq, w, h, c, fmt, ts = _HDR.unpack_from(mm, 0)
+        if magic != MAGIC or ver != VERSION or seq == 0 or (depth and fmt != DEPTH):
             return None
-        if seq & 1 or HEADER + w * h * c > len(mm):
+        n = w * h * c
+        if seq & 1 or HEADER + n + (w * h * 4 if depth else 0) > len(mm):
             continue
-        img = np.frombuffer(mm, np.uint8, w * h * c, HEADER).reshape(h, w, c).copy()
+        img = np.frombuffer(mm, np.uint8, n, HEADER).reshape(h, w, c).copy()
+        d = np.frombuffer(mm, np.float32, w * h, HEADER + n).reshape(h, w).copy() if depth else None
         if _SEQ.unpack_from(mm, _SEQ_OFF)[0] == seq:
-            return img, ts, seq
+            return (img, d, ts, seq) if depth else (img, ts, seq)
     return None
 
 
 def latest(serial):
     """Latest left image of camera `serial`: (img, image_ts_ns, seq) or None."""
     return read(shm_path(serial))
+
+
+def latest_depth(serial):
+    """Latest depth preview of camera `serial`: (img BGR, depth metres, image_ts_ns, seq) or None."""
+    return read(depth_path(serial), depth=True)
+
+
+# ---------------------------------------------------------------- IMU ring
+RING_MAGIC, RING_VERSION = b'LZIR', 1
+_RING = struct.Struct('<4sIQII')  # magic, version, count, capacity, record size
+_COUNT = struct.Struct('<Q')
+IMU_REC = np.dtype([('t_ns', '<u8'), ('acc', '<f4', 3), ('gyro', '<f4', 3), ('quat', '<f4', 4), ('mag', '<f4', 3),
+                    ('baro_hpa', '<f4'), ('temp_c', '<f4')])
+"""One ZED IMU sample: image-clock ns, accel m/s^2 and gyro rad/s (camera frame), the SDK's orientation (x, y, z, w), and
+the newest magnetometer (calibrated uT), barometer (hPa) and IMU temperature (C) at that time (NaN when not available)."""
+RING_CAP = 32768  # 400 Hz: about 80 s
+
+
+class ImuRingWriter:
+    def __init__(self, path, capacity=RING_CAP):
+        self.path, self.cap, self.count = path, capacity, 0
+        size = HEADER + capacity * IMU_REC.itemsize
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            os.ftruncate(fd, size)
+            self.mm = mmap.mmap(fd, size)
+        finally:
+            os.close(fd)
+        self.recs = np.ndarray(capacity, IMU_REC, self.mm, HEADER)
+        _RING.pack_into(self.mm, 0, RING_MAGIC, RING_VERSION, 0, capacity, IMU_REC.itemsize)
+
+    def push(self, t_ns, acc, gyro, quat, mag, baro_hpa, temp_c):
+        self.recs[self.count % self.cap] = (t_ns, acc, gyro, quat, mag, baro_hpa, temp_c)
+        self.count += 1
+        _COUNT.pack_into(self.mm, 8, self.count)
+
+    def close(self, unlink=True):
+        del self.recs
+        self.mm.close()
+        if unlink:
+            try:
+                os.unlink(self.path)
+            except FileNotFoundError:
+                pass
+
+
+def read_ring(path, since=0):
+    """(records IMU_REC (n,) copy, next `since`): the records written since record number `since` that are still in the
+    ring (all it holds if `since` is older), oldest first. A ring that restarted (count < since) is read from its start.
+    None if absent or not a ring."""
+    try:
+        mm = _map(path)
+    except (OSError, ValueError):
+        return None
+    if len(mm) < HEADER:
+        return None
+    magic, ver, count, cap, size = _RING.unpack_from(mm, 0)
+    if magic != RING_MAGIC or ver != RING_VERSION or size != IMU_REC.itemsize or HEADER + cap * size > len(mm) or not cap:
+        return None
+    if since > count:
+        since = 0
+    lo = max(since, count - cap)
+    idx = np.arange(lo, count)
+    recs = np.ndarray(cap, IMU_REC, mm, HEADER)[idx % cap].copy()
+    after = _COUNT.unpack_from(mm, 8)[0]
+    return recs[idx > after - cap], count  # records at or before `after - cap` may have been overwritten meanwhile
