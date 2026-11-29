@@ -93,6 +93,11 @@ QPushButton#fb {{ background: transparent; border: none; border-radius: 2px; pad
 QPushButton#fb:hover {{ color: {t['fg']}; background: {t['raised']}; }}
 QPushButton#fb:disabled {{ color: {t['fg4']}; background: transparent; }}
 QPushButton#fb[rec="true"] {{ color: {t['rec']}; }}
+QCheckBox {{ color: {t['fg2']}; spacing: 9px; }}
+QCheckBox:disabled {{ color: {t['fg4']}; }}
+QCheckBox::indicator {{ width: 14px; height: 14px; border: 1px solid {t['edge']}; border-radius: 2px; background: {t['void']}; }}
+QCheckBox::indicator:checked {{ background: {t['acc_fill']}; border-color: {t['acc_fill']}; }}
+QCheckBox::indicator:disabled {{ border-color: {t['line']}; }}
 QLineEdit {{ background: {t['void']}; border: 1px solid {t['edge']}; border-radius: 3px; padding: 7px 10px; }}
 QLineEdit:focus {{ border-color: {t['acc_line']}; }}
 QDoubleSpinBox {{ background: {t['void']}; border: 1px solid {t['edge']}; border-radius: 3px; padding: 4px 6px;

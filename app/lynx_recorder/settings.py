@@ -18,6 +18,9 @@ DEFAULTS = {
 }
 
 
+STREAM_NAMES = ('hesai', 'livox_points', 'livox_imu')  # what rigd can record today, in its `--streams` order
+
+
 def config_dir() -> Path:
     """`~/.config/lynx-recorder` (honours XDG_CONFIG_HOME)."""
     return Path(QStandardPaths.writableLocation(QStandardPaths.GenericConfigLocation)) / 'lynx-recorder'
@@ -54,6 +57,16 @@ class Settings:
     host_ip = property(lambda s: s._get('sensors/host_ip'), lambda s, v: s._set('sensors/host_ip', v))
 
     nic = property(lambda s: s._get('sensors/nic'), lambda s, v: s._set('sensors/nic', v))
+
+    @property
+    def streams(self):
+        """Streams to record and preview (names in STREAM_NAMES), all by default."""
+        v = self.q.value('record/streams')
+        return [n for n in str(v).split(',') if n in STREAM_NAMES] or list(STREAM_NAMES)  # none saved or none valid: all
+
+    @streams.setter
+    def streams(self, names):
+        self._set('record/streams', ','.join(n for n in STREAM_NAMES if n in names))
 
     @property
     def keep_ptp(self):

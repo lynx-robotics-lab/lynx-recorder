@@ -3,6 +3,12 @@
 pub const KIND_HESAI: u8 = 0;
 pub const KIND_LIVOX_POINTS: u8 = 1;
 pub const KIND_LIVOX_IMU: u8 = 2;
+/// One sbgECom frame per record.
+pub const KIND_SBG: u8 = 4;
+/// ZED IMU, magnetometer and barometer samples. One stream per camera, `zed_<serial>_imu`: not in [`STREAMS`].
+pub const KIND_ZED_IMU: u8 = 5;
+/// ZED frame number, SVO index, exposure and image timestamp. One stream per camera, `zed_<serial>_frame`: not in [`STREAMS`].
+pub const KIND_ZED_FRAME: u8 = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StreamDef {
@@ -10,14 +16,15 @@ pub struct StreamDef {
     pub name: &'static str,
     /// Record header `kind`.
     pub kind: u8,
-    /// Host UDP destination port.
-    pub port: u16,
+    /// Host UDP destination port; `None` for serial and camera streams.
+    pub port: Option<u16>,
 }
 
 pub const STREAMS: &[StreamDef] = &[
-    StreamDef { name: "hesai", kind: KIND_HESAI, port: 2368 },
-    StreamDef { name: "livox_points", kind: KIND_LIVOX_POINTS, port: 56301 },
-    StreamDef { name: "livox_imu", kind: KIND_LIVOX_IMU, port: 56401 },
+    StreamDef { name: "hesai", kind: KIND_HESAI, port: Some(2368) },
+    StreamDef { name: "livox_points", kind: KIND_LIVOX_POINTS, port: Some(56301) },
+    StreamDef { name: "livox_imu", kind: KIND_LIVOX_IMU, port: Some(56401) },
+    StreamDef { name: "sbg", kind: KIND_SBG, port: None },
 ];
 
 pub fn stream_by_kind(kind: u8) -> Option<&'static StreamDef> {

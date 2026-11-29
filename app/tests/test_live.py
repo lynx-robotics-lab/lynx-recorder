@@ -394,3 +394,30 @@ def test_skipping_tag_follows_rigd_tap_dropped_only(qapp, win):
     scr.refresh_view()
     assert scr.view.tag is None
     assert not hasattr(win.tap, 'lost')  # frames the UI skips on its own are not shown as loss
+
+
+def test_streams_args():
+    from lynx_recorder.live.rigd_client import streams_args
+
+    assert streams_args(['livox_imu', 'hesai']) == ['--streams', 'hesai,livox_imu']  # rigd's order
+    assert streams_args(['livox_points', 'sbg', 'zed']) == ['--streams', 'livox_points']  # unknown names dropped
+    assert streams_args(['hesai', 'livox_points', 'livox_imu']) == ['--streams', 'hesai,livox_points,livox_imu']
+
+
+def test_streams_panel_persists_and_reaches_rigd(qapp, win):
+    lv = live(win)
+    assert win.settings.streams == ['hesai', 'livox_points', 'livox_imu']  # default: all
+    lv.stream_boxes['livox_imu'].setChecked(False)
+    assert win.settings.streams == ['hesai', 'livox_points']
+    cmd = win.rigd.command('record', 'x')
+    assert cmd[cmd.index('--streams') + 1] == 'hesai,livox_points'
+    for n in ('hesai', 'livox_points'):  # the last stream can't be unticked
+        lv.stream_boxes[n].setChecked(False)
+    assert win.settings.streams == ['livox_points'] and lv.stream_boxes['livox_points'].isChecked()
+    win.rigd.start('record', 'streams')
+    wait_until(qapp, lambda: win.rigd.view()['state'] == 'running')
+    assert not any(b.isEnabled() for b in lv.stream_boxes.values())  # locked while recording
+    assert win.settings.streams == ['livox_points']
+    win.rigd.stop(False)
+    wait_until(qapp, lambda: win.rigd.view()['state'] == 'idle')
+    assert all(b.isEnabled() for b in lv.stream_boxes.values())

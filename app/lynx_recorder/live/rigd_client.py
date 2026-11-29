@@ -17,7 +17,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
-from ..settings import runtime_dir
+from ..settings import STREAM_NAMES, runtime_dir
 
 RESPONSE_S = 5  # a `running` status file not rewritten for this long (rigd writes it every second) means rigd is stuck
 SEP = '=== rigd launch'
@@ -53,6 +53,11 @@ def read_json(path):
 def safe_name(name):
     """Folder suffix rigd gets: letters, digits, `_` and `-`; anything else becomes `_`. Empty becomes `session`."""
     return re.sub(r'[^A-Za-z0-9_-]+', '_', name.strip()).strip('_') or 'session'
+
+
+def streams_args(selected):
+    """rigd's `--streams` option for the selected stream names (unknown names dropped, rigd's own order)."""
+    return ['--streams', ','.join(n for n in STREAM_NAMES if n in selected)]
 
 
 class RigdClient(QObject):
@@ -115,7 +120,7 @@ class RigdClient(QObject):
         if mode == 'record':
             cmd += ['--root', s.recordings_root, '--name', safe_name(name or '')]
         cmd += ['--tap', str(self.sock), '--status-file', str(self.status_file), '--pid-file', str(self.pid_file),
-                '--hesai-ip', s.hesai_ip, '--livox-ip', s.livox_ip, '--host-ip', s.host_ip]
+                '--hesai-ip', s.hesai_ip, '--livox-ip', s.livox_ip, '--host-ip', s.host_ip, *streams_args(s.streams)]
         return cmd + shlex.split(os.environ.get('LYNX_RIGD_EXTRA_ARGS', '') if os.environ.get('LYNX_TESTING') == '1' else '')  # test hook (replay a pcap), honoured only under LYNX_TESTING=1
 
     def start(self, mode, name=None):

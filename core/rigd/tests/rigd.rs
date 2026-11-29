@@ -238,6 +238,43 @@ fn clean_stop_on_sigterm() {
     assert_eq!(s.session().sensors.iter().map(|m| m.streams.clone()).collect::<Vec<_>>(), [vec!["hesai"], vec!["livox_points", "livox_imu"]]);
 }
 
+/// `--streams` opens only the sensors with a listed stream and writes only the listed streams.
+#[test]
+fn streams_selection() {
+    for (list, sensors, streams) in [
+        ("hesai", vec!["hesai"], vec!["hesai"]),
+        ("livox_points", vec!["livox"], vec!["livox_points"]),
+        ("hesai,livox_imu", vec!["hesai", "livox"], vec!["hesai", "livox_imu"]),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut r = Rigd::replay(tmp.path(), &["--duration", "2", "--streams", list]);
+        let status = r.wait();
+        assert_eq!(status.code(), Some(0), "{list}: stderr: {}", r.stderr());
+        let s = SessionReader::open(&session_dir(&tmp.path().join("root"))).unwrap();
+        let ids: Vec<&str> = s.session().sensors.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, sensors, "{list}");
+        let mut got: Vec<&str> = s.session().streams.keys().map(String::as_str).collect();
+        got.sort();
+        let mut want = streams.clone();
+        want.sort();
+        assert_eq!(got, want, "{list}");
+        for n in &streams {
+            assert!(s.stream(n).unwrap().iter().count() > 0, "{list}: {n} empty");
+        }
+    }
+}
+
+#[test]
+fn unknown_stream_is_a_clear_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut r = Rigd::replay(tmp.path(), &["--streams", "hesai,lidar2"]);
+    let status = r.wait();
+    let err = r.stderr();
+    assert_eq!(status.code(), Some(1), "{err}");
+    assert!(err.contains("unknown stream") && err.contains("lidar2") && err.contains("livox_imu"), "{err}");
+    assert!(!tmp.path().join("root").exists());
+}
+
 #[test]
 fn status_lines_are_json() {
     let tmp = tempfile::tempdir().unwrap();

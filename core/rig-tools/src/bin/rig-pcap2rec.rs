@@ -15,6 +15,7 @@ fn main() {
             let per: Vec<String> = STREAMS
                 .iter()
                 .enumerate()
+                .filter(|(_, st)| st.port.is_some())
                 .map(|(i, st)| format!("{}={} (malformed {})", st.name, s.packets[i], s.malformed[i]))
                 .collect();
             println!(

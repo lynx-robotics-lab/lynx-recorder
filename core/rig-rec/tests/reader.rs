@@ -1,5 +1,5 @@
 use chrono::{TimeZone, Utc};
-use rig_rec::{load_hesai_correction, load_or_build_index, RecHeader, SessionReader, SessionWriter, StreamReader, StreamWriter};
+use rig_rec::{KIND_ZED_IMU, load_hesai_correction, load_or_build_index, RecHeader, SessionReader, SessionWriter, StreamReader, StreamWriter};
 use std::io::Write;
 use std::path::Path;
 
@@ -427,4 +427,21 @@ fn trailer_past_real_end_falls_back() {
     let (folder, good, idx) = with_trailer(dir.path(), |_, end| end + 10);
     std::fs::OpenOptions::new().append(true).open(folder.join("hesai.rpk")).unwrap().write_all(&[0xFF; 30]).unwrap();
     assert_recovered(&folder, &good, &idx);
+}
+
+/// Per-camera ZED streams (`zed_<serial>_imu`) are not in the static table; their kind comes from session meta.
+#[test]
+fn per_camera_zed_stream_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = Utc.with_ymd_and_hms(2026, 11, 29, 9, 0, 0).unwrap();
+    let mut w = SessionWriter::create(dir.path(), "t", t).unwrap();
+    for i in 0..25 {
+        w.stream("zed_12345_imu", KIND_ZED_IMU).unwrap().append(hdr(i, KIND_ZED_IMU), &[1, 2, 3, 4]).unwrap();
+    }
+    let s = SessionReader::open(&w.finish("user", t).unwrap()).unwrap();
+    assert_eq!(s.session().streams["zed_12345_imu"].kind, KIND_ZED_IMU);
+    assert_eq!(s.stream("zed_12345_imu").unwrap().iter().count(), 25);
+    assert!(s.frame_index("zed_12345_imu").is_empty()); // no index for kinds without frames
+    assert!(rig_rec::stream_by_name("zed_12345_imu").is_none());
+    assert_eq!(rig_rec::stream_by_name("sbg").unwrap().port, None);
 }

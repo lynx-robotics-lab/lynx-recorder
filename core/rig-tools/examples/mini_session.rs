@@ -56,7 +56,7 @@ fn main() {
     let start: u64 = a.iter().position(|s| s == "--start-ns").map_or(1_795_608_000_000_000_000, |i| a[i + 1].parse().unwrap());
     let in_gap = |t: u64| gap && (500 * MS..2_500 * MS).contains(&(t - start));
     let livox_ts = |t: u64| if boot { t - start + 60_000 * MS } else { t };
-    let port = |name: &str| STREAMS.iter().find(|s| s.name == name).unwrap().port;
+    let port = |name: &str| STREAMS.iter().find(|s| s.name == name).unwrap().port.unwrap();
     let dg = |src: [u8; 4], name: &str, ts: u64, payload: Vec<u8>| UdpDatagram {
         ts_ns: ts + LATENCY,
         src: Ipv4Addr::from(src),

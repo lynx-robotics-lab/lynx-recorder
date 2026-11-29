@@ -1,0 +1,72 @@
+"""Orientation marker maths and the quality panel's feeds."""
+import math
+
+import numpy as np
+import pytest
+
+from lynx_recorder.orient import VIEW, euler, project, quat_from_tilt, quat_to_R, tilt_from_accel
+
+
+def test_tilt_from_known_gravity():
+    d = math.degrees
+    assert tilt_from_accel((0, 0, 1)) == (0, 0)  # level
+    roll, pitch = tilt_from_accel((0, 1, 0))  # left side up: right side down
+    assert (d(roll), d(pitch)) == pytest.approx((90, 0))
+    roll, pitch = tilt_from_accel((1, 0, 0))  # nose up
+    assert (d(roll), d(pitch)) == pytest.approx((0, 90))
+    roll, pitch = tilt_from_accel((0, 0.5, 0.866))  # 30 degrees of roll
+    assert (d(roll), d(pitch)) == pytest.approx((30, 0), abs=0.05)
+    assert tilt_from_accel((0, 5, 5)) == pytest.approx(tilt_from_accel((0, 1, 1)))  # scale does not matter
+
+
+@pytest.mark.parametrize('roll,pitch', [(0.3, -0.2), (-1.0, 0.5), (0.0, 1.2), (2.0, 0.1)])
+def test_quat_from_tilt_inverts_tilt_from_accel(roll, pitch):
+    R = quat_to_R(quat_from_tilt(roll, pitch))
+    a = R.T @ [0, 0, 1]  # what a still accelerometer reads: gravity in the body frame
+    assert tilt_from_accel(a) == pytest.approx((roll, pitch))
+    assert euler(R) == pytest.approx((roll, pitch, 0))
+
+
+def test_quat_to_R_quarter_turns():
+    s = math.sqrt(0.5)
+    assert np.allclose(quat_to_R((1, 0, 0, 0)), np.eye(3))
+    assert np.allclose(quat_to_R((s, 0, 0, s)), [[0, -1, 0], [1, 0, 0], [0, 0, 1]])  # +90 deg about z: x -> y
+    assert np.allclose(quat_to_R((s, s, 0, 0)), [[1, 0, 0], [0, 0, -1], [0, 1, 0]])  # +90 deg about x: y -> z
+    assert np.allclose(quat_to_R((s, 0, s, 0)), [[0, 0, 1], [0, 1, 0], [-1, 0, 0]])  # +90 deg about y: z -> x
+    assert np.allclose(quat_to_R((2, 0, 0, 2)), quat_to_R((s, 0, 0, s)))  # normalised
+    assert np.allclose(quat_to_R((0, 0, 0, 0)), np.eye(3))
+
+
+def test_project_is_orthogonal():
+    rng = np.random.default_rng(1)
+    for _ in range(5):
+        M = project(quat_to_R(rng.normal(size=4)))
+        assert np.allclose(M @ M.T, np.eye(3))  # the screen axes stay orthonormal: no stretching, whatever the pose
+    assert np.allclose(VIEW @ VIEW.T, np.eye(3)) and np.linalg.det(VIEW) > 0
+    right, down, _ = project(np.eye(3))  # level body: the nose points right on screen, up is up
+    assert right[0] > 0 and down[2] < 0
+
+
+def test_quality_panel_takes_status_and_imu(qapp):
+    from lynx_recorder.live.quality import QualityPanel
+
+    q = QualityPanel()
+    hz = {'hes': 10.0, 'liv': 10.0, 'imu': 200.0}
+    for i in range(5):
+        raw = {'pid': 1, 't': 100.0 + i, 'hesai': {'lost': 2 * i, 'sync': {'state': 'ptp_locked'}},
+               'livox': {'lost': 0, 'sync': {'state': 'unsynced'}}}
+        q.on_status(raw, hz, now=float(i))
+    q.on_status({})  # rigd stopped: no error, values go blank
+    assert q.rows['hesai', 'rate'][0].text() == '—' and len(q.rows['hesai', 'rate'][1].pts) == 5
+    assert [p[1] for p in q.rows['hesai', 'drops'][1].pts] == [2.0] * 4 and not q.rows['livox_imu', 'drops'][1].pts
+    assert [p[1] for p in q.rows['livox_points', 'sync'][1].pts] == [0.0] * 5
+    t = np.arange(50) * 5_000_000
+    tilted = np.tile([0, math.sin(math.radians(20)), math.cos(math.radians(20))], (50, 1))  # g, 20 deg of roll
+    q.on_imu({'t_ns': t.astype(np.uint64), 'gyro': np.zeros((50, 3)), 'acc': tilted})
+    assert euler(quat_to_R(q.markers['livox'].q))[0] == pytest.approx(math.radians(20))
+    q.on_imu(None)
+    assert q.markers['livox'].q is None
+    q.on_imu({'t_ns': t, 'gyro': np.zeros((50, 3)), 'acc': np.zeros((50, 3))})  # no gravity reading: ignored
+    assert q.markers['livox'].q is None
+    q.resize(340, 600)
+    assert not q.grab().isNull()

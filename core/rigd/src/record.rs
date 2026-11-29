@@ -71,6 +71,10 @@ pub struct Live {
     pub no_hesai: bool,
     #[arg(long)]
     pub no_livox: bool,
+    /// Streams to record, comma separated (default all): hesai, livox_points, livox_imu. A sensor is
+    /// opened if any of its streams is listed; the other streams of an opened sensor are not written.
+    #[arg(long, value_delimiter = ',', value_parser = parse_stream)]
+    pub streams: Option<Vec<String>>,
     /// Do not set PTP clock, sync angle and UDP sequence on the Hesai.
     #[arg(long)]
     pub no_configure: bool,
@@ -97,6 +101,31 @@ pub struct Live {
     /// Test hook: seconds to wait before starting the replay sensors (holds the `starting` state).
     #[arg(long, hide = true, default_value_t = 0.0)]
     pub replay_start_delay: f64,
+}
+
+const SELECTABLE: [&str; 3] = ["hesai", "livox_points", "livox_imu"];
+
+fn parse_stream(s: &str) -> Result<String, String> {
+    if SELECTABLE.contains(&s) {
+        Ok(s.to_string())
+    } else {
+        Err(format!("unknown stream {s:?}; rigd can record: {}", SELECTABLE.join(", ")))
+    }
+}
+
+impl Live {
+    /// Is stream `name` selected (`--streams`, default all)?
+    fn wants(&self, name: &str) -> bool {
+        self.streams.as_ref().is_none_or(|l| l.iter().any(|n| n == name))
+    }
+
+    fn hesai_on(&self) -> bool {
+        !self.no_hesai && self.wants("hesai")
+    }
+
+    fn livox_on(&self) -> bool {
+        !self.no_livox && (self.wants("livox_points") || self.wants("livox_imu"))
+    }
 }
 
 /// `rigd record`.
@@ -153,13 +182,13 @@ pub(crate) fn diag(msg: impl Display) {
 
 /// UDP port the data of record `kind` arrives on.
 fn data_port(kind: u8) -> u16 {
-    stream_by_kind(kind).expect("known kind").port
+    stream_by_kind(kind).and_then(|s| s.port).expect("known UDP kind")
 }
 
 /// `rec` None is preview: no session, nothing written but the status file.
 fn record(o: &Live, rec: Option<&Opts>, files: &RunFiles, stop: Arc<AtomicBool>) -> Result<i32> {
-    if o.no_hesai && o.no_livox {
-        bail!("--no-hesai and --no-livox: no sensor to run");
+    if !o.hesai_on() && !o.livox_on() {
+        bail!("no sensor to run (--no-hesai, --no-livox and --streams leave nothing)");
     }
     let tap_dropped = Arc::new(AtomicU64::new(0));
     let tap = match &o.tap {
@@ -175,26 +204,26 @@ fn record(o: &Live, rec: Option<&Opts>, files: &RunFiles, stop: Arc<AtomicBool>)
             Some(p) => Some(std::fs::read_to_string(p).with_context(|| format!("read {p:?}"))?),
             None => None,
         };
-        if !o.no_hesai {
+        if o.hesai_on() {
             sensors.push(Box::new(ReplaySensor::new("hesai", pcap.clone(), o.replay_loop, o.replay_rate, corr)));
         }
-        if !o.no_livox {
+        if o.livox_on() {
             sensors.push(Box::new(ReplaySensor::new("livox", pcap.clone(), o.replay_loop, o.replay_rate, None)));
         }
         std::thread::sleep(Duration::from_secs_f64(o.replay_start_delay.max(0.0)));
     } else {
         // The Livox is told to stream to --host-ip: if no interface has it, nothing would ever arrive.
-        if !o.no_livox {
+        if o.livox_on() {
             if let Err(e) = UdpSocket::bind((o.host_ip, 0)) {
                 diag(format_args!("--host-ip {} is not an address of this machine ({e}); add it to the rig interface or pass the right --host-ip", o.host_ip));
                 return Ok(EXIT_SENSOR);
             }
         }
         let mut ports = Vec::new();
-        if !o.no_hesai {
+        if o.hesai_on() {
             ports.push(data_port(KIND_HESAI));
         }
-        if !o.no_livox {
+        if o.livox_on() {
             ports.extend([DISCOVERY_PORT, data_port(KIND_LIVOX_POINTS), data_port(KIND_LIVOX_IMU), LIVOX_HOST_CMD_PORT]);
         }
         let busy = busy_report(&ports);
@@ -204,14 +233,14 @@ fn record(o: &Live, rec: Option<&Opts>, files: &RunFiles, stop: Arc<AtomicBool>)
             }
             return Ok(EXIT_PORT_BUSY);
         }
-        if !o.no_hesai {
+        if o.hesai_on() {
             let base = format!("http://{}", o.hesai_ip);
             if !o.no_configure {
                 hesai_extra = configure_hesai(&HesaiCgi::new(base.clone()));
             }
             sensors.push(Box::new(Hesai::new(o.hesai_ip, data_port(KIND_HESAI), HESAI_PTC_PORT, base)));
         }
-        if !o.no_livox {
+        if o.livox_on() {
             let found = match discover(o.host_ip, Some(o.livox_ip), Duration::from_secs(2)) {
                 Ok(f) => f,
                 Err(e) => {
@@ -255,7 +284,7 @@ fn record(o: &Live, rec: Option<&Opts>, files: &RunFiles, stop: Arc<AtomicBool>)
     if let Some(r) = rec {
         std::fs::create_dir_all(&r.root).with_context(|| format!("create {:?}", r.root))?;
         let mut w = SessionWriter::create(&r.root, &r.name, started).with_context(|| format!("create session in {:?}", r.root))?;
-        if let Err(e) = setup_session(&mut w, &sensors, &hesai_extra) {
+        if let Err(e) = setup_session(&mut w, o, &sensors, &hesai_extra) {
             drop(sensors);
             w.session.notes = format!("setup failed: {e}");
             let reason = io_stop_reason(&e);
@@ -283,7 +312,8 @@ fn record(o: &Live, rec: Option<&Opts>, files: &RunFiles, stop: Arc<AtomicBool>)
     let (ev_tx, ev_rx) = unbounded::<Value>();
     let writer = {
         let bytes = bytes.clone();
-        std::thread::spawn(move || writer_loop(session, rx, ev_rx, bytes, tap))
+        let kinds: Vec<u8> = rig_rec::STREAMS.iter().filter(|s| o.wants(s.name)).map(|s| s.kind).collect();
+        std::thread::spawn(move || writer_loop(session, rx, ev_rx, bytes, tap, kinds))
     };
     // Status goes through a detached printer thread: a stdout nobody reads must never stall the control
     // loop (signals, duration, disk stop). Never joined; lines are dropped while it is stuck.
@@ -460,11 +490,12 @@ fn configure_hesai(cgi: &HesaiCgi) -> Value {
 }
 
 /// Sensor metadata, side files and empty streams; then rewrites `session.json` so a crash keeps them.
-fn setup_session(w: &mut SessionWriter, sensors: &[Box<dyn Sensor>], hesai_extra: &Value) -> io::Result<()> {
+fn setup_session(w: &mut SessionWriter, o: &Live, sensors: &[Box<dyn Sensor>], hesai_extra: &Value) -> io::Result<()> {
     w.session.app_version = env!("CARGO_PKG_VERSION").into();
     w.session.clock_source = "pc_ptp".into();
     for s in sensors {
-        let m = with_configure_results(s.meta(), hesai_extra);
+        let mut m = with_configure_results(s.meta(), hesai_extra);
+        m.streams.retain(|n| o.wants(n));
         if m.id == "hesai" {
             if let Some(csv) = m.settings["correction_csv"].as_str() {
                 w.write_file("hesai_correction.dat", csv.as_bytes())?;
@@ -512,7 +543,7 @@ fn with_configure_results(mut m: SensorMeta, hesai_extra: &Value) -> SensorMeta 
     m
 }
 
-/// Owns the session (none in preview): writes every packet, then hands it to the tap, forwards events,
+/// Owns the session (none in preview): writes every packet of the selected `kinds`, then hands it to the tap, forwards events,
 /// flushes every 500 ms. Returns on the first write error (dropping `rx` unblocks the sensors) or once
 /// every sender is gone and the channel drained. Preview still drains `rx` and `ev`, so sensors never
 /// block and events don't pile up.
@@ -522,13 +553,14 @@ fn writer_loop(
     ev: Receiver<Value>,
     bytes: Arc<AtomicU64>,
     tap: Option<Tap>,
+    kinds: Vec<u8>,
 ) -> (Option<SessionWriter>, io::Result<()>) {
     // A panic still hands the writer back, so `finish` records stop_reason "error".
     let r = std::panic::catch_unwind(AssertUnwindSafe(|| -> io::Result<()> {
         loop {
             match rx.recv_timeout(TICK) {
                 Ok(p) => {
-                    if let Some(w) = &mut w {
+                    if let Some(w) = w.as_mut().filter(|_| kinds.contains(&p.kind)) {
                         let name = stream_by_kind(p.kind).map_or_else(|| format!("kind{}", p.kind), |s| s.name.to_string());
                         let h = RecHeader { host_rx_ns: p.host_rx_ns, sensor_ts_ns: p.sensor_ts_ns, sync: p.sync, kind: p.kind, len: 0 };
                         w.stream(&name, p.kind)?.append(h, &p.payload)?;

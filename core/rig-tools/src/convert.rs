@@ -19,7 +19,7 @@ pub fn parse_stamp(kind: u8, payload: &[u8], host_rx_ns: u64) -> Option<(u64, u8
     }
 }
 
-/// Per-stream arrays are indexed like `rig_rec::STREAMS`.
+/// Per-stream arrays are indexed like `rig_rec::STREAMS`; the three UDP streams come first there (serial ones have no pcap).
 pub struct Summary {
     pub dir: PathBuf,
     pub packets: [u64; 3],
@@ -37,7 +37,7 @@ struct State {
 impl State {
     fn new(root: &Path, name: &str, now: DateTime<Utc>) -> io::Result<Self> {
         let mut w = SessionWriter::create(root, name, now)?;
-        for st in STREAMS {
+        for st in STREAMS.iter().filter(|s| s.port.is_some()) {
             w.stream(st.name, st.kind)?;
         }
         Ok(Self { w, packets: [0; 3], malformed: [0; 3] })
@@ -76,7 +76,7 @@ pub fn convert(input: &Path, out_root: &Path, name: &str) -> io::Result<Summary>
                     .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad pcap timestamp"))?;
                 st = Some(State::new(out_root, name, now)?);
             }
-            match STREAMS.iter().position(|s| s.port == d.dst_port) {
+            match STREAMS.iter().position(|s| s.port == Some(d.dst_port)) {
                 Some(i) => st.as_mut().unwrap().record(i, d.ts_ns, &d.payload),
                 None => Ok(()),
             }

@@ -64,7 +64,7 @@ impl Sensor for ReplaySensor {
             loop {
                 // for_each_udp can't break early: once stopping, the callback skips the rest of the file.
                 let r = for_each_udp(&pcap, |d| {
-                    let Some(kind) = STREAMS.iter().find(|s| s.port == d.dst_port).map(|s| s.kind).filter(|k| kinds.contains(k)) else { return };
+                    let Some(kind) = STREAMS.iter().find(|s| s.port == Some(d.dst_port)).map(|s| s.kind).filter(|k| kinds.contains(k)) else { return };
                     if quit || sh.stop.load(Relaxed) {
                         return;
                     }

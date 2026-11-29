@@ -6,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 from PySide6.QtCore import QSize
-from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QCheckBox, QHBoxLayout, QLabel, QLineEdit, QPushButton, QVBoxLayout, QWidget
 
 from .. import calibration
 from ..icons import icon
@@ -21,6 +21,7 @@ from .tap import IMU_WINDOW_NS
 
 DROPOUT_S = 1.0  # no data for longer than this is a dropout (rigd's own event threshold is 250 ms)
 STALE_STATUS_S = 3.0  # a status older than this is not "now": the gap is measured to the wall clock instead
+STREAM_ROWS = (('hesai', 'Hesai points'), ('livox_points', 'Livox points'), ('livox_imu', 'Livox IMU'))
 UNSYNCED_WARNING = 'Lidars are not synced yet; timestamps will be marked unsynced'
 
 
@@ -189,11 +190,17 @@ class LiveScreen(QWidget):
         self.name.setPlaceholderText('session name')
         self.name.textChanged.connect(self.name_changed)
         self.path = ElidedLabel('meta')
-        streams = V(spacing=6)
-        for n in ('Hesai raw packets', 'Livox points', 'Livox IMU'):
-            tick = QLabel()
-            tick.setPixmap(icon('check', T['acc_ink'], 14).pixmap(14, 14))
-            streams.addLayout(H(tick, L(n, 'body'), None, L('RECORDED', 'meta')))
+        streams = V(L('Streams', 'meta'), spacing=6)
+        self.stream_boxes = {}
+        for name, label in STREAM_ROWS:
+            box = self.stream_boxes[name] = QCheckBox(label)
+            box.setChecked(name in self.settings.streams)
+            box.toggled.connect(self.streams_changed)
+            streams.addWidget(box)
+        for label in ('SBG Ellipse-D', 'ZED 2i ×2'):  # their drivers come with the devices (B2, B3)
+            box = QCheckBox(label)
+            box.setEnabled(False)
+            streams.addLayout(H(box, None, L('CONNECT IN DEVICES', 'meta')))
         self.sync_warn = L(UNSYNCED_WARNING, 'meta', wrap=True, color=T['warn'])
         self.rec = QPushButton('  Record')
         self.rec.setObjectName('rec')
@@ -202,12 +209,7 @@ class LiveScreen(QWidget):
         (a, self.elapsed, _), (b, self.size, self.eta) = ro('ELAPSED'), ro('NOT RECORDING')
         recording = V(L('Recording', 'h'), self.path, self.name, streams, self.sync_warn, self.rec, H(a, None, b), spacing=10)
 
-        more = QFrame()
-        more.setObjectName('tile')
-        more.setLayout(V(H(L('More sensors', 'h'), None, L('LATER BUILDS', 'meta')),
-                         L('GPS + PPS   ·   stereo / depth camera', 'meta'), spacing=4, margins=(14, 12, 14, 12)))
-        more.setEnabled(False)
-        return V(self.sensors_btn, self.alert, hesai, div(), livox, div(), recording, None, more, spacing=18)
+        return V(self.sensors_btn, self.alert, hesai, div(), livox, div(), recording, None, spacing=18)
 
     # ---------------------------------------------------------------- actions
     def name_changed(self, text):
@@ -220,6 +222,14 @@ class LiveScreen(QWidget):
         else:
             stamp = datetime.now(timezone.utc).strftime('%Y-%m-%d_%H-%M-%S')
             self.path.set_full(f"Saved to {tilde(Path(self.settings.recordings_root) / f'{stamp}_{safe_name(self.name.text())}')}")
+
+    def streams_changed(self):
+        names = [n for n, b in self.stream_boxes.items() if b.isChecked()]
+        if not names:  # rigd needs a stream: the last one can't be unticked
+            self.sender().setChecked(True)
+            return
+        self.settings.streams = names
+        self.rigd.restart_preview()  # a running preview picks the selection up (a recording is never touched)
 
     def toggle_preview(self):
         if self.v['mode'] == 'preview':
@@ -282,6 +292,8 @@ class LiveScreen(QWidget):
 
         # recording panel
         self.name.setEnabled(not rec and not busy)
+        for b in self.stream_boxes.values():
+            b.setEnabled(not rec and not busy)
         self.rec.setIcon(icon('circle-dot', T['rec'], 18, fill=T['rec']))
         self.rec.setText('  Stop recording' if rec else '  Record')
         self.rec.setEnabled(not busy)
