@@ -94,6 +94,10 @@ pub trait Sensor: Send {
     fn stop(&mut self);
     fn status(&self) -> SensorStatus;
     fn meta(&self) -> SensorMeta;
+    /// Sensor-specific status merged into its status-line entry (the SBG's GNSS and health); None for most.
+    fn detail(&self) -> Option<serde_json::Value> {
+        None
+    }
 }
 
 /// Send `pkt`, blocking on a full channel (never drop recorded data), adding the wait to `stalled_ns`

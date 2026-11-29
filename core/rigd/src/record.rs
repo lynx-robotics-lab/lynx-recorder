@@ -10,7 +10,7 @@ use chrono::Utc;
 use crossbeam_channel::{bounded, unbounded, Receiver, RecvTimeoutError, Sender};
 use rig_rec::{stream_by_kind, RecHeader, SensorMeta, SessionWriter, KIND_HESAI, KIND_LIVOX_IMU, KIND_LIVOX_POINTS};
 use rig_sensors::livox::{discover, DISCOVERY_PORT};
-use rig_sensors::{Hesai, HesaiCgi, Livox, RawPacket, Sensor, SensorStatus, SyncState};
+use rig_sensors::{Hesai, HesaiCgi, Livox, RawPacket, Sbg, Sensor, SensorStatus, SyncState};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::fmt::Display;
@@ -71,10 +71,16 @@ pub struct Live {
     pub no_hesai: bool,
     #[arg(long)]
     pub no_livox: bool,
-    /// Streams to record, comma separated (default all): hesai, livox_points, livox_imu. A sensor is
+    /// Streams to record, comma separated (default all): hesai, livox_points, livox_imu, sbg. A sensor is
     /// opened if any of its streams is listed; the other streams of an opened sensor are not written.
     #[arg(long, value_delimiter = ',', value_parser = parse_stream)]
     pub streams: Option<Vec<String>>,
+    /// SBG serial port (default: auto, the first ttyUSB* showing sbgECom frames, FTDI adapters first).
+    #[arg(long)]
+    pub sbg_port: Option<PathBuf>,
+    /// Set the SBG outputs on connect (IMU 200 Hz, EKF quaternion 50 Hz; RAM only, never saved). `--sbg-config false` keeps what it streams.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    pub sbg_config: bool,
     /// Do not set PTP clock, sync angle and UDP sequence on the Hesai.
     #[arg(long)]
     pub no_configure: bool,
@@ -103,7 +109,7 @@ pub struct Live {
     pub replay_start_delay: f64,
 }
 
-const SELECTABLE: [&str; 3] = ["hesai", "livox_points", "livox_imu"];
+const SELECTABLE: [&str; 4] = ["hesai", "livox_points", "livox_imu", "sbg"];
 
 fn parse_stream(s: &str) -> Result<String, String> {
     if SELECTABLE.contains(&s) {
@@ -125,6 +131,11 @@ impl Live {
 
     fn livox_on(&self) -> bool {
         !self.no_livox && (self.wants("livox_points") || self.wants("livox_imu"))
+    }
+
+    /// Never with a replay source: tests must not open (and configure) a real SBG on this machine.
+    fn sbg_on(&self) -> bool {
+        self.replay_pcap.is_none() && self.wants("sbg")
     }
 }
 
@@ -187,7 +198,7 @@ fn data_port(kind: u8) -> u16 {
 
 /// `rec` None is preview: no session, nothing written but the status file.
 fn record(o: &Live, rec: Option<&Opts>, files: &RunFiles, stop: Arc<AtomicBool>) -> Result<i32> {
-    if !o.hesai_on() && !o.livox_on() {
+    if !o.hesai_on() && !o.livox_on() && !o.sbg_on() {
         bail!("no sensor to run (--no-hesai, --no-livox and --streams leave nothing)");
     }
     let tap_dropped = Arc::new(AtomicU64::new(0));
@@ -256,6 +267,10 @@ fn record(o: &Live, rec: Option<&Opts>, files: &RunFiles, stop: Arc<AtomicBool>)
             let l = Livox::new(o.livox_ip, o.host_ip, LIVOX_CMD_PORT, LIVOX_HOST_CMD_PORT, points, imu).with_info(info);
             livox_events = Some(l.events());
             sensors.push(Box::new(l));
+        }
+        if o.sbg_on() {
+            // Fail-soft: no SBG is a "not connected" status, never a failed start.
+            sensors.push(Box::new(Sbg::new(o.sbg_port.clone(), o.sbg_config)));
         }
     }
 
@@ -370,10 +385,22 @@ fn record(o: &Live, rec: Option<&Opts>, files: &RunFiles, stop: Arc<AtomicBool>)
             }
         });
     };
-    // The recording keeps its own loss figures: each sensor's counters after it stopped.
+    // The recording keeps its own loss figures: each sensor's counters after it stopped. Settings learnt after
+    // the start (the SBG's port, device serial and output config) are refreshed too.
     for s in &sensors {
         if let Some(m) = w.session.sensors.iter_mut().find(|m| m.id == s.id()) {
+            let fresh = s.meta();
+            m.firmware = m.firmware.take().or(fresh.firmware);
+            if m.ip.is_empty() {
+                m.ip = fresh.ip;
+            }
+            for (k, v) in fresh.settings.as_object().into_iter().flatten() {
+                m.settings[k] = v.clone();
+            }
             m.settings["final_status"] = serde_json::to_value(s.status()).unwrap_or(Value::Null);
+            if let Some(d) = s.detail() {
+                m.settings["final_detail"] = d;
+            }
         }
     }
     // Force the final flush here so a failure decides the stop reason (finish would write "user" regardless).
@@ -401,6 +428,8 @@ fn sensor_info(m: &SensorMeta) -> Value {
         let spin_rpm = (spin.as_str() == Some("2")).then_some(600);
         json!({"model": m.model, "ip": m.ip, "firmware": m.firmware, "spin_code": spin, "spin_rpm": spin_rpm,
                "clock_source": body["ClockSource"], "return_mode": body["ReturnMode"]})
+    } else if m.id == "sbg" {
+        json!({"model": m.model, "port": s["port"], "baud": s["baud"], "firmware": m.firmware, "adapter_serial": s["adapter"]["serial"], "device_serial": s["device_serial"]})
     } else {
         json!({"model": m.model, "ip": m.ip, "serial": s["discovery"]["serial"], "fw_type": s["fw_type"]})
     }
@@ -774,7 +803,12 @@ fn main_loop(c: &Loop) -> &'static str {
             }
             let eta = rec.zip(free).and_then(|(r, free)| eta_full_s(&hist, free, r.min_free_bytes));
             let status_of = |id: &str| {
-                sensors.iter().position(|s| s.id() == id).map_or(Value::Null, |i| serde_json::to_value(&statuses[i]).unwrap_or(Value::Null))
+                let Some(i) = sensors.iter().position(|s| s.id() == id) else { return Value::Null };
+                let mut v = serde_json::to_value(&statuses[i]).unwrap_or(Value::Null);
+                if let (Some(o), Some(Value::Object(d))) = (v.as_object_mut(), sensors[i].detail()) {
+                    o.extend(d);
+                }
+                v
             };
             let backlog = tx.len() >= CHANNEL_CAP * 9 / 10;
             let stalled = statuses.iter().zip(&mut tracks).fold(backlog, |acc, (st, tr)| {
@@ -786,6 +820,7 @@ fn main_loop(c: &Loop) -> &'static str {
                 "t": now_ns as f64 / 1e9,
                 "hesai": status_of("hesai"),
                 "livox": status_of("livox"),
+                "sbg": status_of("sbg"),
                 "bytes": b,
                 "free_bytes": free,
                 "eta_full_s": eta,
