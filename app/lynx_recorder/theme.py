@@ -121,4 +121,13 @@ QMenu::item:disabled {{ color: {t['fg3']}; font-family: '{MONO}'; font-size: 11p
 QMenu::separator {{ height: 1px; background: {t['line']}; margin: 5px 0; }}
 QMenu::icon {{ padding-left: 6px; }}
 QScrollBar:vertical {{ background: transparent; width: 6px; }} QScrollBar::handle:vertical {{ background: {t['edge']}; }}
+QSlider::groove:horizontal {{ height: 2px; background: {t['edge']}; }}
+QSlider::sub-page:horizontal {{ background: {t['acc_line']}; }}
+QSlider::handle:horizontal {{ width: 10px; height: 10px; margin: -4px 0; border-radius: 5px; background: {t['acc_ink']}; }}
+QSlider::handle:horizontal:disabled {{ background: {t['fg4']}; }}
+#depthpanel QComboBox {{ background: {t['void']}; border: 1px solid {t['edge']}; border-radius: 3px; padding: 4px 8px;
+            font-family: '{MONO}'; font-size: 11px; letter-spacing: .6px; }}
+#depthpanel QComboBox:focus {{ border-color: {t['acc_line']}; }}
+#depthpanel QComboBox QAbstractItemView {{ background: {t['chrome']}; border: 1px solid {t['edge']}; selection-background-color: {t['raised']}; }}
+#depthpanel {{ background: {t['chrome']}; border-left: 1px solid {t['line']}; }}
 """

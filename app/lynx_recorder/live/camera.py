@@ -1,8 +1,8 @@
 """A ZED camera's live image: the left image lynx-zed publishes in shared memory (`zed/shm.py`), polled at ~15 Hz while
 visible, with rigd's view of the camera (fps, drops, state) drawn over it, and optionally the lidar points projected on it.
 `CameraStrip` is the Live tab's column (or row) of them beside the lidar view."""
-from PySide6.QtCore import QRect, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QImage, QPainter
+from PySide6.QtCore import QPointF, QRect, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen
 from PySide6.QtWidgets import QPushButton, QSizePolicy, QWidget
 
 from ..calib.camlidar_flow import K_of
@@ -28,13 +28,46 @@ def overlay(serial, st):
     return top, f"{(state or 'unknown').upper()}{': ' + err if err else ''}", False
 
 
+def draw_marks(p, box, marks, text):
+    """The measure tool on an image drawn in `box`: numbered points at normalised positions `marks`, a line between two,
+    and the readout `text` in the box's top-right corner."""
+    if not marks and not text:
+        return
+    p.save()
+    p.setRenderHint(QPainter.Antialiasing)
+    acc = QColor(MODES['Black']['acc_ink'])
+    pts = [QPointF(box.left() + nx * box.width(), box.top() + ny * box.height()) for nx, ny in marks]
+    if len(pts) == 2:
+        p.setPen(QPen(acc, 1.5, Qt.DashLine))
+        p.drawLine(pts[0], pts[1])
+    p.setFont(QFont(MONO, 8))
+    for i, q in enumerate(pts):
+        p.setPen(QPen(QColor(0, 0, 0), 3))
+        p.setBrush(Qt.NoBrush)
+        p.drawEllipse(q, 5, 5)
+        p.setPen(QPen(acc, 1.5))
+        p.drawEllipse(q, 5, 5)
+        p.drawLine(q - QPointF(9, 0), q + QPointF(9, 0))
+        p.drawLine(q - QPointF(0, 9), q + QPointF(0, 9))
+        p.drawText(q + QPointF(7, -7), str(i + 1))
+    if text:
+        w = p.fontMetrics().horizontalAdvance(text) + 14
+        r = QRectF(box.right() - w - 4, box.top() + 4, w, 16)
+        p.fillRect(r, QColor(0, 0, 0, 190))
+        p.setPen(acc)
+        p.drawText(r, Qt.AlignCenter, text)
+    p.restore()
+
+
 class CameraView(QWidget):
     doubleClicked = Signal()
+    clicked = Signal(float, float)  # a left click on the image, normalised (0..1) image position (the measure tool)
 
     def __init__(self, serial, parent=None):
         super().__init__(parent)
         self.serial, self.st, self.img, self.seq = serial, None, None, None
         self.proj = None  # (lidar points (N,3) in the Livox frame, T_cam_lidar 4x4): drawn on the image, range-coloured
+        self.marks, self.mark_text = [], None  # the measure tool's points (normalised) and readout
         self.setMinimumSize(200, 130)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         self.timer = QTimer(self, interval=POLL_MS, timeout=self.poll)
@@ -55,6 +88,19 @@ class CameraView(QWidget):
 
     def mouseDoubleClickEvent(self, e):
         self.doubleClicked.emit()
+
+    def mousePressEvent(self, e):
+        box = self.box()
+        if e.button() == Qt.LeftButton and self.img is not None and box.contains(e.position()):
+            self.clicked.emit((e.position().x() - box.x()) / box.width(), (e.position().y() - box.y()) / box.height())
+        super().mousePressEvent(e)
+
+    def box(self):
+        """Where the image is drawn (16:9 until one arrives: the overlay lines sit on its corners)."""
+        W, H = self.width(), self.height()
+        iw, ih = (self.img.width(), self.img.height()) if self.img is not None else (16, 9)
+        s = min(W / iw, H / ih)
+        return QRectF((W - iw * s) / 2, (H - ih * s) / 2, iw * s, ih * s)
 
     def set_projection(self, pts, T):
         """Project `pts` (Livox frame) with `T` onto the next images; None stops."""
@@ -86,15 +132,11 @@ class CameraView(QWidget):
     def paintEvent(self, e):
         p = QPainter(self)
         p.fillRect(self.rect(), QColor(T['void']))
-        W, H = self.width(), self.height()
-        s = min(W / 16, H / 9)  # the image's place (16:9 until one arrives): the overlay lines sit on its corners
-        box = QRectF((W - 16 * s) / 2, (H - 9 * s) / 2, 16 * s, 9 * s)
+        box = self.box()
         if self.img is not None:
-            s = min(W / self.img.width(), H / self.img.height())
-            w, h = self.img.width() * s, self.img.height() * s
-            box = QRectF((W - w) / 2, (H - h) / 2, w, h)
             p.setRenderHint(QPainter.SmoothPixmapTransform)
             p.drawImage(box, self.img)
+            draw_marks(p, box, self.marks, self.mark_text)
         top, bottom, live = overlay(self.serial, self.st)
         p.setFont(QFont(MONO, 8))
         for y, text, col in ((box.top() + 4, top, 'fg2'), (box.bottom() - 18, bottom, 'acc_ink' if live else 'warn' if self.st else 'fg3')):
