@@ -7,6 +7,23 @@ package file; `app/tests/test_version.py` keeps them equal. Release steps: add a
 
 ## [Unreleased]
 
+### Added
+- **Depth settings per camera** in the Live tab's Cameras viewer (a DEPTH SETTINGS side panel in each cell, like ZED
+  Depth Viewer), saved per serial; depth stays off by default and paused while recording:
+  - depth mode: PERFORMANCE, QUALITY, ULTRA, NEURAL LIGHT, NEURAL, NEURAL PLUS (all open on a ZED 2i with SDK 5.5); a
+    change re-opens the camera and the cell shows the switch; a NEURAL model not yet optimised for the GPU is prepared
+    first ("PREPARING … MODEL") while the image keeps running;
+  - confidence and texture confidence thresholds and "Fill holes (estimated depth, not measured)", applied live;
+  - depth range min / max and depth stabilization (re-open);
+  - presets FAST (NEURAL LIGHT), BALANCED (NEURAL), DENSE (NEURAL PLUS, confidence 100, fill) with the valid depth last
+    seen with each, and RESET TO DEFAULTS;
+  - colour range (auto or fixed), point cloud colour (image, depth, height), point size and density (full, 1/2, 1/4);
+  - live stats: valid depth %, median depth, depth fps and latency, the capture process's GPU memory; a warning when
+    depth is too heavy for the PC;
+  - measure tool: click a point for its depth and XYZ, two for the 3D distance;
+  - snapshots at full resolution to `snapshots/` in the recordings folder: point cloud (.ply) or depth (16-bit .png in
+    mm + float32 .npy in m), each with a .json of the intrinsics and settings.
+
 ## [0.2.0] - 2026-11-29
 
 New sensors: SBG Ellipse-D dual-antenna GNSS/INS and Stereolabs ZED 2i cameras, plus camera–lidar calibration and new
