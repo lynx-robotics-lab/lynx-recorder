@@ -19,6 +19,9 @@
   shm.want_snapshot asks for one full-resolution depth frame in shm.snap_path. With --record the camera is never
   re-opened (it would cut the SVO): depth runs only if it was asked for when recording started and DEPTH_WHILE_RECORDING
   allows it, else the status says `depth: paused`.
+- Viewer extras (shm.view_request, the UI's heartbeat flag): the RIGHT or SIDE_BY_SIDE image at the preview size in
+  shm.view_path, and the SDK's CONFIDENCE or NORMALS image of each depth grab in shm.measure_path. Nothing while not asked,
+  nor while recording.
 - Status JSON every 500 ms at shm.status_path(serial) (/run/user/<uid>/lynx-zed-<serial>.json), with the latest IMU
   orientation as `imu_quat_xyzw` (the SDK's fused IMU pose, camera frame: x right, y down, z forward), the magnetometer
   as `mag` ({heading_deg, state (sl.HEADING_STATE name), accuracy_deg, field_uT [x, y, z] calibrated}), and `intrinsics`:
@@ -279,7 +282,8 @@ class Capture:
             'updated_ns': 0,
         }
         self.status_file = shm.status_path(a.serial)
-        self.cam = self.shm = self.w_imu = self.w_frame = self.svo = self.ring = self.dshm = None
+        self.cam = self.shm = self.w_imu = self.w_frame = self.svo = self.ring = self.dshm = self.vshm = self.mshm = None
+        self.view_req = ('left', 'depth')  # shm.view_request: extra images the Cameras viewer shows
         self.cam_lock = threading.Lock()  # the grab thread re-opens the camera (depth) under it; the others call it under it
         self.depth_on, self.depth_err, self.drop_base, self.speed = False, None, 0, None
         self.dinit = None  # zdepth.init_params the camera is open with (None: no depth)
@@ -362,6 +366,8 @@ class Capture:
         dw = min(DEPTH_WIDTH, self.full[0])
         self.depth_res = (dw, round(self.full[1] * dw / self.full[0] / 2) * 2)
         self.dshm = shm.ShmWriter(shm.depth_path(a.serial), self.depth_res[0] * self.depth_res[1] * 7)
+        self.mshm = shm.ShmWriter(shm.measure_path(a.serial), self.depth_res[0] * self.depth_res[1] * 3)
+        self.vshm = shm.ShmWriter(shm.view_path(a.serial), 2 * self.full[0] * self.full[1] * 3)  # sparse until written
         return None
 
     def open_camera(self, dinit):
@@ -494,7 +500,7 @@ class Capture:
         flags_base = (FLAG_RECORDING if self.a.record else 0) | FLAG_EXPOSURE_ESTIMATED | (FLAG_EXPOSURE_CAPPED if self.ae else 0)
         last_ts = None
         full_req = self.a.preview_width <= 0
-        dmat, dimg = sl.Mat(), sl.Mat()
+        dmat, dimg, mimg, vmat = sl.Mat(), sl.Mat(), sl.Mat(), sl.Mat()
         every = max(1, round(self.a.fps / DEPTH_HZ))
         while not self.stop.is_set():
             rt.enable_depth = self.depth_on and self.frames % every == 0  # depth only for the grabs that publish it
@@ -528,6 +534,7 @@ class Capture:
             # preview
             if self.frames % 15 == 0:
                 full_req = self.a.preview_width <= 0 or os.path.exists(shm.full_res_flag(self.a.serial))
+                self.view_req = ('left', 'depth') if self.a.record else shm.view_request(self.a.serial)  # never cost recorded frames
                 if self.update_depth(shm.depth_request(self.a.serial)):
                     last_ts = None  # the re-open's pause is not a frame gap
                     continue
@@ -538,6 +545,10 @@ class Capture:
                     self.dshm.publish(dimg.get_data()[:, :, :3], ts, depth=dmat.get_data() / 1000)  # SDK depth is in mm
                     self.depth_n += 1
                     self.dlat.append(time.time_ns() - ts)
+                    m = self.view_req[1]
+                    if m != 'depth' and self.cam.retrieve_image(
+                            mimg, sl.VIEW.CONFIDENCE if m == 'confidence' else sl.VIEW.NORMALS, sl.MEM.CPU, dres) == sl.ERROR_CODE.SUCCESS:
+                        self.mshm.publish(mimg.get_data()[:, :, :3], ts)
                 if os.path.exists(shm.snap_flag(self.a.serial)):
                     self.snapshot(ts)
             fw, fh = self.full
@@ -546,6 +557,11 @@ class Capture:
             if self.cam.retrieve_image(mat, sl.VIEW.LEFT, sl.MEM.CPU, res) == sl.ERROR_CODE.SUCCESS:
                 img = mat.get_data()[:, :, :3]  # BGRA -> BGR
                 self.shm.publish(img, ts)
+                v = self.view_req[0]
+                if v != 'left' and self.cam.retrieve_image(
+                        vmat, sl.VIEW.RIGHT if v == 'right' else sl.VIEW.SIDE_BY_SIDE, sl.MEM.CPU,
+                        res if v == 'right' else sl.Resolution(2 * res.width, res.height)) == sl.ERROR_CODE.SUCCESS:
+                    self.vshm.publish(vmat.get_data()[:, :, :3], ts)
                 if self.ae and self.frames % 5 == 0:
                     upd = self.ae.update(float(img[::8, ::8].mean()))
                     if upd:
@@ -698,13 +714,13 @@ class Capture:
                 steps.append(self.cam.disable_recording)
             steps.append(self.cam.close)
         steps += [w.close for w in (self.w_imu, self.w_frame) if w]
-        steps += [w.close for w in (self.shm, self.ring, self.dshm, self.sshm) if w]
+        steps += [w.close for w in (self.shm, self.ring, self.dshm, self.sshm, self.vshm, self.mshm) if w]
         for f in steps:
             try:
                 f()
             except Exception as e:  # noqa: BLE001
                 self.error = self.error or f'closing: {type(e).__name__}: {e}'
-        self.cam = self.shm = self.ring = self.dshm = self.sshm = None
+        self.cam = self.shm = self.ring = self.dshm = self.sshm = self.vshm = self.mshm = None
 
 
 def main(argv=None):

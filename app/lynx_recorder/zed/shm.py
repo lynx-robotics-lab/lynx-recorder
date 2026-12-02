@@ -62,14 +62,12 @@ def depth_flag(serial):
 DEPTH_FRESH_S = 5.0  # the UI touches the flag every status tick: a crashed UI stops the GPU work within this
 
 
-def want_depth(serial, on, params=None):
-    """Ask for depth with `params` (a JSON-able dict; refreshes the flag, a heartbeat: call it again at least every
-    DEPTH_FRESH_S) or stop asking."""
-    p = depth_flag(serial)
-    if on:
+def _flag(p, obj):
+    """Write `obj` as JSON to flag file `p` (refreshing it), or remove it when `obj` is None."""
+    if obj is not None:
         tmp = f'{p}.{os.getpid()}.tmp'
         with open(tmp, 'w') as f:
-            json.dump(params or {}, f)
+            json.dump(obj, f)
         os.replace(tmp, p)  # a reader never sees half a file
     else:
         try:
@@ -78,11 +76,58 @@ def want_depth(serial, on, params=None):
             pass
 
 
-def depth_wanted(serial, now=None):
+def _fresh(p, now=None):
     try:
-        return (time.time() if now is None else now) - os.stat(depth_flag(serial)).st_mtime < DEPTH_FRESH_S
+        return (time.time() if now is None else now) - os.stat(p).st_mtime < DEPTH_FRESH_S
     except OSError:
         return False
+
+
+def want_depth(serial, on, params=None):
+    """Ask for depth with `params` (a JSON-able dict; refreshes the flag, a heartbeat: call it again at least every
+    DEPTH_FRESH_S) or stop asking."""
+    _flag(depth_flag(serial), (params or {}) if on else None)
+
+
+def depth_wanted(serial, now=None):
+    return _fresh(depth_flag(serial), now)
+
+
+VIEWS = ('left', 'right', 'sbs')  # the Cameras viewer's VIEW: left (the preview), right, left + right side by side
+MEASURES = ('depth', 'confidence', 'normals')  # its MEASURE: depth (the depth preview) or an SDK image of the same grab
+
+
+def view_flag(serial):
+    """Heartbeat flag (like depth_flag) holding {'view', 'measure'} while the UI shows more than LEFT and DEPTH."""
+    return f'/dev/shm/lynx-zed-{serial}.view'
+
+
+def view_path(serial):
+    """The RIGHT or SIDE_BY_SIDE image at the preview's height, while asked for."""
+    return f'/dev/shm/lynx-zed-{serial}-view'
+
+
+def measure_path(serial):
+    """The CONFIDENCE or NORMALS image at the depth preview's size, on the depth grabs, while asked for."""
+    return f'/dev/shm/lynx-zed-{serial}-measure'
+
+
+def want_view(serial, view='left', measure='depth'):
+    """Ask for the extra images `view` / `measure` need (a heartbeat, as want_depth); left + depth asks for nothing."""
+    _flag(view_flag(serial), None if (view, measure) == ('left', 'depth') else {'view': view, 'measure': measure})
+
+
+def view_request(serial, now=None):
+    """(view, measure) the UI asks for; ('left', 'depth') without a fresh, valid flag."""
+    if _fresh(view_flag(serial), now):
+        try:
+            with open(view_flag(serial)) as f:
+                d = json.load(f)
+            if isinstance(d, dict) and d.get('view') in VIEWS and d.get('measure') in MEASURES:
+                return d['view'], d['measure']
+        except (OSError, ValueError):
+            pass
+    return 'left', 'depth'
 
 
 def depth_request(serial, now=None):

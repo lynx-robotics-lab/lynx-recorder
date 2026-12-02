@@ -1,16 +1,16 @@
-"""A Cameras cell's DEPTH SETTINGS side panel, like ZED Depth Viewer's: presets, depth mode, confidence, fill, range and
-stabilization (sent to lynx-zed), the colour range and point-cloud options (drawn here), the measure tool and snapshots.
-Every edit calls `cell.edit(**changes)`; the cell saves the settings per camera and sends them on the next heartbeat."""
+"""A camera's DEPTH SETTINGS side panel in the Cameras viewer, like ZED Depth Viewer's: presets, depth mode, confidence,
+fill, range and stabilization (sent to lynx-zed), the depth map's colour range, the measure tool and snapshots. Every edit
+calls `cell.edit(**changes)`; the camera saves its settings and sends them on the next heartbeat. The point cloud's options
+are tickboxes on the cloud itself (cameras.CloudPane)."""
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QFrame, QGridLayout, QPushButton, QScrollArea, QSlider,
                                QVBoxLayout, QWidget)
 
 from ..display_panel import flag, spin
-from ..widgets import H, L, div, toggles
+from ..widgets import H, L, div
 from ..zed import depth as D
 
 PRESET_NAMES = (('fast', 'FAST'), ('balanced', 'BALANCED'), ('dense', 'DENSE'))
-DENSITY_NAMES = ('FULL', '1/2', '1/4')
 
 
 def slider(cb, tracking=True):
@@ -101,11 +101,6 @@ class DepthPanel(QScrollArea):
         self.chi = spin(0.1, 100, 0.5, ' m', lambda x: ed(cmap_max=x), 1)
         for sp in (self.clo, self.chi):
             sp.setFixedWidth(64)
-        self.colour = toggles(['RGB', 'DEPTH', 'HEIGHT'], 0, lambda i: ed(cloud_colour=D.CLOUD_COLOURS[i]))
-        self.size = spin(1, 10, 0.5, ' px', lambda x: ed(point_size=x))
-        self.size.setFixedWidth(64)
-        self.density = toggles(list(DENSITY_NAMES), 0, lambda i: ed(density=D.DENSITY[i]))
-        self.density.setToolTip('Cloud decimation: every pixel, every 2nd or every 4th (each way); at most 200 k points')
 
         self.measure = flag('MEASURE', 'Click a point on the image or depth for its depth and XYZ; click a second for the '
                             '3D distance between them', cell.set_measure)
@@ -121,16 +116,15 @@ class DepthPanel(QScrollArea):
 
         cap = lambda t: L(t, 'meta')
         valued = lambda t, val: H(cap(t), None, val, spacing=4)
-        v.addLayout(H(L('DEPTH SETTINGS', 'h'), None, button('×', 'Close', cell.toggle_panel), spacing=4))
+        self.title = L('DEPTH SETTINGS', 'h')
+        v.addLayout(H(self.title, None, button('×', 'Close', cell.toggle_panel), spacing=4))
         left = lambda *w: H(*w, None, spacing=0)
         for item in (cap('PRESET  ·  VALID DEPTH LAST SEEN'), self.presets, left(reset), div(),
                      cap('DEPTH MODE'), self.mode, L('re-opens the camera', 'meta'),
                      valued('CONFIDENCE', self.conf_v), self.conf, valued('TEXTURE CONFIDENCE', self.tconf_v), self.tconf,
                      self.fill, cap('RANGE  (re-opens)'), H(L('MIN', 'meta'), self.min, L('MAX', 'meta'), self.max, None, spacing=6),
                      valued('STABILIZATION  (re-opens)', self.stab_v), self.stab, div(),
-                     cap('COLOUR RANGE'), H(self.cauto, self.clo, self.chi, None, spacing=6), div(),
-                     cap('POINT CLOUD'), self.colour, H(L('POINT SIZE', 'meta'), self.size, None, spacing=6),
-                     H(L('DENSITY', 'meta'), self.density, spacing=6), div(),
+                     cap('DEPTH COLOUR RANGE'), H(self.cauto, self.clo, self.chi, None, spacing=6), div(),
                      left(self.measure, clear), left(self.save_cloud), left(self.save_depth), self.saved):
             (v.addLayout if not isinstance(item, QWidget) else v.addWidget)(item)
         v.addStretch(1)
@@ -139,7 +133,7 @@ class DepthPanel(QScrollArea):
     def sync(self, s):
         """Show settings `s` without echoing edits back."""
         ws = (self.mode, self.conf, self.tconf, self.fill, self.min, self.max, self.stab, self.cauto, self.clo, self.chi,
-              self.size, self.colour.group, self.density.group, self.presets.group)
+              self.presets.group)
         for w in ws:
             w.blockSignals(True)
         self.mode.setCurrentIndex(D.MODES.index(s['mode']))
@@ -157,9 +151,6 @@ class DepthPanel(QScrollArea):
         self.chi.setValue(s['cmap_max'])
         self.clo.setEnabled(not s['cmap_auto'])
         self.chi.setEnabled(not s['cmap_auto'])
-        self.size.setValue(s['point_size'])
-        self.colour.group.button(D.CLOUD_COLOURS.index(s['cloud_colour'])).setChecked(True)
-        self.density.group.button(D.DENSITY.index(s['density'])).setChecked(True)
         for i, (k, _) in enumerate(PRESET_NAMES):
             self.presets.group.button(i).setChecked(D.matches(k, s))
         for w in ws:

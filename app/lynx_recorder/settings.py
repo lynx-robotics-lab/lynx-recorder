@@ -228,3 +228,34 @@ class Settings:
     def set_depth_settings(self, serial, d):
         from .zed.depth import normalize
         self._set('zed/depth', json.dumps({**self._json('zed/depth'), str(serial): normalize(d)}))
+
+    def cam_view(self, serial):
+        """Camera `serial`'s (VIEW, MEASURE) in the Cameras viewer (zed.shm.VIEWS / MEASURES), ('left', 'depth') at first."""
+        from .zed.shm import MEASURES, VIEWS
+        d = self._json('zed/cam_view').get(str(serial))
+        d = d if isinstance(d, dict) else {}
+        return (d['view'] if d.get('view') in VIEWS else 'left', d['measure'] if d.get('measure') in MEASURES else 'depth')
+
+    def set_cam_view(self, serial, view, measure):
+        self._set('zed/cam_view', json.dumps({**self._json('zed/cam_view'), str(serial): {'view': view, 'measure': measure}}))
+
+    CAMS_WS = {'layout': 'one', 'active': None, 'shading': False, 'lidar': False, 'imu': True, 'voxel': False,
+               'point_size': 2.0, 'hidden': [], 'split': []}
+
+    @property
+    def cams_ws(self):
+        """The Cameras viewer's own options (CAMS_WS keys): ONE / ALL, the active camera, the point-cloud tickboxes, point
+        size, cameras hidden from the cloud, the image | cloud divider."""
+        d = self._json('zed/cams_ws')
+        out = dict(self.CAMS_WS)
+        for k, v in d.items():
+            if k in out and (v is None or isinstance(v, type(out[k])) or (k == 'active' and isinstance(v, int))
+                             or (k == 'point_size' and isinstance(v, (int, float)))):
+                out[k] = v
+        out['layout'] = out['layout'] if out['layout'] in ('one', 'all') else 'one'
+        out['point_size'] = min(10.0, max(1.0, float(out['point_size'])))
+        return out
+
+    @cams_ws.setter
+    def cams_ws(self, d):
+        self._set('zed/cams_ws', json.dumps(d))

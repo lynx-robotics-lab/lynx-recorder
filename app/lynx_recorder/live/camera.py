@@ -66,6 +66,7 @@ class CameraView(QWidget):
     def __init__(self, serial, parent=None):
         super().__init__(parent)
         self.serial, self.st, self.img, self.seq = serial, None, None, None
+        self.source = None  # another shared-memory image to show (the Cameras viewer's RIGHT / LEFT + RIGHT); None: left
         self.proj = None  # (lidar points (N,3) in the Livox frame, T_cam_lidar 4x4): drawn on the image, range-coloured
         self.marks, self.mark_text = [], None  # the measure tool's points (normalised) and readout
         self.setMinimumSize(200, 130)
@@ -116,7 +117,7 @@ class CameraView(QWidget):
     def poll(self):
         if not self.st or self.st.get('state') != 'running':
             return
-        r = shm.latest(self.serial)
+        r = shm.read(self.source) if self.source else shm.latest(self.serial)
         if r is None or r[2] == self.seq:
             return
         a, _, self.seq = r

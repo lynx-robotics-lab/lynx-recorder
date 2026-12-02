@@ -7,6 +7,17 @@ package file; `app/tests/test_version.py` keeps them equal. Release steps: add a
 
 ## [Unreleased]
 
+### Changed
+- **Cameras viewer laid out like ZED Depth Viewer, for any number of cameras:**
+  - top bar: ONE / ALL, the camera chooser (ID), resolution and fps of the chosen camera (restarts the preview; locked
+    while recording), its S/N and DEPTH SETTINGS;
+  - per camera: a DEPTH switch (off by default), a VIEW pane (LEFT, RIGHT, LEFT + RIGHT) and a MEASURE pane (DEPTH,
+    CONFIDENCE, NORMALS), stacked for one camera and side by side in a row each for ALL;
+  - one point cloud for all shown cameras with DEPTH SHADING, LIDAR VIEW, IMU ORIENTATION, CONFIDENCE 95 and VOXEL
+    DOWNSAMPLE tickboxes, a tickbox per camera, point size − / + and each camera's axes. Cameras calibrated to the lidar
+    are fused into one cloud; the others are placed beside it, and the cloud says so.
+- The point cloud's colour, point size and density left the DEPTH SETTINGS panel for the tickboxes on the cloud.
+
 ## [0.3.0] - 2026-12-02
 
 ZED Depth Viewer–style depth controls per camera.

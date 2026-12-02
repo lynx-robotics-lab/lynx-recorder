@@ -4,7 +4,7 @@ runs on the system python3 the ZED SDK installs into).
 A camera's settings are one flat dict (DEFAULTS). The UI saves it per serial and sends the capture part (`capture_params`)
 to lynx-zed inside the depth heartbeat flag (shm.want_depth). lynx-zed opens the camera with `init_params` (changing any of
 them re-opens the camera) and sets `runtime_params` on every grab (live). The rest (colour range, cloud colour, point size,
-density) only changes how the UI draws.
+only changes how the depth map is drawn (the point cloud's own options are the Cameras viewer's, settings.cams_ws).
 
 Depth maps are float32 metres, NaN / inf / <= 0 where the SDK has no depth. Camera frame: ZED left rectified, x right,
 y down, z forward (metres).
@@ -17,8 +17,6 @@ MODES = ('PERFORMANCE', 'QUALITY', 'ULTRA', 'NEURAL_LIGHT', 'NEURAL', 'NEURAL_PL
 MODE_LABELS = {'PERFORMANCE': 'PERFORMANCE', 'QUALITY': 'QUALITY', 'ULTRA': 'ULTRA', 'NEURAL_LIGHT': 'NEURAL LIGHT',
                'NEURAL': 'NEURAL', 'NEURAL_PLUS': 'NEURAL PLUS'}
 AI_MODEL = {'NEURAL_LIGHT': 'NEURAL_LIGHT_DEPTH', 'NEURAL': 'NEURAL_DEPTH', 'NEURAL_PLUS': 'NEURAL_PLUS_DEPTH'}  # sl.AI_MODELS
-CLOUD_COLOURS = ('rgb', 'depth', 'height')
-DENSITY = (1, 2, 4)  # cloud decimation: every pixel, every 2nd, every 4th (each way)
 
 DEFAULTS = {
     # lynx-zed, re-open (sl.InitParameters); 0 m = the SDK's own limit
@@ -26,7 +24,7 @@ DEFAULTS = {
     # lynx-zed, live (sl.RuntimeParameters); the SDK 5.5 defaults
     'confidence': 95, 'texture_confidence': 100, 'fill': False,
     # UI only
-    'cmap_auto': True, 'cmap_min': 0.5, 'cmap_max': 10.0, 'cloud_colour': 'rgb', 'point_size': 2.0, 'density': 1,
+    'cmap_auto': True, 'cmap_min': 0.5, 'cmap_max': 10.0,
 }
 INIT_KEYS = ('mode', 'min_m', 'max_m', 'stabilization')
 RUNTIME_KEYS = ('confidence', 'texture_confidence', 'fill')
@@ -65,9 +63,6 @@ def normalize(d):
         'cmap_auto': d.get('cmap_auto') if isinstance(d.get('cmap_auto'), bool) else D['cmap_auto'],
         'cmap_min': _num(d.get('cmap_min'), 0.0, 100.0, D['cmap_min']),
         'cmap_max': _num(d.get('cmap_max'), 0.1, 100.0, D['cmap_max']),
-        'cloud_colour': d.get('cloud_colour') if d.get('cloud_colour') in CLOUD_COLOURS else D['cloud_colour'],
-        'point_size': _num(d.get('point_size'), 1.0, 10.0, D['point_size']),
-        'density': d.get('density') if d.get('density') in DENSITY else D['density'],
     }
     if out['max_m'] and out['max_m'] <= out['min_m']:
         out['max_m'] = 0.0  # an empty range would give no depth at all: back to the SDK's limit

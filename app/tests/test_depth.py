@@ -26,10 +26,10 @@ def test_settings_default_per_camera_and_survive_garbage(qapp, xdg):
     assert Settings().depth_settings(1)['mode'] == 'NEURAL' and Settings().depth_settings(1)['fill']
     assert Settings().depth_settings(2) == D.DEFAULTS  # per serial
     bad = D.normalize({'mode': 'BOGUS', 'confidence': 150, 'texture_confidence': 'x', 'fill': 'yes', 'min_m': 5, 'max_m': 2,
-                       'stabilization': -3, 'density': 3, 'cloud_colour': 'pink', 'cmap_min': 4, 'cmap_max': 1, 'extra': 1})
+                       'stabilization': -3, 'cmap_min': 4, 'cmap_max': 1, 'extra': 1})
     assert bad['mode'] == 'NEURAL_LIGHT' and bad['confidence'] == 100 and bad['texture_confidence'] == 100
-    assert bad['fill'] is False and bad['max_m'] == 0 and bad['stabilization'] == 0 and bad['density'] == 1
-    assert bad['cloud_colour'] == 'rgb' and bad['cmap_max'] > bad['cmap_min'] and 'extra' not in bad
+    assert bad['fill'] is False and bad['max_m'] == 0 and bad['stabilization'] == 0
+    assert bad['cmap_max'] > bad['cmap_min'] and 'extra' not in bad
     s.q.setValue('zed/depth', '{not json')
     assert Settings().depth_settings(1) == D.DEFAULTS
 
@@ -39,8 +39,8 @@ def test_presets_map_to_parameters():
     assert (s['mode'], s['confidence'], s['fill']) == ('NEURAL_LIGHT', 95, False) and D.matches('fast', s)
     s = D.preset('balanced', s)
     assert (s['mode'], s['confidence'], s['fill']) == ('NEURAL', 95, False) and not D.matches('fast', s)
-    s = D.preset('dense', {**D.DEFAULTS, 'point_size': 4})
-    assert (s['mode'], s['confidence'], s['fill'], s['point_size']) == ('NEURAL_PLUS', 100, True, 4)  # UI settings kept
+    s = D.preset('dense', {**D.DEFAULTS, 'cmap_min': 4.0})
+    assert (s['mode'], s['confidence'], s['fill'], s['cmap_min']) == ('NEURAL_PLUS', 100, True, 4.0)  # UI settings kept
     assert D.matches('dense', s) and D.matches('fast', D.DEFAULTS)  # Fast is the defaults: lit on first open
 
 
@@ -128,16 +128,16 @@ def test_snapshot_files(tmp_path):
     assert all(os.path.basename(p).startswith('7_') for p in ply + out)
 
 
-def test_cloud_density_and_colours():
+def test_cloud_shading_and_voxel_downsample():
     depth = np.full((80, 100), 2.0, np.float32)
     bgr = np.zeros((80, 100, 3), np.uint8)
-    full, _ = C.depth_points(depth, bgr, K)
-    quarter, rgb = C.depth_points(depth, bgr, K, step=4)
-    assert len(full) == 8000 and len(quarter) == 20 * 25
-    assert np.array_equal(C.cloud_colours(quarter, rgb, 'rgb', (0, 1)), rgb)
-    near = C.cloud_colours(quarter, rgb, 'depth', (2.0, 5.0))
+    xyz, rgb = D.cloud(depth, bgr, K)
+    assert np.array_equal(C.shade(xyz[:, 2], rgb, False, (0, 1)), rgb)
+    near = C.shade(xyz[:, 2], rgb, True, (2.0, 5.0))
     assert np.array_equal(near[0], C.TURBO[0])  # 2 m at the near end of the scale
-    assert C.cloud_colours(quarter, rgb, 'height', None).shape == rgb.shape
+    vx, vc = C.voxel(xyz, rgb, 0.05)  # a 2 x 1.6 m patch at 2 cm spacing -> one point per 5 cm cell
+    assert len(vc) == len(vx) and 39 * 31 <= len(vx) <= 41 * 33
+    assert len(np.unique(np.floor(vx / 0.05), axis=0)) == len(vx)
 
 
 def fake_capture(monkeypatch, tmp_path, record=False):
@@ -228,6 +228,8 @@ def test_cell_panel_sends_settings_and_measures(qapp, xdg, tmp_path, monkeypatch
     monkeypatch.setattr(shm, 'depth_flag', lambda s: str(tmp_path / f'{s}.depth'))
     monkeypatch.setattr(shm, 'depth_path', lambda s: str(tmp_path / f'{s}-depth'))
     s = Settings()
+    monkeypatch.setattr(shm, 'view_flag', lambda s: str(tmp_path / f'{s}.view'))
+    monkeypatch.setattr(shm, 'measure_path', lambda s: str(tmp_path / f'{s}-measure'))
     s.set_view_mode(1234, 'depth')
     cell = C.CameraCell({'serial': 1234, 'resolution': 'HD720', 'fps': 30, 'enabled': True}, s)
     assert not cell.panel.isVisible() and cell.ds == D.DEFAULTS
@@ -255,5 +257,15 @@ def test_cell_panel_sends_settings_and_measures(qapp, xdg, tmp_path, monkeypatch
     assert len(cell.marks) == 1
     cell.panel.measure.click()
     assert cell.marks == [] and cell.depth.mark_text is None
+    # CONFIDENCE: the SDK's image of the grab replaces the coloured depth; asking for it is a heartbeat
+    cell.set_measure_kind('confidence')
+    assert shm.view_request(1234) == ('left', 'confidence')
+    mw = shm.ShmWriter(shm.measure_path(1234), 100 * 80 * 3)
+    mw.publish(np.full((80, 100, 3), 200, np.uint8), 2)
+    w.publish(np.zeros((80, 100, 3), np.uint8), 2, depth=np.full((80, 100), 2.0, np.float32))
+    cell.poll()
+    assert cell.depth.alt is not None and cell.depth.alt_caption.startswith('CONFIDENCE')
+    cell.set_depth(False)  # no depth: nothing extra asked for, the pane empties
+    assert shm.view_request(1234) == ('left', 'depth') and not shm.depth_wanted(1234) and cell.depth.alt is None
     w.close()
-    assert math.isclose(cell.ds['point_size'], D.DEFAULTS['point_size'])
+    mw.close()

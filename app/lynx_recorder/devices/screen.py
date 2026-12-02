@@ -147,6 +147,20 @@ def zed_serials(scan, view, settings):
     return list(dict.fromkeys(found))
 
 
+def store_zed(s, rigd, serial, resolution, fps, enabled=True):
+    """Store camera `serial` in settings `s`; enabling it selects its streams. A running preview restarts to apply it
+    (never a recording). The Devices tile's dialog and the Cameras viewer's pickers both land here."""
+    was = s.camera(serial)
+    cams = [c for c in s.cameras if c['serial'] != serial] + [{'serial': serial, 'resolution': resolution, 'fps': fps, 'enabled': enabled}]
+    s.cameras = sorted(cams, key=lambda c: c['serial'])
+    names = [n for n in s.streams if n not in zed_streams(serial)]
+    if enabled:
+        names += zed_streams(serial)
+    s.streams = names
+    if was != s.camera(serial) and rigd.view()['mode'] == 'preview':
+        rigd.restart_preview()
+
+
 def zed_tile_info(serial, scan, view, settings):
     """(status, is live, [(label, value)], [warnings]) of the tile of camera `serial`. `scan` None: not scanned yet."""
     scan = scan or {}
@@ -517,17 +531,7 @@ class DevicesScreen(QWidget):
             self.save_zed(serial, *d.values())
 
     def save_zed(self, serial, resolution, fps, enabled):
-        """Store the camera; enabling it selects its streams. A running preview restarts to apply it (never a recording)."""
-        s = self.settings
-        was = s.camera(serial)
-        cams = [c for c in s.cameras if c['serial'] != serial] + [{'serial': serial, 'resolution': resolution, 'fps': fps, 'enabled': enabled}]
-        s.cameras = sorted(cams, key=lambda c: c['serial'])
-        names = [n for n in s.streams if n not in zed_streams(serial)]
-        if enabled:
-            names += zed_streams(serial)
-        s.streams = names
-        if was != s.camera(serial) and self.rigd.view()['mode'] == 'preview':
-            self.rigd.restart_preview()
+        store_zed(self.settings, self.rigd, serial, resolution, fps, enabled)
         self.on_view(self.rigd.view())
 
     def save(self, ips, restart=False):

@@ -10,15 +10,8 @@ from lynx_recorder.live import cameras as C
 from lynx_recorder.live import imu as I
 from lynx_recorder.live.camera import strip_rects
 from lynx_recorder.settings import Settings
+from lynx_recorder.zed import depth as D
 from lynx_recorder.zed import shm
-
-
-@pytest.mark.parametrize('n, shape', [(0, (0, 0)), (1, (1, 1)), (2, (1, 2)), (3, (2, 2)), (4, (2, 2)), (5, (2, 3)),
-                                      (6, (2, 3)), (7, (3, 3)), (9, (3, 3)), (10, (3, 4))])
-def test_grid_shape(n, shape):
-    assert C.grid_shape(n) == shape
-    r, c = shape
-    assert r * c >= n
 
 
 def test_strip_tiles_fit_and_keep_16_9():
@@ -38,13 +31,56 @@ def test_depth_points_of_a_plane():
     depth[0, 0], depth[0, 1], depth[0, 2] = np.nan, np.inf, 0  # no depth there
     bgr = np.zeros((80, 100, 3), np.uint8)
     bgr[30, 60] = (10, 20, 30)
-    xyz, rgb = C.depth_points(depth, bgr, K)
+    xyz, rgb = D.cloud(depth, bgr, K)
+    frames, _ = C.cloud_frames([1], 1, {}, {}, imu=False)
+    xyz = C.apply(frames[1][0], xyz)
     assert len(xyz) == 80 * 100 - 3 and xyz.dtype == np.float32 and rgb.dtype == np.uint8
     assert np.allclose(xyz[:, 0], 2.0)  # 2 m in front of the camera is x = 2 in the viewport (x forward, y left, z up)
     i = 30 * 100 + 60 - 3  # pixel (u 60, v 30): 0.2 m right and 0.2 m up of the optical axis
     assert np.allclose(xyz[i], (2.0, -0.2, 0.2)) and tuple(rgb[i]) == (30, 20, 10)  # BGR -> RGB
-    xyz, _ = C.depth_points(depth, bgr, K, max_points=1000)
-    assert 0 < len(xyz) <= 1000
+
+
+def _T(R, t):
+    M = np.eye(4)
+    M[:3, :3], M[:3, 3] = R, t
+    return M
+
+
+def _rot(axis, deg):
+    c, s = math.cos(math.radians(deg)), math.sin(math.radians(deg))
+    i, j = [k for k in range(3) if k != axis]
+    R = np.eye(3)
+    R[i, i], R[i, j], R[j, i], R[j, j] = c, -s, s, c
+    return R
+
+
+def test_cameras_fuse_through_their_lidar_calibrations():
+    """A point seen by two calibrated cameras lands on one spot in the cloud; an uncalibrated camera goes beside; the lidar
+    goes through the active camera's calibration."""
+    T = {1: _T(_rot(1, 10), (0.1, -0.2, 0.05)), 2: _T(_rot(1, -35) @ _rot(0, 5), (-0.3, 0.1, 0.2))}  # T_cam_lidar
+    p_lidar = np.array([[2.0, 0.5, 0.3]])
+    seen = {s: C.apply(T[s], p_lidar) for s in T}  # the point in each camera's frame
+    frames, M_lidar = C.cloud_frames([1, 2, 3], 1, T, {}, imu=False)
+    a, b = C.apply(frames[1][0], seen[1]), C.apply(frames[2][0], seen[2])
+    assert frames[1][1] and frames[2][1] and np.allclose(a, b, atol=1e-6)
+    assert np.allclose(C.apply(M_lidar, p_lidar), a, atol=1e-6)
+    M3, fused = frames[3]
+    assert not fused and np.allclose(M3[:3, 3], (0, -C.BESIDE_M, 0))  # to the right of the active camera
+    frames, M_lidar = C.cloud_frames([1, 2], 2, {1: T[1]}, {}, imu=False)  # active camera not calibrated: nothing fused
+    assert M_lidar is None and not frames[1][1] and frames[2][1]
+
+
+def test_imu_orientation_levels_by_roll_and_pitch_only():
+    from lynx_recorder.orient import quat_from_euler
+    # a camera nose down 30 deg, rolled 10, yawed 70: its IMU quaternion in lynx-zed's camera frame (inverse of zed_quat)
+    w, bx, by, bz = quat_from_euler(math.radians(10), math.radians(-30), math.radians(70))
+    R = C.level_R((-by, -bz, bx, w))
+    fwd = R @ np.array([1.0, 0, 0])
+    assert math.isclose(fwd[2], -0.5, abs_tol=1e-9)  # straight ahead of it is 30 deg below the horizon
+    assert abs(fwd[1]) < 1e-9  # no yaw: forward stays in the x-z plane
+    M = C.cloud_frames([1], 1, {}, {1: (-by, -bz, bx, w)}, imu=True)[0][1][0]
+    ax, rgb = C.axes_points(M)
+    assert len(ax) == len(rgb) == 120 and np.allclose(ax[0], 0)
 
 
 def test_depth_colour_scale_and_invalid_pixels():
@@ -57,29 +93,44 @@ def test_depth_colour_scale_and_invalid_pixels():
     assert C.depth_range(np.full((4, 4), np.nan)) == (0.3, 10.0)
 
 
-def test_view_mode_defaults_to_image_and_depth_follows_the_switch(qapp, xdg, tmp_path, monkeypatch):
-    """First run: every camera shows IMAGE and asks for no depth. A depth mode keeps the flag fresh, IMAGE removes it, and
-    the choice is saved per camera."""
+def test_depth_defaults_off_and_follows_the_switch(qapp, xdg, tmp_path, monkeypatch):
+    """First run: every camera shows LEFT with no depth and asks for nothing. DEPTH keeps the flag fresh, off removes it,
+    and the choice is saved per camera. ONE shows the active camera, ALL every camera in compact rows."""
     monkeypatch.setattr(shm, 'depth_flag', lambda s: str(tmp_path / f'{s}.depth'))
+    monkeypatch.setattr(shm, 'view_flag', lambda s: str(tmp_path / f'{s}.view'))
     s = Settings()
-    assert s.view_mode(1234) == 'image'
-    cam = {'serial': 1234, 'resolution': 'HD720', 'fps': 30, 'enabled': True}
-    ws = C.CamerasWorkspace(s)
-    ws.sync([cam])
+    assert s.view_mode(1234) == 'image' and s.cam_view(1234) == ('left', 'depth')
+    cams = [{'serial': 1234, 'resolution': 'HD720', 'fps': 30, 'enabled': True},
+            {'serial': 5678, 'resolution': 'HD1080', 'fps': 15, 'enabled': True}]
+    modes = []
+    ws = C.CamerasWorkspace(s, lambda *a: modes.append(a))
+    ws.sync(cams)
     cell = ws.cells[1234]
-    assert cell.mode == 'image' and cell.cloud is None
+    assert ws.active == 1234 and not cell.depth_on and cell.isVisibleTo(ws) and not ws.cells[5678].isVisibleTo(ws)
     ws.on_status({'1234': {'state': 'running', 'fps': 30.0, 'dropped': 0, 'depth': 'off'}})
-    assert not os.path.exists(tmp_path / '1234.depth') and not shm.depth_wanted(1234)
-    cell.set_mode([m for m, _ in C.MODES].index('depth'))
+    assert not os.path.exists(tmp_path / '1234.depth') and not shm.depth_wanted(1234) and not os.path.exists(tmp_path / '1234.view')
+    cell.dbtn.click()
     assert shm.depth_wanted(1234) and Settings().view_mode(1234) == 'depth'
-    assert cell.depth.note == 'DEPTH OFF'  # lynx-zed has not switched yet
     ws.on_status({'1234': {'state': 'running', 'depth': 'paused'}})
     assert cell.depth.note == 'DEPTH PAUSED WHILE RECORDING'
-    cell.set_mode(0)
+    cell.set_view('sbs')
+    assert shm.view_request(1234) == ('sbs', 'depth') and Settings().cam_view(1234) == ('sbs', 'depth')
+    assert cell.image.source == shm.view_path(1234)
+    cell.dbtn.click()
     assert not os.path.exists(tmp_path / '1234.depth') and Settings().view_mode(1234) == 'image'
-    assert C.header_text(cam, {'state': 'running', 'fps': 29.97, 'dropped': 2, 'temperature_c': {'imu': 36.4}, 'link_mbps': 5000.0}) \
+    # the chooser and the pickers act on the active camera; ALL shows both, compact
+    ws.set_active(5678)
+    assert ws.cells[5678].isVisibleTo(ws) and not cell.isVisibleTo(ws) and ws.res.currentText() == 'HD1080'
+    ws.res.setCurrentText('HD720')
+    ws.mode_changed(True)
+    assert modes == [(5678, 'HD720', 15)]
+    ws.set_recording(True)
+    assert not ws.res.isEnabled()
+    ws.layout_t.group.button(1).click()
+    assert Settings().cams_ws['layout'] == 'all' and cell.isVisibleTo(ws) and ws.cam_ticks.isVisibleTo(ws)
+    assert C.header_text(cams[0], {'state': 'running', 'fps': 29.97, 'dropped': 2, 'temperature_c': {'imu': 36.4}, 'link_mbps': 5000.0}) \
         == '30.0 FPS  ·  2 DROPPED  ·  36.4 °C  ·  USB 3  ·  HD720 @ 30'
-    assert C.header_text(cam, None) == 'NOT RUNNING  ·  HD720 @ 30'
+    assert C.header_text(cams[0], None) == 'NOT RUNNING  ·  HD720 @ 30'
 
 
 def test_split_and_viewer_are_saved_and_restored(qapp, xdg):

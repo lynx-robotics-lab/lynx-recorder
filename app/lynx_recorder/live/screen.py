@@ -26,6 +26,7 @@ from ..viewport import VERTEX, PointViewport
 from ..widgets import ElidedLabel, H, L, V, div, panel, toggles
 from ..settings import zed_streams
 from .camera import CameraStrip
+from ..devices.screen import store_zed
 from .cameras import CamerasWorkspace
 from .imu import ImuWorkspace
 from .quality import QualityPanel
@@ -195,7 +196,8 @@ class LiveScreen(QWidget):
         self.split.splitterMoved.connect(self.save_split)
         lidar = QWidget()
         lidar.setLayout(V(self.split, self.imu, spacing=1, margins=(18, 6, 18, 18)))
-        self.cams_ws, self.imu_ws = CamerasWorkspace(self.settings), ImuWorkspace(self.settings)
+        self.cams_ws = CamerasWorkspace(self.settings, self.set_zed_mode)
+        self.imu_ws = ImuWorkspace(self.settings)
         self.pages = QStackedWidget()
         for w in (lidar, self.cams_ws, self.imu_ws):
             self.pages.addWidget(w)
@@ -268,6 +270,12 @@ class LiveScreen(QWidget):
         for s, v in self.strip.tiles.items():
             if s not in on:
                 v.set_projection(None, None)
+
+    def set_zed_mode(self, serial, resolution, fps):
+        """The Cameras viewer's resolution / fps pickers: stored as the Devices tile does; the preview restarts."""
+        cam = self.settings.camera(serial)
+        store_zed(self.settings, self.rigd, serial, resolution, fps, cam['enabled'] if cam else True)
+        self.sync_cameras()
 
     def sync_cameras(self):
         """Stream boxes and image views for the enabled cameras in the settings (rebuilt only when that set changes)."""
@@ -402,6 +410,7 @@ class LiveScreen(QWidget):
         self.hl = health(raw, self.grew, time.time())
         state, mode = v['state'], v['mode']
         rec = mode == 'record'
+        self.cams_ws.set_recording(rec)
         busy = state in ('starting', 'stopping')
         run = state == 'running'
 
@@ -546,6 +555,8 @@ class LiveScreen(QWidget):
         self.imu.set_data(f['imu'], f['imu_t'])
         self.quality.on_imu(f['imu'])
         self.imu_ws.on_frame(f)
+        if f['layers'] is not None and self.cams_ws.wants_lidar():
+            self.cams_ws.on_lidar(lidar_in_livox(f['layers'], self.tap.extrinsic))
         on = self.strip.projected()
         if on and f['layers'] is not None:
             pts = lidar_in_livox(f['layers'], self.tap.extrinsic)
