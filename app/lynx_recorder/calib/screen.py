@@ -533,7 +533,7 @@ class CalibScreen(QWidget):
 # ==================================================================== camera ↔ lidar
 class CamState:
     def __init__(self):
-        self.serial = self.flow = self.liv = None  # liv: newest Livox frame (Livox frame), for the overlay
+        self.serial = self.flow = self.liv = self.hes = None  # newest Livox / Hesai frame (both in the Livox frame), for the overlay
         self.hesai, self.overlay, self.auto = False, True, True
         self.drop, self.next_try, self.msg = [], 0.0, ('', None)
 
@@ -756,7 +756,9 @@ class CamLidarPage(QWidget):
             pts = apply(Ti, by['liv']) if Ti is not None else np.asarray(by['liv'], float)
             self.st.liv = pts
         if self.st.hesai and Ti is not None and by.get('hes') is not None and starts.get('hes') and len(by['hes']):
-            h = apply(Ti, by['hes'])
+            h = self.st.hes = apply(Ti, by['hes'])
+        elif not self.st.hesai:
+            self.st.hes = None
         if self.st.flow and (pts is not None or h is not None):
             self.st.flow.lidar(time.monotonic(), np.empty((0, 3)) if pts is None else pts, h)
 
@@ -802,8 +804,9 @@ class CamLidarPage(QWidget):
             if cap[0] is None:
                 st.next_try = t + 1.0  # a failed segmentation is retried once a second, not on every frame
         out = mark(img, d)
-        if st.overlay and f.T is not None and st.liv is not None:  # this solve, else the saved calibration or the provisional one
-            out = CF.overlay(out, st.liv, f.T, f.K, radius=3)
+        pts = [p for p in (st.liv, st.hes) if p is not None]
+        if st.overlay and f.T is not None and pts:  # this solve, else the saved calibration or the provisional one
+            out = CF.overlay(out, np.concatenate(pts), f.T, f.K, radius=3)
         return out, d, cap
 
     def capture(self):
@@ -840,7 +843,8 @@ class CamLidarPage(QWidget):
         self.r_still.setText(f'{min(still, 9.9):.1f}' if d['ok'] else '—')
         for lab in (self.r_corners, self.r_fit, self.r_dist, self.r_still):
             tint(lab, 'acc_ink' if d['ok'] else 'fg4')
-        self.image.set_image(img, 'BOARD  ·  ' + ('OK' if d['ok'] else d['reason'].upper()))
+        later = '  ·  LIDAR OVERLAY AFTER 3 TILTED POSES' if self.st.overlay and f.T is None else ''
+        self.image.set_image(img, 'BOARD  ·  ' + ('OK' if d['ok'] else d['reason'].upper()) + later)
 
     def solve(self, drop):
         self.st.drop = list(drop)

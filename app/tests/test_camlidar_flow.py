@@ -250,7 +250,10 @@ def test_calibrate_screen_camera_mode(qapp, xdg, monkeypatch):
     page.on_frame({'layers': [('liv', fused(), None, None), ('hes', fused(), None, None)], 'starts': {'hes': [9], 'liv': []}})
     f = page.st.flow.acc.frames[-1]
     assert len(page.st.flow.acc.frames) == 2 and len(f[1]) == 0 and np.allclose(f[2], liv, atol=1e-5)  # Hesai alone, into the Livox frame
+    assert np.allclose(page.st.hes, liv, atol=1e-5)  # kept for the overlay too
     page.hes_c.setChecked(False)
+    page.on_frame({'layers': [('liv', fused(), None, None)], 'starts': {'hes': [], 'liv': []}})
+    assert page.st.hes is None
     # poses, a solve and the overlay
     rng = np.random.default_rng(2)
     for yaw, pitch, c in ((25, 20, 1.6), (30, 0, 2.2), (-30, 0, 2.0), (0, 30, 2.3), (0, -30, 2.2), (25, 25, 2.4), (-25, -25, 1.8)):
