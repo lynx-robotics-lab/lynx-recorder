@@ -911,7 +911,7 @@ class CamerasWorkspace(QWidget):
             self.boxes.adjustSize()
             self.boxes.setFixedWidth(min(300, self.cloud.width()))
             self.zoom.adjustSize()
-            self.zoom.move(0, self.cloud.height() - self.zoom.height())
+            self.zoom.move(0, self.cloud.height() - self.zoom.height() - 22)  # above the viewport's point-count line
             self.place_panel()
         return False
 
@@ -975,9 +975,9 @@ class CamerasWorkspace(QWidget):
             if not fused:
                 beside.append(str(c.serial))
             c.fresh = False
-            ax, ac = axes_points(M)
-            layers.append((f'axes{c.serial}', ax, None, ac))
+            ax, ac = axes_points(M)  # in the camera's layer: the count line reads 'ZED <serial> n'
             if c not in with_depth:
+                layers.append((f'ZED {c.serial}', ax, None, ac))
                 continue
             bgr, depth = c.frame
             h, w = depth.shape
@@ -987,7 +987,7 @@ class CamerasWorkspace(QWidget):
             xyz = apply(M, xyz)
             if self.opt['voxel']:
                 xyz, rgb = voxel(xyz, rgb)
-            layers.append((f'cam{c.serial}', xyz, None, np.ascontiguousarray(rgb)))
+            layers.append((f'ZED {c.serial}', np.vstack([xyz, ax]), None, np.ascontiguousarray(np.vstack([rgb, ac]))))
         if self.opt['lidar'] and M_lidar is not None and self.lidar is not None and len(self.lidar):
             layers.append(('liv', apply(M_lidar, np.asarray(self.lidar, float)), None, None))
         self.cloud.set_layers(layers)
