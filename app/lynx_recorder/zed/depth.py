@@ -31,14 +31,13 @@ DEFAULTS = {
 INIT_KEYS = ('mode', 'min_m', 'max_m', 'stabilization')
 RUNTIME_KEYS = ('confidence', 'texture_confidence', 'fill')
 
-# name -> overrides of DEFAULTS; Dense falls back to the best mode that opens (see `preset`). Fast and Balanced keep the
+# name -> overrides of DEFAULTS (all six modes open on a ZED 2i with SDK 5.5). Fast and Balanced keep the
 # SDK's confidence 95: measured on two ZED 2i (SDK 5.5), confidence 50 left 1-37 % of the pixels in the NEURAL modes.
 PRESETS = {
     'fast': {'mode': 'NEURAL_LIGHT', 'confidence': 95, 'fill': False},
     'balanced': {'mode': 'NEURAL', 'confidence': 95, 'fill': False},
     'dense': {'mode': 'NEURAL_PLUS', 'confidence': 100, 'fill': True},
 }
-BEST_FIRST = ('NEURAL_PLUS', 'NEURAL', 'NEURAL_LIGHT', 'ULTRA', 'QUALITY', 'PERFORMANCE')
 
 
 def _num(v, lo, hi, default, kind=float):
@@ -77,18 +76,14 @@ def normalize(d):
     return out
 
 
-def preset(name, current, available=MODES):
-    """`current` with preset `name` applied; a mode that does not open here becomes the best one that does."""
-    s = normalize({**current, **PRESETS[name]})
-    if s['mode'] not in available:
-        s['mode'] = next((m for m in BEST_FIRST if m in available), DEFAULTS['mode'])
-    return s
+def preset(name, current):
+    """`current` with preset `name` applied (the UI-only settings kept)."""
+    return normalize({**current, **PRESETS[name]})
 
 
 def matches(name, s):
-    """`s` is what preset `name` sets (mode aside for Dense, which may have fallen back)."""
-    p = PRESETS[name]
-    return all(s.get(k) == v for k, v in p.items() if not (name == 'dense' and k == 'mode'))
+    """`s` is what preset `name` sets."""
+    return all(s.get(k) == v for k, v in PRESETS[name].items())
 
 
 def capture_params(s):

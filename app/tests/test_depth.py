@@ -41,8 +41,7 @@ def test_presets_map_to_parameters():
     assert (s['mode'], s['confidence'], s['fill']) == ('NEURAL', 95, False) and not D.matches('fast', s)
     s = D.preset('dense', {**D.DEFAULTS, 'point_size': 4})
     assert (s['mode'], s['confidence'], s['fill'], s['point_size']) == ('NEURAL_PLUS', 100, True, 4)  # UI settings kept
-    s = D.preset('dense', D.DEFAULTS, available=('PERFORMANCE', 'NEURAL'))  # the best mode that opens
-    assert s['mode'] == 'NEURAL' and D.matches('dense', s)
+    assert D.matches('dense', s) and D.matches('fast', D.DEFAULTS)  # Fast is the defaults: lit on first open
 
 
 def test_init_and_runtime_parameters_for_lynx_zed():
@@ -194,7 +193,17 @@ def test_lynx_zed_prepares_a_model_first(monkeypatch, tmp_path):
     go.set()
     c.prep.join(5)
     assert c.update_depth(s) and opened == [D.init_params(s)] and c.depth_state() == 'on'
-    c.update_depth(None)
+    # asked for another model while depth is on: 'preparing' wins over 'on', and depth off is still followed
+    other = {**s, 'mode': 'NEURAL'}
+    ready['v'], go = False, threading.Event()
+    monkeypatch.setattr(cap.sl, 'AI_MODELS', N(NEURAL_DEPTH='m', NEURAL_PLUS_DEPTH='m'))
+    assert not c.update_depth(other) and c.depth_state() == 'preparing' and c.depth_on
+    assert c.update_depth(None) and opened[-1] is None and c.depth_state() == 'preparing'
+    go.set()
+    c.prep.join(5)
+    shm.want_depth(5, False)
+    assert c.depth_state() == 'off'
+    shm.want_depth(5, True, s)
     ready['v'], go = False, threading.Event()
     go.set()
     monkeypatch.setattr(cap.sl, 'optimize_ai_model', lambda m, g: 'NO_GPU')

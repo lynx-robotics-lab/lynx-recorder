@@ -36,7 +36,6 @@ class DepthPanel(QScrollArea):
         super().__init__()
         self.cell = cell
         self.setObjectName('depthpanel')
-        self.setFixedWidth(self.WIDTH)
         self.setWidgetResizable(True)
         self.setFrameShape(QFrame.NoFrame)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -49,7 +48,7 @@ class DepthPanel(QScrollArea):
 
         tips = {'fast': 'NEURAL LIGHT, SDK confidence, no fill: the lightest neural depth',
                 'balanced': 'NEURAL, SDK confidence, no fill',
-                'dense': 'NEURAL PLUS (or the best mode that opens), confidence 100, fill holes: the most pixels, some estimated'}
+                'dense': 'NEURAL PLUS, confidence 100, fill holes: the most pixels, some of them estimated'}
         self.presets = QWidget()  # the presets, each with the valid depth last seen with it underneath
         g = QGridLayout(self.presets)
         g.setContentsMargins(0, 0, 0, 0)

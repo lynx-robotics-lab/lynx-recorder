@@ -433,7 +433,8 @@ class Capture:
         else:
             self.rt_depth = zdepth.runtime_params(req)
         want = None if req is None else zdepth.init_params(req)
-        if self.a.record or want == self.dinit or (want and want == self.err_init) or (self.prep and self.prep.is_alive()):
+        preparing = self.prep and self.prep.is_alive()  # the model can't be cancelled: only depth off is followed meanwhile
+        if self.a.record or want == self.dinit or (want and want == self.err_init) or (preparing and want):
             return False
         if want and not model_ready(want['depth_mode']):
             self.publish(depth='preparing', depth_target=want['depth_mode'], depth_switch_ns=time.time_ns())
@@ -457,10 +458,10 @@ class Capture:
             self.depth_err, self.err_init = f'could not prepare the {mode} depth model: {err}', dinit
 
     def depth_state(self):
+        if self.prep and self.prep.is_alive():
+            return 'preparing'  # even with the previous mode still on: the cell must say why the new one is not there
         if self.depth_on:
             return 'on'
-        if self.prep and self.prep.is_alive():
-            return 'preparing'
         if self.depth_err:
             return 'error'
         if not shm.depth_wanted(self.a.serial):

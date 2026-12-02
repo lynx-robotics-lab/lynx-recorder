@@ -343,14 +343,15 @@ class CameraCell(QFrame):
         self.split.setHandleWidth(3)
         self.split.addWidget(self.image)
         self.split.addWidget(self.depth)
-        self.panel = DepthPanel(self)
+        self.panel = DepthPanel(self)  # floats over the right of the panes (placed in resizeEvent): no width forced on the grid
+        self.panel.setParent(self)
         self.panel.hide()
         self.panel.sync(self.ds)
         self.panel.set_valid(self.seen)
         self.panel.set_depth_live(False)
         head = V(H(L(f'ZED 2i  {self.serial}', 'h'), None, self.modes, self.gear, spacing=14), self.meta, self.dstats, self.heavy,
                  spacing=2)  # meta: the cell's full width
-        v = V(head, H(self.split, self.panel, spacing=0), spacing=8, margins=(10, 8, 10, 10))
+        v = V(head, self.split, spacing=8, margins=(10, 8, 10, 10))
         v.setStretch(1, 1)
         self.setLayout(v)
         self.timer = QTimer(self, interval=DEPTH_POLL_MS, timeout=self.poll)
@@ -396,6 +397,17 @@ class CameraCell(QFrame):
     def toggle_panel(self):
         self.panel.setVisible(not self.panel.isVisible())
         self.gear.setChecked(self.panel.isVisible())
+        self.place_panel()
+
+    def place_panel(self):
+        g = self.split.geometry()
+        w = min(DepthPanel.WIDTH, g.width())
+        self.panel.setGeometry(g.right() + 1 - w, g.top(), w, g.height())
+        self.panel.raise_()
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self.place_panel()
 
     def edit(self, **kw):
         self.set_settings({**self.ds, **kw})
