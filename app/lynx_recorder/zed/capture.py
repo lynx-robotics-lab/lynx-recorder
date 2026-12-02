@@ -11,11 +11,14 @@
 - IMU ring: every IMU sample (with the newest magnetometer, barometer and temperature) in /dev/shm/lynx-zed-<serial>-imu
   for the live plots (shm.ImuRingWriter).
 - Depth preview (off by default): while shm.depth_wanted(serial) (the UI's heartbeat flag) the camera is re-opened with
-  DEPTH_MODE and a <= DEPTH_WIDTH px BGR image + float32 depth (m) go to /dev/shm/lynx-zed-<serial>-depth at about
-  DEPTH_HZ; depth is computed only on those grabs. When the flag goes away the camera is re-opened without depth (no GPU
-  work, no depth memory). A re-open takes ~1.6 s of preview. With --record the camera is never re-opened (it would cut
-  the SVO): depth runs only if it was asked for when recording started and DEPTH_WHILE_RECORDING allows it, else the
-  status says `depth: paused`.
+  the flag's settings (zed/depth.py: mode, range and stabilization re-open; confidence, texture confidence and fill mode
+  apply on the next grab) and a <= DEPTH_WIDTH px BGR image + float32 depth (m) go to /dev/shm/lynx-zed-<serial>-depth at
+  about DEPTH_HZ; depth is computed only on those grabs. When the flag goes away the camera is re-opened without depth (no
+  GPU work, no depth memory). A re-open takes ~2 s of preview. A NEURAL model the SDK has not yet optimised for this GPU
+  is optimised first in a side thread (status `depth: preparing`, minutes, once per GPU) while the image keeps coming.
+  shm.want_snapshot asks for one full-resolution depth frame in shm.snap_path. With --record the camera is never
+  re-opened (it would cut the SVO): depth runs only if it was asked for when recording started and DEPTH_WHILE_RECORDING
+  allows it, else the status says `depth: paused`.
 - Status JSON every 500 ms at shm.status_path(serial) (/run/user/<uid>/lynx-zed-<serial>.json), with the latest IMU
   orientation as `imu_quat_xyzw` (the SDK's fused IMU pose, camera frame: x right, y down, z forward), the magnetometer
   as `mag` ({heading_deg, state (sl.HEADING_STATE name), accuracy_deg, field_uT [x, y, z] calibrated}), and `intrinsics`:
@@ -40,6 +43,7 @@ import threading
 import time
 
 from lynx_recorder.system.usb import USB3_SPEED, ZED2I_MODES, ZED_VENDOR, scan, zed_budget_mbps
+from lynx_recorder.zed import depth as zdepth
 from lynx_recorder.zed import shm
 
 try:
@@ -68,12 +72,27 @@ _SENSOR = {
 
 # Below USB 3 the ZED 2i only streams small modes. ponytail: ~35 MB/s is the practical USB 2 rate, not measured on a ZED.
 USB2_MBPS = 35.0
-DEPTH_MODE = 'NEURAL_LIGHT'  # SDK 5.5: opens in ~1.6 s on this rig, held 60 fps at HD720 (PERFORMANCE is the older stereo matcher)
 DEPTH_WIDTH = 640
 DEPTH_HZ = 15
 DEPTH_WHILE_RECORDING = False
 REBOOT_WAIT_S = 30  # a rebooted ZED 2i is listed again after about 8 s
 TARGET_MEAN = 110  # preview mean brightness (0-255) the capped exposure steers to: about what the SDK's auto picks
+
+
+def model_ready(mode):
+    """The SDK's AI model for depth `mode` is downloaded and optimised for GPU 0 (True for the non-neural modes, and when
+    the SDK cannot tell: the open then reports it)."""
+    try:
+        st = sl.check_ai_model_status(getattr(sl.AI_MODELS, zdepth.AI_MODEL[mode]), 0)
+        return bool(st['downloaded'] and st['optimized'])
+    except (KeyError, AttributeError, TypeError, RuntimeError):
+        return True
+
+
+def apply_params(obj, params):
+    """Set `params` (from zdepth.init_params / runtime_params) on an sl.InitParameters or sl.RuntimeParameters."""
+    for k, v in params.items():
+        setattr(obj, k, getattr(sl.DEPTH_MODE, v) if k == 'depth_mode' else v)
 
 
 def pack_frame(frame_number, image_ts_ns, exposure_us, gain, flags):
@@ -254,13 +273,20 @@ class Capture:
             'imu_hz': 0.0, 'temperature_c': {}, 'link_mbps': None, 'exposure_pct': None, 'exposure_us': None,
             'gain': None, 'exposure_cap_ms': a.exposure_cap_ms, 'exposure_mode': None, 'recording': a.record,
             'svo_bytes': 0, 'rpk_bytes': 0, 'imu_records': 0, 'latency_ms': None, 'priority': None,
-            'imu_quat_xyzw': None, 'mag': None, 'intrinsics': None, 'depth': 'off', 'depth_mode': DEPTH_MODE, 'depth_error': None, 'clock': None, 'preview': shm.shm_path(a.serial), 'state': 'opening', 'error': None, 'pid': os.getpid(),
+            'imu_quat_xyzw': None, 'mag': None, 'intrinsics': None, 'depth': 'off', 'depth_mode': None, 'depth_error': None,
+            'depth_settings': None, 'depth_target': None, 'depth_switch_ns': None, 'depth_open_s': None, 'depth_fps': 0.0,
+            'depth_latency_ms': None, 'depth_hz_target': min(DEPTH_HZ, a.fps), 'snapshot': None, 'clock': None, 'preview': shm.shm_path(a.serial), 'state': 'opening', 'error': None, 'pid': os.getpid(),
             'updated_ns': 0,
         }
         self.status_file = shm.status_path(a.serial)
         self.cam = self.shm = self.w_imu = self.w_frame = self.svo = self.ring = self.dshm = None
         self.cam_lock = threading.Lock()  # the grab thread re-opens the camera (depth) under it; the others call it under it
         self.depth_on, self.depth_err, self.drop_base, self.speed = False, None, 0, None
+        self.dinit = None  # zdepth.init_params the camera is open with (None: no depth)
+        self.err_init = None  # the depth settings whose open failed: not retried until the request changes
+        self.rt_depth = zdepth.runtime_params({})
+        self.prep = None  # thread optimising a NEURAL model
+        self.depth_n, self.dlat, self.sshm = 0, [], None
         self.mag_ut, self.baro_hpa = (math.nan,) * 3, math.nan  # newest values, repeated into each IMU ring record
         self.frames = self.gap_frames = self.duplicates = self.imu_n = 0
         self.errors = collections.Counter()
@@ -309,7 +335,14 @@ class Capture:
         err = check_link(a.resolution, a.fps, speed)
         if err:
             return err
-        err = self.open_camera(shm.depth_wanted(a.serial) and (not a.record or DEPTH_WHILE_RECORDING))
+        req = shm.depth_request(a.serial) if not a.record or DEPTH_WHILE_RECORDING else None
+        if req is not None:
+            self.rt_depth = zdepth.runtime_params(req)
+        dinit = None if req is None else zdepth.init_params(req)
+        err = self.open_camera(dinit if dinit is None or model_ready(dinit['depth_mode']) else None)
+        if err and dinit:
+            self.depth_err, self.err_init = err, dinit
+            err = self.open_camera(None)
         if err:
             return err
         if a.record:
@@ -331,17 +364,20 @@ class Capture:
         self.dshm = shm.ShmWriter(shm.depth_path(a.serial), self.depth_res[0] * self.depth_res[1] * 7)
         return None
 
-    def open_camera(self, depth):
-        """Open the camera (with DEPTH_MODE when `depth`), check the mode it opened in, publish its intrinsics and set up
-        exposure. None or the reason it failed."""
-        a, speed = self.a, self.speed
+    def open_camera(self, dinit):
+        """Open the camera (with depth per `dinit`, zdepth.init_params, or without when None), check the mode it opened
+        in, publish its intrinsics and set up exposure. None or the reason it failed."""
+        a, speed, depth = self.a, self.speed, dinit is not None
         ip = sl.InitParameters()
         ip.set_from_serial_number(a.serial)
         ip.camera_resolution = getattr(sl.RESOLUTION, a.resolution)
         ip.camera_fps = a.fps
-        ip.depth_mode = getattr(sl.DEPTH_MODE, DEPTH_MODE) if depth else sl.DEPTH_MODE.NONE
+        ip.depth_mode = sl.DEPTH_MODE.NONE
+        if depth:
+            apply_params(ip, dinit)  # mode checked against zdepth.MODES and numbers clamped by zdepth.normalize
         ip.sdk_verbose = 0
         self.cam = sl.Camera()
+        t0 = time.monotonic()
         e = self.cam.open(ip)
         if e != sl.ERROR_CODE.SUCCESS:
             self.cam = None
@@ -350,7 +386,10 @@ class Capture:
             if e in (sl.ERROR_CODE.LOW_USB_BANDWIDTH, sl.ERROR_CODE.CAMERA_EXCEEDS_BANDWIDTH):
                 return f'not enough USB bandwidth for {a.resolution}@{a.fps} (link {speed} Mb/s)'
             return f'could not open camera S/N {a.serial}{" with depth" if depth else ""}: {e}'
-        self.depth_on = depth
+        self.depth_on, self.dinit = depth, dinit
+        opened = self.cam.get_init_parameters().depth_mode.name if depth else None  # what the SDK runs, should it alias a mode
+        self.publish(depth_mode=opened, depth_settings=dinit, depth_target=None, depth_switch_ns=None,
+                     **({'depth_open_s': round(time.monotonic() - t0, 2)} if depth else {}))
         ci = self.cam.get_camera_information()
         cc = ci.camera_configuration
         want = ZED2I_MODES[a.resolution][:2]
@@ -367,23 +406,61 @@ class Capture:
         self.setup_exposure()
         return None
 
-    def switch_depth(self, on):
-        """Re-open the camera with or without depth (grab thread only; preview only: a re-open would cut an SVO). A failed
-        depth open falls back to no depth and is not retried until depth is asked for again."""
+    def switch_depth(self, dinit):
+        """Re-open the camera with depth per `dinit` or without (None). Grab thread only; preview only: a re-open would cut
+        an SVO. A failed depth open is tried once more (two cameras opening at once can fail), then falls back to no depth
+        and is not retried until other settings are asked for."""
+        self.depth_on = False
+        self.publish(depth='starting' if dinit else 'off', depth_target=dinit and dinit['depth_mode'], depth_switch_ns=time.time_ns())
         with self.cam_lock:
             self.drop_base += self.cam.get_frame_dropped_count()  # restarts at 0 with each open
             self.cam.close()
             self.cam = None
-            err = self.open_camera(on)
-            if err and on:
-                self.depth_err = err
-                err = self.open_camera(False)
+            err = self.open_camera(dinit)
+            if err and dinit:
+                time.sleep(1)
+                err = self.open_camera(dinit)
+            if err and dinit:
+                self.depth_err, self.err_init = err, dinit
+                err = self.open_camera(None)
             if err:
                 raise RuntimeError(err)
+
+    def update_depth(self, req):
+        """Follow the UI's request (shm.depth_request: settings dict or None). True if the camera was re-opened."""
+        if req is None:
+            self.depth_err = self.err_init = None
+        else:
+            self.rt_depth = zdepth.runtime_params(req)
+        want = None if req is None else zdepth.init_params(req)
+        if self.a.record or want == self.dinit or (want and want == self.err_init) or (self.prep and self.prep.is_alive()):
+            return False
+        if want and not model_ready(want['depth_mode']):
+            self.publish(depth='preparing', depth_target=want['depth_mode'], depth_switch_ns=time.time_ns())
+            self.prep = threading.Thread(target=self.prepare, args=(want,), name='prepare', daemon=True)
+            self.prep.start()
+            return False
+        self.depth_err = None
+        self.switch_depth(want)
+        return True
+
+    def prepare(self, dinit):
+        """Optimise the AI model of `dinit`'s depth mode for this GPU (first use; minutes). Status says `depth: preparing`.
+        A failure is not retried until other settings are asked for."""
+        mode = dinit['depth_mode']
+        try:
+            e = sl.optimize_ai_model(getattr(sl.AI_MODELS, zdepth.AI_MODEL[mode]), 0)
+            err = None if e == sl.ERROR_CODE.SUCCESS else str(e)
+        except Exception as e:  # noqa: BLE001 - the preview goes on without depth
+            err = f'{type(e).__name__}: {e}'
+        if err:
+            self.depth_err, self.err_init = f'could not prepare the {mode} depth model: {err}', dinit
 
     def depth_state(self):
         if self.depth_on:
             return 'on'
+        if self.prep and self.prep.is_alive():
+            return 'preparing'
         if self.depth_err:
             return 'error'
         if not shm.depth_wanted(self.a.serial):
@@ -420,6 +497,8 @@ class Capture:
         every = max(1, round(self.a.fps / DEPTH_HZ))
         while not self.stop.is_set():
             rt.enable_depth = self.depth_on and self.frames % every == 0  # depth only for the grabs that publish it
+            if rt.enable_depth:
+                apply_params(rt, self.rt_depth)
             e = self.cam.grab(rt)
             host = time.time_ns()
             if e != sl.ERROR_CODE.SUCCESS:
@@ -448,11 +527,7 @@ class Capture:
             # preview
             if self.frames % 15 == 0:
                 full_req = self.a.preview_width <= 0 or os.path.exists(shm.full_res_flag(self.a.serial))
-                want = shm.depth_wanted(self.a.serial)
-                if not want:
-                    self.depth_err = None
-                if not self.a.record and want != self.depth_on and not self.depth_err:
-                    self.switch_depth(want)
+                if self.update_depth(shm.depth_request(self.a.serial)):
                     last_ts = None  # the re-open's pause is not a frame gap
                     continue
             if rt.enable_depth:
@@ -460,6 +535,10 @@ class Capture:
                 if (self.cam.retrieve_measure(dmat, sl.MEASURE.DEPTH, sl.MEM.CPU, dres) == sl.ERROR_CODE.SUCCESS
                         and self.cam.retrieve_image(dimg, sl.VIEW.LEFT, sl.MEM.CPU, dres) == sl.ERROR_CODE.SUCCESS):
                     self.dshm.publish(dimg.get_data()[:, :, :3], ts, depth=dmat.get_data() / 1000)  # SDK depth is in mm
+                    self.depth_n += 1
+                    self.dlat.append(time.time_ns() - ts)
+                if os.path.exists(shm.snap_flag(self.a.serial)):
+                    self.snapshot(ts)
             fw, fh = self.full
             pw = fw if full_req else min(fw, self.a.preview_width)
             res = sl.Resolution(pw, round(fh * pw / fw / 2) * 2)
@@ -471,6 +550,21 @@ class Capture:
                     if upd:
                         self.cam.set_camera_settings(V.EXPOSURE, upd[0])
                         self.cam.set_camera_settings(V.GAIN, upd[1])
+
+    def snapshot(self, ts):
+        """One full-resolution depth frame (and its image) in shm.snap_path, then the request file is removed."""
+        full = sl.Resolution(*self.full)
+        dm, im = sl.Mat(), sl.Mat()
+        if (self.cam.retrieve_measure(dm, sl.MEASURE.DEPTH, sl.MEM.CPU, full) == sl.ERROR_CODE.SUCCESS
+                and self.cam.retrieve_image(im, sl.VIEW.LEFT, sl.MEM.CPU, full) == sl.ERROR_CODE.SUCCESS):
+            if self.sshm is None:
+                self.sshm = shm.ShmWriter(shm.snap_path(self.a.serial), self.full[0] * self.full[1] * 7)
+            self.sshm.publish(im.get_data()[:, :, :3], ts, depth=dm.get_data() / 1000)
+            self.publish(snapshot={'ts_ns': ts, 'width': self.full[0], 'height': self.full[1], 'settings': self.dinit})
+        try:
+            os.unlink(shm.snap_flag(self.a.serial))
+        except FileNotFoundError:
+            pass
 
     def sensors_loop(self):
         """get_sensors_data_batch returns every IMU sample since the last call (400 Hz on a ZED 2i); magnetometer
@@ -544,15 +638,15 @@ class Capture:
         for t in threads:
             t.start()
         self.publish(state='running')
-        hist = collections.deque([(time.monotonic(), 0, 0)], maxlen=5)  # rates over the last 2 s
+        hist = collections.deque([(time.monotonic(), 0, 0, 0)], maxlen=5)  # rates over the last 2 s
 
         def tick():
             for w in (self.w_imu, self.w_frame):
                 if w:
                     w.flush()
-            hist.append((time.monotonic(), self.frames, self.imu_n))
-            (t0, f0, i0), (t1, f1, i1) = hist[0], hist[-1]
-            self.report(f1 - f0, i1 - i0, t1 - t0)
+            hist.append((time.monotonic(), self.frames, self.imu_n, self.depth_n))
+            (t0, f0, i0, d0), (t1, f1, i1, d1) = hist[0], hist[-1]
+            self.report(f1 - f0, i1 - i0, t1 - t0, d1 - d0)
 
         while not self.stop.wait(0.5):
             self.worker(tick)
@@ -569,11 +663,12 @@ class Capture:
         self.publish(state='stopped')
         return 0
 
-    def report(self, df, di, dt):
+    def report(self, df, di, dt, dd=0):
         lat, self.lat = self.lat, []
-        kw = {}
+        dlat, self.dlat = self.dlat, []
+        kw = {'depth_latency_ms': round(sum(dlat) / len(dlat) / 1e6, 1) if dlat else None}
         if dt > 0:
-            kw.update(fps=round(df / dt, 2), imu_hz=round(di / dt, 1))
+            kw.update(fps=round(df / dt, 2), imu_hz=round(di / dt, 1), depth_fps=round(dd / dt, 1) if self.depth_on else 0.0)
         if lat:
             lat.sort()
             kw['latency_ms'] = {'min': round(lat[0] / 1e6, 2), 'mean': round(sum(lat) / len(lat) / 1e6, 2),
@@ -602,13 +697,13 @@ class Capture:
                 steps.append(self.cam.disable_recording)
             steps.append(self.cam.close)
         steps += [w.close for w in (self.w_imu, self.w_frame) if w]
-        steps += [w.close for w in (self.shm, self.ring, self.dshm) if w]
+        steps += [w.close for w in (self.shm, self.ring, self.dshm, self.sshm) if w]
         for f in steps:
             try:
                 f()
             except Exception as e:  # noqa: BLE001
                 self.error = self.error or f'closing: {type(e).__name__}: {e}'
-        self.cam = self.shm = self.ring = self.dshm = None
+        self.cam = self.shm = self.ring = self.dshm = self.sshm = None
 
 
 def main(argv=None):

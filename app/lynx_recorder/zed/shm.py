@@ -8,12 +8,15 @@ The file is sized for the largest image up front, so readers never need to remap
 
 `/dev/shm/lynx-zed-<serial>-depth`: the same layout with `reserved` = 1 (DEPTH): the BGR image, then a float32 depth map
 in metres of the same w*h (NaN / inf where the SDK has none). Published only while depth is asked for (`want_depth`).
+`/dev/shm/lynx-zed-<serial>-snap`: the same, one frame at the camera's full resolution, written when the UI asks for a
+snapshot (`want_snapshot`; lynx-zed removes the request file once the frame is there).
 
 `/dev/shm/lynx-zed-<serial>-imu`: a ring of the newest IMU samples for live plots (the status JSON is 2 Hz). Header
 (64 bytes): magic b'LZIR', u32 version, u64 count (records ever written), u32 capacity, u32 record size; then
 `capacity` IMU_REC records, record n in slot n % capacity. The writer fills a record, then stores count; a reader
 copies, re-reads count and keeps only records the writer cannot have reached meanwhile.
 """
+import json
 import mmap
 import os
 import struct
@@ -42,20 +45,32 @@ def imu_path(serial):
     return f'/dev/shm/lynx-zed-{serial}-imu'
 
 
+def snap_path(serial):
+    return f'/dev/shm/lynx-zed-{serial}-snap'
+
+
+def snap_flag(serial):
+    return f'/dev/shm/lynx-zed-{serial}.snap'
+
+
 def depth_flag(serial):
-    """While this file is fresh (touched within DEPTH_FRESH_S) the capture process computes and publishes depth."""
+    """While this file is fresh (touched within DEPTH_FRESH_S) the capture process computes and publishes depth, with the
+    settings (zed.depth.capture_params) the file holds as JSON (empty or unreadable: the defaults)."""
     return f'/dev/shm/lynx-zed-{serial}.depth'
 
 
 DEPTH_FRESH_S = 5.0  # the UI touches the flag every status tick: a crashed UI stops the GPU work within this
 
 
-def want_depth(serial, on):
-    """Ask for depth (touch the flag, a heartbeat: call it again at least every DEPTH_FRESH_S) or stop asking."""
+def want_depth(serial, on, params=None):
+    """Ask for depth with `params` (a JSON-able dict; refreshes the flag, a heartbeat: call it again at least every
+    DEPTH_FRESH_S) or stop asking."""
     p = depth_flag(serial)
     if on:
-        with open(p, 'a'):
-            os.utime(p)
+        tmp = f'{p}.{os.getpid()}.tmp'
+        with open(tmp, 'w') as f:
+            json.dump(params or {}, f)
+        os.replace(tmp, p)  # a reader never sees half a file
     else:
         try:
             os.unlink(p)
@@ -68,6 +83,24 @@ def depth_wanted(serial, now=None):
         return (time.time() if now is None else now) - os.stat(depth_flag(serial)).st_mtime < DEPTH_FRESH_S
     except OSError:
         return False
+
+
+def depth_request(serial, now=None):
+    """The settings dict depth is asked for with, or None when it is not asked for (no flag, or a stale one)."""
+    if not depth_wanted(serial, now):
+        return None
+    try:
+        with open(depth_flag(serial)) as f:
+            d = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
+def want_snapshot(serial):
+    """Ask lynx-zed for one full-resolution depth frame in snap_path (it removes snap_flag when done)."""
+    with open(snap_flag(serial), 'a'):
+        pass
 
 
 def full_res_flag(serial):

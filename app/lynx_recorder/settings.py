@@ -219,3 +219,12 @@ class Settings:
 
     def set_view_mode(self, serial, mode):
         self._set('zed/view_modes', json.dumps({**self._json('zed/view_modes'), str(serial): mode}))
+
+    def depth_settings(self, serial):
+        """Camera `serial`'s depth preview settings (zed.depth.DEFAULTS until changed), complete and clamped."""
+        from .zed.depth import normalize
+        return normalize(self._json('zed/depth').get(str(serial)))
+
+    def set_depth_settings(self, serial, d):
+        from .zed.depth import normalize
+        self._set('zed/depth', json.dumps({**self._json('zed/depth'), str(serial): normalize(d)}))
