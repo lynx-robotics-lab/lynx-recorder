@@ -3,7 +3,8 @@
 All notable changes to Lynx Recorder. Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/). The version lives in `app/lynx_recorder/__init__.py` and every crate and
 package file; `app/tests/test_version.py` keeps them equal. Release steps: add an entry here, bump the version, tag
-`vX.Y.Z`, build the debs (`packaging/build-deb.sh ubuntu:22.04` and `ubuntu:24.04`), publish a GitHub Release with them.
+`vX.Y.Z`, build the debs (`packaging/build-deb.sh ubuntu:22.04` and `ubuntu:24.04`), publish a GitHub Release with them,
+then `packaging/publish-apt.sh X.Y.Z` to point the apt repository at it.
 
 ## [Unreleased]
 

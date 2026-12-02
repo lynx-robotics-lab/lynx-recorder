@@ -46,16 +46,16 @@ Every tab in both themes is in [`docs/ui-spec/screens-final/`](docs/ui-spec/scre
 
 ## Install
 
-Download the package for your Ubuntu release from the [latest GitHub Release](https://github.com/lynx-robotics-lab/lynx-recorder/releases/latest) and install it with apt, which pulls in the dependencies (linuxptp, polkit, Qt runtime libraries):
-
-| Ubuntu | File |
-|---|---|
-| 22.04 | `lynx-recorder_0.4.1.jammy_amd64.deb` |
-| 24.04 | `lynx-recorder_0.4.1.noble_amd64.deb` |
+Add the Lynx Recorder apt repository once (Ubuntu 22.04 or 24.04), then install with apt, which pulls in the dependencies (linuxptp, polkit, Qt runtime libraries):
 
 ```bash
-sudo apt install ./lynx-recorder_0.4.1.jammy_amd64.deb     # or the .noble file on 24.04
+BASE=https://github.com/lynx-robotics-lab/lynx-recorder/releases/download/apt-$(. /etc/os-release; echo $VERSION_CODENAME)
+sudo curl -fsSLo /usr/share/keyrings/lynx-recorder.gpg $BASE/lynx-recorder.gpg
+echo "deb [signed-by=/usr/share/keyrings/lynx-recorder.gpg] $BASE/ ./" | sudo tee /etc/apt/sources.list.d/lynx-recorder.list
+sudo apt update && sudo apt install lynx-recorder
 ```
+
+Upgrades then come with `sudo apt update && sudo apt upgrade`. Without the repository, download the `.jammy` or `.noble` deb from the [latest GitHub Release](https://github.com/lynx-robotics-lab/lynx-recorder/releases/latest) and run `sudo apt install ./<file>.deb`.
 
 The installer adds the user who ran `sudo` to the `lynx-recorder` group. **Log out and in again** (reboot if user lingering is on: `loginctl show-user $USER -p Linger`) so the group is active: its members run the Sync tab's Fix buttons without a password. Other users: `sudo usermod -aG lynx-recorder USER`. Then start **Lynx Recorder** from the application menu, or run `lynx-recorder`. Check an install with `lynx-recorder --self-test`. What changed in each version: [CHANGELOG.md](CHANGELOG.md).
 
