@@ -69,9 +69,18 @@ def test_stillness_and_reset():
     for i in range(11):  # 1.0 s at 10 Hz with 0.5 mm jitter
         s.add(i * 0.1, R, [0, 0, 2] + rng.normal(0, 0.0003, 3))
     assert s.window() is not None and s.window()[1] - s.window()[0] >= 1.0
-    s.add(1.1, Rotation.from_euler('x', 0.5, degrees=True).as_matrix(), [0, 0, 2])  # turned 0.5°: the still span restarts
+    Rm, tm = s.mean(0, 1.0)
+    assert np.allclose(Rm, R) and abs(tm[2] - 2) < 0.0003
+    s.add(1.1, Rotation.from_euler('x', 3, degrees=True).as_matrix(), [0, 0, 2])  # turned 3°: the still span restarts
     assert s.window() is None
-    s.add(1.2, R, [0, 0, 2.01])
+    s.add(1.2, R, [0, 0, 2.02])
+    assert s.window() is None
+    s = F.Stillness()
+    for i in range(12):  # 1° and 2 mm jitter (an A4 board at 1-2 m) and one missed frame: still
+        if i != 5:
+            s.add(i * 0.1, Rotation.from_euler('x', (-1) ** i * 0.5, degrees=True).as_matrix(), [0, 0, 2 + (-1) ** i * 0.001])
+    assert s.window() is not None
+    s.add(2.0, R, [0, 0, 2])  # after a 0.9 s gap the span restarts
     assert s.window() is None
 
 

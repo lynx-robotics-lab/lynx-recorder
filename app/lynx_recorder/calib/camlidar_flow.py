@@ -22,7 +22,8 @@ from . import board, camlidar
 MIN_FRACTION = 0.5  # of the board's inner corners
 MAX_RMS_PX = 1.0
 AMBIGUOUS = 2.0  # IPPE's second solution within this error ratio of the first, and >2° away: the pose may be mirrored
-STILL_S, STILL_M, STILL_DEG = 1.0, 0.002, 0.2
+STILL_S, STILL_M, STILL_DEG = 1.0, 0.01, 2.0  # an A4 board's pose jitters ~2 mm and ~1° frame to frame when still
+GAP_S = 0.5  # a missed detection this short does not restart the still span
 MOVED_M, MOVED_DEG = 0.05, 5.0  # the next auto-capture needs the board this far from the last capture
 MIN_POINTS = 100  # lidar points on the board in the 1 s cloud
 CROP_M = (0.7, 6.0)  # lidar range searched without an estimate
@@ -114,7 +115,8 @@ def angle_deg(Ra, Rb):
 
 
 class Stillness:
-    """Board poses over time; `still()` once every pose of the last STILL_S is within 2 mm and 0.2° of the newest."""
+    """Board poses over time; still once every pose of the last STILL_S is within STILL_M and STILL_DEG of the newest,
+    with no detection gap over GAP_S."""
 
     def __init__(self):
         self.poses = deque()
@@ -127,14 +129,20 @@ class Stillness:
     def reset(self):
         self.poses.clear()
 
+    def mean(self, t0, t1):
+        """(R, t) averaged over the poses in [t0, t1]: the still board's pose with the frame-to-frame jitter averaged out."""
+        sel = [(R, p) for t, R, p in self.poses if t0 <= t <= t1]
+        return Rotation.from_matrix([R for R, _ in sel]).mean().as_matrix(), np.mean([p for _, p in sel], 0)
+
     def span(self):
-        """(t0, t1): how far back from the newest pose the board has stayed within 2 mm and 0.2° of it; None if no pose."""
+        """(t0, t1): how far back from the newest pose the board has stayed within STILL_M and STILL_DEG of it; None if
+        no pose."""
         if not self.poses:
             return None
         t1, R1, p1 = self.poses[-1]
         t0 = t1
         for t, R, p in reversed(self.poses):
-            if np.linalg.norm(p - p1) > STILL_M or angle_deg(R, R1) > STILL_DEG:
+            if t0 - t > GAP_S or np.linalg.norm(p - p1) > STILL_M or angle_deg(R, R1) > STILL_DEG:
                 break
             t0 = t
         return t0, t1
@@ -273,10 +281,8 @@ class Flow:
     def image(self, t, img):
         """Detect; returns the detection (the caller shows it)."""
         d = detect(img, self.spec, self.K)
-        if d['ok']:
+        if d['ok']:  # a miss leaves the poses: the span breaks on a gap over GAP_S
             self.still.add(t, d['R'], d['t'])
-        else:
-            self.still.reset()
         self.last = d
         return d
 
@@ -303,6 +309,8 @@ class Flow:
         t1 = self.still.poses[-1][0] if self.still.poses else 0
         t0, t1 = window or (t1 - STILL_S, t1)
         liv, hes = self.acc.cloud(t0, t1)
+        if window:
+            d = {**d, **dict(zip(('R', 't'), self.still.mean(t0, t1)))}
         c = board_center(d['R'], d['t'], self.spec)
         hint = None if self.T is None else apply_T(np.linalg.inv(self.T), c)
         pts, n_rings, why = lidar_board(liv, hes, self.spec, hint, self.T_lh, float(np.linalg.norm(c)))
