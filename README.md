@@ -50,11 +50,11 @@ Download the package for your Ubuntu release from the [latest GitHub Release](ht
 
 | Ubuntu | File |
 |---|---|
-| 22.04 | `lynx-recorder_0.4.0.jammy_amd64.deb` |
-| 24.04 | `lynx-recorder_0.4.0.noble_amd64.deb` |
+| 22.04 | `lynx-recorder_0.4.1.jammy_amd64.deb` |
+| 24.04 | `lynx-recorder_0.4.1.noble_amd64.deb` |
 
 ```bash
-sudo apt install ./lynx-recorder_0.4.0.jammy_amd64.deb     # or the .noble file on 24.04
+sudo apt install ./lynx-recorder_0.4.1.jammy_amd64.deb     # or the .noble file on 24.04
 ```
 
 The installer adds the user who ran `sudo` to the `lynx-recorder` group. **Log out and in again** (reboot if user lingering is on: `loginctl show-user $USER -p Linger`) so the group is active: its members run the Sync tab's Fix buttons without a password. Other users: `sudo usermod -aG lynx-recorder USER`. Then start **Lynx Recorder** from the application menu, or run `lynx-recorder`. Check an install with `lynx-recorder --self-test`. What changed in each version: [CHANGELOG.md](CHANGELOG.md).
@@ -137,8 +137,8 @@ LYNX_TESTING=1 app/.venv/bin/pytest app/tests     # app tests: offscreen, no lid
 Build the packages (Docker needed; each builds in a clean container of that release):
 
 ```bash
-packaging/build-deb.sh ubuntu:22.04        # dist/lynx-recorder_0.4.0~jammy_amd64.deb
-packaging/build-deb.sh ubuntu:24.04        # dist/lynx-recorder_0.4.0~noble_amd64.deb
+packaging/build-deb.sh ubuntu:22.04        # dist/lynx-recorder_0.4.1~jammy_amd64.deb
+packaging/build-deb.sh ubuntu:24.04        # dist/lynx-recorder_0.4.1~noble_amd64.deb
 packaging/test-deb.sh ubuntu:22.04         # install, self-test, remove, purge and lintian in a clean container
 ```
 

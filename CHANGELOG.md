@@ -7,6 +7,17 @@ package file; `app/tests/test_version.py` keeps them equal. Release steps: add a
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-02
+
+Camera–lidar calibration fixes.
+
+### Fixed
+- **The still-board timer now starts on a still board.** The limits (0.2°, 2 mm) were below the pose jitter of an A4
+  board (about 1° and 2 mm frame to frame), and one missed detection restarted it. They are now 2° and 1 cm, a gap under
+  0.5 s no longer restarts it, and each captured pose is the average over its still second.
+- **Hesai points show in the lidar overlay** when "Add Hesai points" is ticked (it drew only Livox points). Until a
+  transform exists, the image says the overlay appears after 3 tilted poses.
+
 ## [0.4.0] - 2026-12-02
 
 ZED Depth Viewer–style Cameras viewer for any number of cameras.
@@ -126,7 +137,8 @@ First release: recorder and app for a Hesai Pandar40P plus Livox Mid-360 rig on 
 - **Packaging:** `.deb` packages for Ubuntu 22.04 and 24.04, built and tested in clean containers; `install.sh` and
   `uninstall.sh`; README with troubleshooting.
 
-[Unreleased]: https://github.com/lynx-robotics-lab/lynx-recorder/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/lynx-robotics-lab/lynx-recorder/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/lynx-robotics-lab/lynx-recorder/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/lynx-robotics-lab/lynx-recorder/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/lynx-robotics-lab/lynx-recorder/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/lynx-robotics-lab/lynx-recorder/compare/v0.1.0...v0.2.0
