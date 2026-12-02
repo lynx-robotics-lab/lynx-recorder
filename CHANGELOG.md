@@ -7,6 +7,10 @@ package file; `app/tests/test_version.py` keeps them equal. Release steps: add a
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-02
+
+ZED Depth Viewer–style Cameras viewer for any number of cameras.
+
 ### Changed
 - **Cameras viewer laid out like ZED Depth Viewer, for any number of cameras:**
   - top bar: ONE / ALL, the camera chooser (ID), resolution and fps of the chosen camera (restarts the preview; locked
@@ -122,7 +126,8 @@ First release: recorder and app for a Hesai Pandar40P plus Livox Mid-360 rig on 
 - **Packaging:** `.deb` packages for Ubuntu 22.04 and 24.04, built and tested in clean containers; `install.sh` and
   `uninstall.sh`; README with troubleshooting.
 
-[Unreleased]: https://github.com/lynx-robotics-lab/lynx-recorder/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/lynx-robotics-lab/lynx-recorder/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/lynx-robotics-lab/lynx-recorder/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/lynx-robotics-lab/lynx-recorder/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/lynx-robotics-lab/lynx-recorder/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/lynx-robotics-lab/lynx-recorder/releases/tag/v0.1.0
