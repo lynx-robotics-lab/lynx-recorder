@@ -8,6 +8,19 @@ then `packaging/publish-apt.sh X.Y.Z` to point the apt repository at it.
 
 ## [Unreleased]
 
+## [0.4.4] - 2026-12-03
+
+### Changed
+- **SCENE (DEPTH) accepts fits up to 30 cm and 15° from the measured layout** (was 10 cm and 10°): on the rig a fit
+  with 288,600 matching lidar points landed 17 cm and 4° away, so the layout numbers, not the fit, were off. Beyond
+  10 cm or 5° the result says so, with the offset right / down / forward; the overlay and the board check decide.
+- Each captured view is saved to `~/.cache/lynx-recorder/scene/` (the newest 10) for a later look.
+- The SCENE (DEPTH) image is the camera's full resolution (it showed the downscaled preview); the lidar overlay is
+  drawn off the GUI thread.
+
+### Fixed
+- An upgrade no longer says "log out and in again": only the first install adds the group and asks for it.
+
 ## [0.4.3] - 2026-12-03
 
 SCENE (DEPTH) calibration fixes from the first run on the rig.
@@ -170,7 +183,8 @@ First release: recorder and app for a Hesai Pandar40P plus Livox Mid-360 rig on 
 - **Packaging:** `.deb` packages for Ubuntu 22.04 and 24.04, built and tested in clean containers; `install.sh` and
   `uninstall.sh`; README with troubleshooting.
 
-[Unreleased]: https://github.com/lynx-robotics-lab/lynx-recorder/compare/v0.4.3...HEAD
+[Unreleased]: https://github.com/lynx-robotics-lab/lynx-recorder/compare/v0.4.4...HEAD
+[0.4.4]: https://github.com/lynx-robotics-lab/lynx-recorder/compare/v0.4.3...v0.4.4
 [0.4.3]: https://github.com/lynx-robotics-lab/lynx-recorder/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/lynx-robotics-lab/lynx-recorder/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/lynx-robotics-lab/lynx-recorder/compare/v0.4.0...v0.4.1
