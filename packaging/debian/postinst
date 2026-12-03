@@ -5,9 +5,12 @@ case "$1" in
 configure)
     getent group lynx-recorder >/dev/null || groupadd --system lynx-recorder
     # apt run through sudo keeps SUDO_USER: the person who installed gets the group (members use the Fix buttons without a password).
+    # Only the first install adds the group (and needs a log-out); an upgrade finds it there and says nothing.
     if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ] && getent passwd "$SUDO_USER" >/dev/null; then
-        usermod -aG lynx-recorder "$SUDO_USER"
-        echo "Lynx Recorder: added $SUDO_USER to the 'lynx-recorder' group (Fix buttons, ZED real-time priority). Log out and in again for it to take effect." >&2
+        if ! id -nG "$SUDO_USER" | tr ' ' '\n' | grep -qx lynx-recorder; then
+            usermod -aG lynx-recorder "$SUDO_USER"
+            echo "Lynx Recorder: added $SUDO_USER to the 'lynx-recorder' group (Fix buttons, ZED real-time priority). Log out and in again once for it to take effect." >&2
+        fi
     else
         echo "Lynx Recorder: add each user with: sudo usermod -aG lynx-recorder USER (then log out and in)." >&2
     fi
