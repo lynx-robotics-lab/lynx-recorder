@@ -1,5 +1,5 @@
 """Scene (depth) calibration on a ray-cast room: floor, walls, a lander-sized box and a crate, seen by a ZED depth map
-and a 360° lidar at a known T; the solver must find T from the 24 headings, and refuse a floor-only scene."""
+and a 360° lidar at a known T; the solver must find T from its heading search, and refuse a floor-only scene."""
 import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation
@@ -43,7 +43,7 @@ def render_depth(boxes, walls=True):
 
 def lidar_scan(T, boxes, walls=True, rng=None):
     """Points of a 360° scan from the lidar at T (lidar -> camera), in the lidar frame, with 1 cm noise."""
-    az, el = np.meshgrid(np.radians(np.arange(0, 360, 0.4)), np.radians(np.arange(-16, 30, 0.8)))
+    az, el = np.meshgrid(np.radians(np.arange(0, 360, 0.2)), np.radians(np.arange(-16, 30, 0.33)))
     dl = np.column_stack([np.cos(el.ravel()) * np.cos(az.ravel()), np.cos(el.ravel()) * np.sin(az.ravel()), np.sin(el.ravel())])
     dc = dl @ T[:3, :3].T
     t = cast(T[:3, 3], dc, boxes, walls)
@@ -69,6 +69,20 @@ def test_recovers_T_from_a_room_scene():
     assert res['good'] >= S.MIN_GOOD and res['agree'] >= 2 and res['prior_cm'] < 6
     assert abs(res['livox_x_deg'] - (-52)) < 1  # lidar x was turned 52° to the camera's left
     assert abs(res['hesai_0_deg'] - (-52 - 90)) < 1 and res['boards'] == [None]  # T_lh = I: the Hesai's 0° (its y) is 90° left of x
+
+
+def test_camera_at_floor_level_with_only_the_lander(monkeypatch):
+    """The rig on the floor: the ZED (2 cm up) hardly sees the floor, so the lander's front face is the biggest plane in
+    its depth; it must still count (only the lidar's level floor is left out of the score)."""
+    monkeypatch.setattr(__import__(__name__), 'FLOOR', 0.02)
+    f = 0.02
+    lander = [((-0.5, f - 0.9, 2.2), (0.5, f - 0.25, 2.8))] + [((x, f - 0.25, z), (x + 0.1, f, z + 0.1))
+                                                               for x in (-0.45, 0.35) for z in (2.1, 2.6)]
+    T = true_T()
+    d = render_depth(lander, walls=False) + np.random.default_rng(1).normal(0, 0.01, (H, W)).astype(np.float32)
+    res = S.solve([S.make_view([d], np.zeros((H, W, 3), np.uint8), K, lidar_scan(T, lander, walls=False))])
+    err_deg = np.degrees(np.linalg.norm(Rotation.from_matrix(res['T'][:3, :3] @ T[:3, :3].T).as_rotvec()))
+    assert err_deg < 1.0 and np.linalg.norm(res['T'][:3, 3] - T[:3, 3]) < 0.025 and res['agree'] >= 3, (err_deg, res['T'][:3, 3] - T[:3, 3])
 
 
 def test_floor_only_scene_is_refused():

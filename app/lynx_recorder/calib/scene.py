@@ -1,11 +1,12 @@
 """Camera–lidar extrinsics from a still scene, no board needed: the ZED's dense depth against the lidar cloud.
 
 Target: the depth map as a cloud in the camera frame (ZED left rectified: x right, y down, z forward), with normals.
-Source: lidar points in the Livox frame (Hesai points added through the Hesai↔Livox extrinsic). Point-to-plane ICP with a
-robust weight runs from 24 headings around the rig's measured layout (PRIOR_T, lidar z = camera -y), over one or more
-views (each its own scene, the rig fixed). Starts are ranked projectively: lidar points whose depth matches the ZED's at
-the same pixel, the dominant plane (the floor) left out, since it fits at any heading. A result far from the layout is
-rejected. A ChArUco board in a view is only a check: lidar distance from its plane, and ZED depth scale on it.
+Source: lidar points in the Livox frame (Hesai points added through the Hesai↔Livox extrinsic). The heading is searched
+in 1° steps at the rig's measured layout (PRIOR_T, lidar z = camera -y), scoring projectively: lidar points whose depth
+matches the ZED's at the same pixel, the floor (the lidar's lowest level plane) left out, since it fits at any heading.
+The best headings are refined by point-to-plane ICP with a robust weight over one or more views (each its own scene, the
+rig fixed), softly held to the layout (PRIOR_SIGMA) so a direction the scene does not pin down stays put instead of
+drifting. A result far from the layout is rejected. A ChArUco board in a view is only a check: lidar distance from its plane, and ZED depth scale on it.
 No Qt and no open3d: `solve` runs in engine.Job's spawned process.
 """
 from datetime import datetime, timezone
@@ -24,13 +25,16 @@ from . import board, camlidar_flow as CF
 PRIOR_T = np.array([0.06, -0.173, -0.155])
 LEVEL = np.array([[0., -1, 0], [0, 0, -1], [1, 0, 0]])  # lidar x -> camera z, y -> -x, z -> -y (columns: lidar axes)
 GATE_M, GATE_DEG = 0.10, 10.0  # a result this far from the layout (translation; tilt of the lidar's z) is rejected
-NEAR, FAR = 0.7, 4.5  # ZED depth used (stereo error grows with z^2)
+NEAR, FAR = 0.7, 6.0  # ZED depth used (stereo error grows with z^2; the robust weight absorbs the far end's)
 VOXEL = 0.03
 EDGE = 0.02  # neighbouring depths further apart than this fraction of z: a depth edge, where stereo smears
 GOOD_M = 0.05  # a lidar point "matches" when the ZED depth at its pixel is this close
 FLOOR_M = 0.08  # lidar points this close to the dominant plane are left out of the score
 STAGES = (0.4, 0.2, 0.1, 0.05)  # ICP correspondence distances, coarse to fine
-YAWS = range(0, 360, 15)
+SEARCH_M = 0.10  # a depth match in the heading search (the layout is a few cm off)
+PEAKS, PEAK_SEP = 3, 20  # headings refined: the best few, this many degrees apart; each also at ±JITTER
+JITTER = 6
+PRIOR_SIGMA = (0.05, np.radians(1.5), 0.02)  # layout: m, tilt rad (both mounts are flat to ~1°); the ICP residual scale, m
 MIN_GOOD = 300  # matching off-floor lidar points needed (all views)
 AGREE_DEG, AGREE_M, TOP = 1.0, 0.03, 5
 
@@ -99,20 +103,26 @@ def depth_cloud(depth, K, step=2):
     return np.column_stack([(u - K[0, 2]) * z / K[0, 0], (v - K[1, 2]) * z / K[1, 1], z])
 
 
-def dominant_plane(p, rng, iters=300, tol=0.03):
-    """(n, d) with n·x = d of the plane with the most points within `tol` (RANSAC on a sample)."""
-    s = p[rng.choice(len(p), min(len(p), 20000), replace=False)]
-    best, plane = -1, (np.array([0., -1, 0]), 1e9)
+def floor_mask(lid, rng, iters=400, tol=0.03, level_deg=15):
+    """Mask of the lidar points (Livox frame, z up) more than FLOOR_M from the floor: the level plane below the sensor
+    with the most points (RANSAC; all True without one). Level only, so a wall or the lander's face is never taken."""
+    low = lid[lid[:, 2] < -0.05]
+    if len(low) < 100:
+        return np.ones(len(lid), bool)
+    s = low[rng.choice(len(low), min(len(low), 20000), replace=False)]
+    best, plane = 0, None
     for _ in range(iters):
         a, b, c = s[rng.choice(len(s), 3, replace=False)]
         n = np.cross(b - a, c - a)
-        if np.linalg.norm(n) < 1e-9:
+        if np.linalg.norm(n) < 1e-9 or abs(n[2]) < np.cos(np.radians(level_deg)) * np.linalg.norm(n):
             continue
         n /= np.linalg.norm(n)
         k = int((np.abs((s - a) @ n) < tol).sum())
         if k > best:
             best, plane = k, (n, float(n @ a))
-    return plane
+    if plane is None or best < len(s) / 10:
+        return np.ones(len(lid), bool)
+    return np.abs(lid @ plane[0] - plane[1]) > FLOOR_M
 
 
 # ---------------------------------------------------------------- views
@@ -131,8 +141,8 @@ def _prep(view, rng):
     cam = voxel(depth_cloud(view['depth'], view['K']))
     if len(cam) < 1000:
         raise ValueError(f'too little ZED depth between {NEAR} and {FAR} m ({len(cam)} cells): is depth on, the scene lit?')
-    n, d = dominant_plane(cam, rng)
-    return {**view, 'cam': cam, 'nrm': normals(cam), 'tree': cKDTree(cam), 'src': voxel(view['lidar']), 'plane': (n, d)}
+    up = floor_mask(view['lidar'], rng)
+    return {**view, 'cam': cam, 'nrm': normals(cam), 'tree': cKDTree(cam), 'src': voxel(view['lidar']), 'up': up}
 
 
 def _visible(v, q):
@@ -145,9 +155,11 @@ def _visible(v, q):
     return (z > NEAR - 0.2) & (z < FAR + 0.5) & (u >= 0) & (u < w) & (vv >= 0) & (vv < h)
 
 
-def icp(views, T, stages=STAGES, iters=15):
-    """Point-to-plane ICP of every view's lidar points onto its depth cloud, one T for all views (Tukey weights)."""
+def icp(views, T, stages=STAGES, iters=15, hold=None):
+    """Point-to-plane ICP of every view's lidar points onto its depth cloud, one T for all views (Tukey weights).
+    `hold`: a layout pose the translation and tilt are softly held to (PRIOR_SIGMA); the heading is free."""
     T = T.copy()
+    st, sr, sp = PRIOR_SIGMA
     for thr in stages:
         for _ in range(iters):
             A, b, W = [], [], []
@@ -166,7 +178,16 @@ def icp(views, T, stages=STAGES, iters=15):
             if not A or sum(len(a) for a in A) < 6:
                 return None
             A, b, W = np.vstack(A), np.concatenate(b), np.concatenate(W)
-            x = np.linalg.solve(A.T @ (A * W[:, None]) + 1e-6 * np.eye(6), A.T @ (W * b))
+            Hm, g = A.T @ (A * W[:, None]) + 1e-6 * np.eye(6), A.T @ (W * b)
+            if hold is not None:  # MAP: sum w r^2 + sp^2 |layout deviation / sigma|^2, the heading (about lidar z) free
+                ax = T[:3, :3] @ [0, 0, 1]
+                Lr = (sp / sr) ** 2 * (np.eye(3) - np.outer(ax, ax))
+                Lt = (sp / st) ** 2 * np.eye(3)
+                Hm[:3, :3] += Lr
+                Hm[3:, 3:] += Lt
+                g[:3] += Lr @ Rotation.from_matrix(hold[:3, :3] @ T[:3, :3].T).as_rotvec()
+                g[3:] += Lt @ (hold[:3, 3] - T[:3, 3])
+            x = np.linalg.solve(Hm, g)
             dT = np.eye(4)
             dT[:3, :3] = Rotation.from_rotvec(x[:3]).as_matrix()
             dT[:3, 3] = x[3:]
@@ -176,13 +197,11 @@ def icp(views, T, stages=STAGES, iters=15):
     return T if np.isfinite(T).all() else None
 
 
-def score(v, T):
+def score(v, T, tol=GOOD_M):
     """(lidar points off the dominant plane whose depth matches the ZED's within GOOD_M, such points with ZED depth at
     their pixel, RMS of the matches in m)."""
-    q = CF.apply_T(T, v['lidar'])
+    q = CF.apply_T(T, v['lidar'][v['up']])
     q = q[_visible(v, q)]
-    n, d = v['plane']
-    q = q[np.abs(q @ n - d) > FLOOR_M]
     if not len(q):
         return 0, 0, float('nan')
     K, depth = v['K'], v['depth']
@@ -191,7 +210,7 @@ def score(v, T):
     zd = depth[vv, u]
     has = np.isfinite(zd)
     r = zd[has] - q[has, 2]
-    good = np.abs(r) < GOOD_M
+    good = np.abs(r) < tol
     return int(good.sum()), int(has.sum()), float(np.sqrt(np.mean(r[good] ** 2))) if good.any() else float('nan')
 
 
@@ -231,23 +250,40 @@ def solve(views, saved=None, T_lh=None, progress=None):
     rng = np.random.default_rng(0)
     say(0.0, 'Preparing clouds')
     vs = [_prep(v, rng) for v in views]
-    starts = {f'yaw{y}': prior(y) for y in YAWS}
+    say(0.05, 'Searching the heading')
+    sub = []
+    for v in vs:
+        i = rng.choice(len(v['lidar']), min(len(v['lidar']), 60000), replace=False)
+        sub.append({**v, 'lidar': v['lidar'][i], 'up': v['up'][i]})
+    curve = np.array([sum(score(v, prior(y), SEARCH_M)[0] for v in sub) for y in range(360)])
+    peaks = []
+    for y in np.argsort(-curve):
+        if len(peaks) == PEAKS:
+            break
+        if all(min(abs(y - p), 360 - abs(y - p)) >= PEAK_SEP for p in peaks):
+            peaks.append(int(y))
+    starts = {f'yaw{y + j}': prior(y + j) for y in peaks for j in (0, -JITTER, JITTER)}
     if saved is not None:
         starts['saved'] = np.asarray(saved, float)
-    out = []
+    out, missed = [], []
     for k, (name, T0) in enumerate(starts.items()):
-        say(0.05 + 0.9 * k / len(starts), f'Refining start {k + 1} / {len(starts)}')
-        T = icp(vs, T0)
+        say(0.2 + 0.75 * k / len(starts), f'Refining start {k + 1} / {len(starts)}')
+        hold = T0 if name != 'saved' else None
+        T = icp(vs, T0, hold=hold)
         if T is None:
             continue
+        s = [score(v, T) for v in vs]
         dt, tilt = off_prior(T)
         if dt > GATE_M or tilt > GATE_DEG:
+            missed.append((sum(g for g, _, _ in s), dt, tilt))
             continue
-        s = [score(v, T) for v in vs]
         out.append((sum(g for g, _, _ in s), name, T, s))
     if not out:
-        raise ValueError(f'no fit within {GATE_M * 100:.0f} cm and {GATE_DEG:.0f}° of the measured rig layout: '
-                         'are the lidars running and the scene inside the camera view?')
+        best = max(missed) if missed else None
+        raise ValueError(f'no fit within {GATE_M * 100:.0f} cm and {GATE_DEG:.0f}° of the measured rig layout'
+                         + (f' (the best was {best[1] * 100:.0f} cm and {best[2]:.0f}° off, {best[0]} lidar points matching)'
+                            if best else ' (no start converged)')
+                         + ': are the lidars running, the scene inside the camera view, and the layout measurements right?')
     out.sort(key=lambda r: r[0], reverse=True)
     good, name, T, s = out[0]
     if good < MIN_GOOD:
