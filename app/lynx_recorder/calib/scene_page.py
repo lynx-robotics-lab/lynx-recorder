@@ -8,6 +8,8 @@ projected with the result, else the saved calibration. State lives on `win.scene
 import json
 import os
 import time
+from datetime import datetime, timezone
+from pathlib import Path
 
 import numpy as np
 from PySide6.QtCore import QThreadPool, QTimer, Signal
@@ -25,6 +27,24 @@ SNAPS = 3  # depth snapshots per view, median-combined
 SNAP_TIMEOUT_S = 8.0
 LIDAR_S = 3.0  # lidar accumulated per view (the Livox pattern fills in over ~3 s)
 MIN_LIDAR = 5000
+KEEP_VIEWS = 10  # captured views kept on disk (~/.cache/lynx-recorder/scene) for a later look
+
+
+def save_view(serial, v):
+    """The view as a compressed npz in ~/.cache/lynx-recorder/scene (the newest KEEP_VIEWS kept): depth, K, lidar
+    (float32, Livox frame), image, the board pose if seen. Best effort: a full disk only loses the copy."""
+    d = Path(os.environ.get('XDG_CACHE_HOME') or Path.home() / '.cache') / 'lynx-recorder' / 'scene'
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        b = v['board']
+        utc = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+        np.savez_compressed(d / f'{serial}-{utc}.npz', depth=v['depth'], K=v['K'], lidar=v['lidar'].astype(np.float32),
+                            img=v['img'], board_R=b['R'] if b else np.zeros(0), board_t=b['t'] if b else np.zeros(0),
+                            board=json.dumps(board.asdict(v['spec'])) if v['spec'] is not None else '')
+        for old in sorted(d.glob('*.npz'))[:-KEEP_VIEWS]:
+            old.unlink()
+    except OSError:
+        pass
 
 
 class SceneState:
@@ -53,7 +73,7 @@ class ScenePage(QWidget):
         st = self.st = win.scene_state = getattr(win, 'scene_state', None) or SceneState()
         self.pool = QThreadPool(self)
         self.pool.setMaxThreadCount(1)
-        self.busy, self.seq = False, None
+        self.busy, self.drawing, self.seq = False, False, None
         self.image = CamImage()
         serials = [c['serial'] for c in self.settings.cameras]
         if st.serial not in serials:
@@ -102,15 +122,23 @@ class ScenePage(QWidget):
         self.refresh()
 
     def showEvent(self, e):
+        if self.st.serial is not None:
+            CF.full_res(self.st.serial, True)  # the camera's own resolution, not the downscaled preview
         self.timer.start()
         super().showEvent(e)
 
     def hideEvent(self, e):
         self.timer.stop()
+        if self.st.serial is not None:
+            CF.full_res(self.st.serial, False)
         super().hideEvent(e)
 
     def set_camera(self, serial):
         if serial != self.st.serial:
+            if self.st.serial is not None:
+                CF.full_res(self.st.serial, False)
+            if self.isVisible():
+                CF.full_res(serial, True)
             if self.st.job is not None:
                 self.st.job.cancel()
             self.st.serial, self.st.views, self.st.result, self.st.snap, self.st.job = serial, [], None, None, None
@@ -162,18 +190,22 @@ class ScenePage(QWidget):
                               + (': ' + '; '.join(warn) if warn else '')) if on else 'DEPTH OFF: turn it on for this camera on the Live tab')
         tint(self.depth_l, 'warn' if warn or not on else 'acc_ink')
         self.r_pts.setText(f"{sum(len(f[1]) + (0 if f[2] is None else len(f[2])) for f in list(st.acc.frames)):,}")
+        CF.full_res(st.serial, True)  # (re)asserted: cheap, and survives a lynx-zed restart clearing /dev/shm
         r = shm.latest(st.serial)
-        if r is None or r[2] == self.seq or self.busy:
+        if r is None or r[2] == self.seq or self.busy or self.drawing:
             return
         img, _, self.seq = r
         intr = CF.zed_intrinsics(st.serial)
         T = self.T()
         pts = [p for p in (st.liv, st.hes) if p is not None]
-        text = f'ZED {st.serial}'
+        text = f'ZED {st.serial}  ·  {img.shape[1]}×{img.shape[0]}'
         if st.overlay and T is not None and pts and intr:
-            img = CF.overlay(img, np.concatenate(pts), T, CF.K_of(intr, (img.shape[1], img.shape[0])), radius=2)
             text += '  ·  LIDAR WITH ' + ('THIS RESULT' if st.result else 'THE SAVED CALIBRATION')
-        elif st.overlay and T is None:
+            self.drawing = True  # a 2K overlay takes tens of ms: off the GUI thread
+            submit(self.pool, self._done, ('img', st.serial), lambda: (CF.overlay(
+                img, np.concatenate(pts), T, CF.K_of(intr, (img.shape[1], img.shape[0])), radius=3), text))
+            return
+        if st.overlay and T is None:
             text += '  ·  NO CALIBRATION YET: CAPTURE, THEN SOLVE'
         self.image.set_image(img, text)
 
@@ -249,10 +281,12 @@ class ScenePage(QWidget):
                 self.say(f'{ev[2]}… {ev[1] * 100:.0f} %')
             elif ev[0] == 'done':
                 st.result = ev[1]
-                ok = st.result['agree'] >= 3
-                self.say('Solved. Check the overlay and the numbers, then accept.' if ok else
-                         'Solved, but few starts agree: the scene may not pin the pose down. Add a view with the lander moved.',
-                         'acc_ink' if ok else 'warn')
+                r = st.result
+                far = r['prior_cm'] > scene.WARN_M * 100 or r['prior_tilt_deg'] > scene.WARN_DEG
+                self.say('Solved, but few starts agree: the scene may not pin the pose down. Add a view with the lander moved.'
+                         if r['agree'] < 3 else
+                         'Solved, far from the measured layout: accept only if the overlay sits on the edges and the board check is small.'
+                         if far else 'Solved. Check the overlay and the numbers, then accept.', 'warn' if far or r['agree'] < 3 else 'acc_ink')
             else:
                 self.say(f'Solve failed: {ev[1]}', 'warn')
         if st.job.finished:
@@ -260,13 +294,19 @@ class ScenePage(QWidget):
             self.refresh()
 
     def on_done(self, msg):
-        (_, serial), r = msg
+        (tag, serial), r = msg
+        if tag == 'img':
+            self.drawing = False
+            if not isinstance(r, Exception) and serial == self.st.serial:
+                self.image.set_image(*r)
+            return
         self.busy = False
         if isinstance(r, Exception):
             self.say(f'{type(r).__name__}: {r}', 'warn')
         elif serial == self.st.serial:
             self.st.views.append(r)
             self.st.result = None  # it was solved without this view
+            save_view(serial, r)
             b = r['board']
             self.say(f"View {len(self.st.views)} captured" + (' (board seen).' if b is not None else '.'), 'acc_ink')
         self.refresh()
@@ -323,7 +363,9 @@ def result_text(r):
              f"MATCHED      {r['good']:,} of {r['seen']:,} lidar pts off the floor ({100 * r['good'] / max(1, r['seen']):.0f} %)",
              f"DEPTH RMS    {r['rms_mm']:.1f} mm" if r['rms_mm'] is not None else 'DEPTH RMS    —',
              f"STARTS AGREE {r['agree']} / {r['starts']}",
-             f"FROM LAYOUT  {r['prior_cm']:.1f} cm, tilt {r['prior_tilt_deg']:.1f}°",
+             f"FROM LAYOUT  {r['prior_cm']:.1f} cm, tilt {r['prior_tilt_deg']:.1f}°"
+             + ('  (FAR: check the overlay)' if r['prior_cm'] > scene.WARN_M * 100 or r['prior_tilt_deg'] > scene.WARN_DEG else ''),
+             "             {:+.1f} right  {:+.1f} down  {:+.1f} forward cm".format(*r['prior_vec_cm']),
              f"LIVOX X      {side(r['livox_x_deg'])} of the camera's view"]
     if r['hesai_0_deg'] is not None:
         lines.append(f"HESAI 0°     {side(r['hesai_0_deg'])} of the camera's view")

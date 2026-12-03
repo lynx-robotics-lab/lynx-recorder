@@ -24,7 +24,8 @@ from . import board, camlidar_flow as CF
 # ZED the Livox origin is then at PRIOR_T (camera frame), and the lidar's z axis is the camera's -y.
 PRIOR_T = np.array([0.06, -0.173, -0.155])
 LEVEL = np.array([[0., -1, 0], [0, 0, -1], [1, 0, 0]])  # lidar x -> camera z, y -> -x, z -> -y (columns: lidar axes)
-GATE_M, GATE_DEG = 0.10, 10.0  # a result this far from the layout (translation; tilt of the lidar's z) is rejected
+GATE_M, GATE_DEG = 0.30, 15.0  # a result this far from the layout (translation; tilt of the lidar's z) is rejected
+WARN_M, WARN_DEG = 0.10, 5.0  # ... and this far is reported as a warning (check the overlay and the board)
 NEAR, FAR = 0.7, 6.0  # ZED depth used (stereo error grows with z^2; the robust weight absorbs the far end's)
 VOXEL = 0.03
 EDGE = 0.02  # neighbouring depths further apart than this fraction of z: a depth edge, where stereo smears
@@ -297,7 +298,7 @@ def solve(views, saved=None, T_lh=None, progress=None):
     say(1.0, 'Done')
     return {'T': T, 'good': good, 'seen': sum(n for _, n, _ in s), 'rms_mm': float(np.mean(rms) * 1000) if rms else None,
             'per_view': [{'good': g, 'seen': n} for g, n, _ in s], 'from_start': name, 'agree': int(agree),
-            'starts': min(TOP, len(out)), 'prior_cm': dt * 100, 'prior_tilt_deg': tilt,
+            'starts': min(TOP, len(out)), 'prior_cm': dt * 100, 'prior_tilt_deg': tilt, 'prior_vec_cm': ((T[:3, 3] - PRIOR_T) * 100).tolist(),
             'livox_x_deg': heading(R, [1, 0, 0]),
             'hesai_0_deg': heading(R @ np.asarray(T_lh)[:3, :3], [0, 1, 0]) if T_lh is not None else None,
             'boards': [board_check(v, T) for v in vs]}

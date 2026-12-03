@@ -101,7 +101,7 @@ def test_clean_depth_drops_edges_and_range():
     assert np.isnan(c[0, 0]) and abs(c[5, 2] - 2.0) < 1e-6
 
 
-def test_scene_page_capture_solve_accept(qapp, xdg, monkeypatch):
+def test_scene_page_capture_solve_accept(qapp, xdg, monkeypatch, tmp_path):
     import time
 
     from lynx_recorder import calibration
@@ -124,6 +124,7 @@ def test_scene_page_capture_solve_accept(qapp, xdg, monkeypatch):
     monkeypatch.setattr(P.shm, 'want_snapshot', asked.append)
     monkeypatch.setattr(P.shm, 'snap_flag', lambda serial: '/nonexistent/flag')  # lynx-zed answered at once
     monkeypatch.setattr(P.shm, 'read', lambda path, depth=False, dm=depth: (img, depth_noise(dm), 0, next(seq)))
+    monkeypatch.setenv('XDG_CACHE_HOME', str(tmp_path))
     win = MainWindow(s)
     scr = win.findChildren(SC.CalibScreen)[0]
     page = scr.scene_page
@@ -141,6 +142,8 @@ def test_scene_page_capture_solve_accept(qapp, xdg, monkeypatch):
         if not (page.st.snap or page.busy) and page.st.views and page.st.job is None and page.st.result is None:
             page.solve()
     assert len(asked) == P.SNAPS and len(page.st.views) == 1, page.st.msg
+    saved = list((tmp_path / 'lynx-recorder' / 'scene').glob('32957407-*.npz'))
+    assert len(saved) == 1 and np.load(saved[0])['lidar'].dtype == np.float32
     assert page.st.result is not None, page.st.msg
     assert np.linalg.norm(page.st.result['T'][:3, 3] - T[:3, 3]) < 0.01 and 'LIVOX → CAMERA' in page.res_l.text()
     page.accept()
