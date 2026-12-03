@@ -115,21 +115,24 @@ def register(hesai, livox, current=None, progress=None):
             'hesai': pt, 'livox': ps}
 
 
-def _worker(hesai, livox, current, q):
+def _worker(fn, args, q):
     try:
-        q.put(('done', register(hesai, livox, current, lambda f, m: q.put(('progress', f, m)))))
+        q.put(('done', fn(*args, progress=lambda f, m: q.put(('progress', f, m)))))
     except Exception as e:
         q.put(('error', f'{type(e).__name__}: {e}'))
 
 
 class Job:
-    """`register` in a spawned process. Call `poll()` from a GUI timer: it returns the events since the last call,
+    """`register` (or `fn`) in a spawned process. Call `poll()` from a GUI timer: it returns the events since the last call,
     ('progress', fraction, text) then one of ('done', result) / ('error', text). `finished` once either came."""
 
-    def __init__(self, hesai, livox, current=None):
+    def __init__(self, hesai=None, livox=None, current=None, fn=None, args=()):
+        """`register(hesai, livox, current)`, or any module-level `fn(*args, progress=...)` (e.g. scene.solve)."""
+        if fn is None:
+            fn, args = register, (np.asarray(hesai, np.float32), np.asarray(livox, np.float32), current)
         ctx = mp.get_context('spawn')
         self.q, self.finished = ctx.Queue(), False
-        self.p = ctx.Process(target=_worker, args=(np.asarray(hesai, np.float32), np.asarray(livox, np.float32), current, self.q), daemon=True)
+        self.p = ctx.Process(target=_worker, args=(fn, args, self.q), daemon=True)
         self.p.start()
 
     def poll(self):

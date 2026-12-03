@@ -8,6 +8,8 @@ CAMERA ↔ LIDAR mode (`CamLidarPage`, logic in `camlidar_flow`): a ZED's full-r
 flag is set while the page shows), ChArUco detection and the 1 s lidar accumulation run in a worker; a still board is
 captured automatically (or by hand), then solve, check, accept into calibration.json `cameras`. Its state lives on
 `win.camlidar_state`.
+
+SCENE (DEPTH) mode (`scene_page.ScenePage`, logic in `scene`): the same extrinsics from ZED depth against the lidar cloud.
 """
 import time
 from dataclasses import asdict
@@ -258,12 +260,13 @@ class CalibScreen(QWidget):
         h.addLayout(left, 1)
         h.addWidget(div(True))
         h.addWidget(panel(col, 380))
-        self.cam_page = CamLidarPage(win)
+        from .scene_page import ScenePage  # it imports CamImage from here
+        self.cam_page, self.scene_page = CamLidarPage(win), ScenePage(win)
         self.pages = QStackedWidget()
-        self.pages.addWidget(lid)
-        self.pages.addWidget(self.cam_page)
+        for w in (lid, self.cam_page, self.scene_page):
+            self.pages.addWidget(w)
         mode = getattr(win, 'calib_mode', 0)
-        self.mode = toggles(['LIDAR ↔ LIDAR', 'CAMERA ↔ LIDAR'], mode, self.set_mode)
+        self.mode = toggles(['LIDAR ↔ LIDAR', 'CAMERA ↔ LIDAR', 'SCENE (DEPTH)'], mode, self.set_mode)
         bar = QWidget()
         bar.setObjectName('chrome')
         bar.setLayout(H(self.mode, None, margins=(18, 8, 18, 8)))
