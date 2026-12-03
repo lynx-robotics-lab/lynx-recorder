@@ -415,7 +415,9 @@ impl Sensor for Livox {
         for s in [&points, &imu] {
             s.set_read_timeout(Some(Duration::from_millis(200)))?;
         }
-        let actual = pt_buf.min(imu_buf);
+        // The status reports the 16 MB point buffer the app checks against; the IMU socket asks only 4 MB, so its size
+        // counts only when it got less than that.
+        let actual = if imu_buf < IMU_RCVBUF { imu_buf } else { pt_buf };
         self.sh.rcvbuf_actual.store(actual as u64, Relaxed);
         let mut settings = json!({ "acks": acks });
         if let Some(info) = &*lock(&self.sh.info) {
