@@ -8,6 +8,25 @@ then `packaging/publish-apt.sh X.Y.Z` to point the apt repository at it.
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-03
+
+Camera–lidar calibration without a board, and lidar sync on Ubuntu 24.04.
+
+### Added
+- **SCENE (DEPTH) calibration mode** (Calibrate screen): the camera ↔ lidar extrinsic from a still scene, no board
+  needed. Each view is three full-resolution ZED depth snapshots (median-combined, depth edges dropped) and 3 s of
+  Livox + Hesai points; point-to-plane ICP runs from 24 headings around the rig's measured layout, rejects any fit more
+  than 10 cm or 10° from it, and ranks the rest by lidar points whose depth matches the ZED's at the same pixel, floor
+  left out. Several views (the scene moved in between) are solved together. A ChArUco board in view is a check only:
+  lidar distance from its plane and the ZED depth scale on it. It also reports which way the Livox x axis and the
+  Hesai 0° point. Saved to the same `calibration.json` camera entry as the board method (`method: scene_depth`).
+
+### Fixed
+- **Lidars sync on Ubuntu 24.04.** linuxptp 4.x sends PTP 2.1, which the Hesai and Livox ignore; the 24.04 package and
+  `install.sh` now set `ptp_minor_version 0` (linuxptp 3.x on 22.04 does not know the option and needs nothing).
+- **No false "Receive buffer" warning with the Livox.** It reported its 4 MB IMU socket's buffer instead of the 16 MB
+  point socket's.
+
 ## [0.4.1] - 2026-12-02
 
 Camera–lidar calibration fixes.
@@ -138,7 +157,8 @@ First release: recorder and app for a Hesai Pandar40P plus Livox Mid-360 rig on 
 - **Packaging:** `.deb` packages for Ubuntu 22.04 and 24.04, built and tested in clean containers; `install.sh` and
   `uninstall.sh`; README with troubleshooting.
 
-[Unreleased]: https://github.com/lynx-robotics-lab/lynx-recorder/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/lynx-robotics-lab/lynx-recorder/compare/v0.4.2...HEAD
+[0.4.2]: https://github.com/lynx-robotics-lab/lynx-recorder/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/lynx-robotics-lab/lynx-recorder/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/lynx-robotics-lab/lynx-recorder/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/lynx-robotics-lab/lynx-recorder/compare/v0.2.0...v0.3.0

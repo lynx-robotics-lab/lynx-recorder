@@ -137,8 +137,8 @@ LYNX_TESTING=1 app/.venv/bin/pytest app/tests     # app tests: offscreen, no lid
 Build the packages (Docker needed; each builds in a clean container of that release):
 
 ```bash
-packaging/build-deb.sh ubuntu:22.04        # dist/lynx-recorder_0.4.1~jammy_amd64.deb
-packaging/build-deb.sh ubuntu:24.04        # dist/lynx-recorder_0.4.1~noble_amd64.deb
+packaging/build-deb.sh ubuntu:22.04        # dist/lynx-recorder_0.4.2~jammy_amd64.deb
+packaging/build-deb.sh ubuntu:24.04        # dist/lynx-recorder_0.4.2~noble_amd64.deb
 packaging/test-deb.sh ubuntu:22.04         # install, self-test, remove, purge and lintian in a clean container
 ```
 
