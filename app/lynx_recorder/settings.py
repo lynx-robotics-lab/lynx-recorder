@@ -202,6 +202,15 @@ class Settings:
         self._set('live/viewer', int(i))
 
     @property
+    def live_zed_cloud(self):
+        """ZED POINTS IN 3D on the Live tab: calibrated cameras' depth points in the lidar view."""
+        return str(self.q.value('live/zed_cloud', 'false')).lower() == 'true'
+
+    @live_zed_cloud.setter
+    def live_zed_cloud(self, on):
+        self._set('live/zed_cloud', bool(on))
+
+    @property
     def live_split(self):
         """The lidar | camera strip divider: {'orient': 'right' or 'bottom', 'sizes': [lidar px, strip px]}, {} = defaults."""
         return self._json('live/split')

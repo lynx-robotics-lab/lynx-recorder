@@ -472,5 +472,7 @@ def test_zed_camera_on_the_record_screen(qapp, win):
     finally:
         w.close()
     assert overlay(serial, {'state': 'running', 'fps': 59.94, 'dropped': 3}) == (f'ZED 2I  {serial}', '59.9 FPS  ·  3 DROPPED', True)
+    assert overlay(serial, {'state': 'running', 'fps': 15, 'dropped': 0, 'latency_ms': {'min': 61.2, 'mean': 63.4, 'max': 66.3}})[1] == \
+        '15.0 FPS  ·  63 MS LATENCY  ·  0 DROPPED'
     assert overlay(serial, None)[1:] == ('NOT RUNNING', False)
     assert overlay(serial, {'state': 'stale', 'error': None, 'last_exit': 'exited unexpectedly'})[1] == 'STALE: exited unexpectedly'

@@ -221,7 +221,7 @@ def test_cell_status_texts():
     assert C.heavy_text(ok) is None
     assert C.heavy_text({**ok, 'depth_fps': 6.0}).startswith('DEPTH TOO HEAVY') and C.heavy_text({**ok, 'fps': 24.0})
     line = C.depth_stats_text({**ok, 'depth_latency_ms': 34.2, 'depth_mode': 'NEURAL_LIGHT'}, (0.634, 2.41), 812)
-    assert line == 'VALID 63 %  ·  MEDIAN 2.41 M  ·  15.0 FPS  ·  34 MS  ·  GPU 812 MB  ·  NEURAL LIGHT'
+    assert line == 'VALID 63 %  ·  MEDIAN 2.41 M  ·  15.0 FPS  ·  34 MS LATENCY  ·  GPU 812 MB  ·  NEURAL LIGHT'
 
 
 def test_cell_panel_sends_settings_and_measures(qapp, xdg, tmp_path, monkeypatch):

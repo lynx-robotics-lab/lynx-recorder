@@ -278,3 +278,51 @@ def test_compare_traces_break_at_gaps():
     grid = np.arange(-0.5, 3.5, 0.005)
     assert np.isnan(g[(grid > 1.05) & (grid < 1.95)]).all() and np.isnan(g[grid < 0]).all() and np.isnan(g[grid > 3]).all()
     assert (g[(grid > 0.1) & (grid < 0.9)] == 1).all() and (g[(grid > 2.1) & (grid < 2.9)] == 1).all()
+
+
+def test_zed_points_join_the_lidar_view_through_the_calibrations(qapp, xdg, monkeypatch):
+    """A wall 2 m in front of a camera whose calibration puts it 0.3 m ahead of the Livox, the Livox 0.1 m above the
+    Hesai: the wall lands at x = 2.3 m (Livox and Hesai x forward), z ~ 0.1 m, in the image's colours."""
+    from lynx_recorder.calib import camlidar_flow as CF
+    from lynx_recorder.live import screen as LS
+    from lynx_recorder.main_window import MainWindow
+
+    T = np.eye(4)
+    T[:3, :3] = [[0, -1, 0], [0, 0, -1], [1, 0, 0]]  # Livox x forward, y left, z up -> camera x right, y down, z forward
+    T[:3, 3] = -T[:3, :3] @ [0.3, 0, 0]  # the camera 0.3 m ahead of the Livox
+    ext = {'x': 0, 'y': 0, 'z': 0.1, 'roll': 0, 'pitch': 0, 'yaw': 0}
+    intr = {'fx': 300.0, 'fy': 300.0, 'cx': 320.0, 'cy': 180.0, 'width': 640, 'height': 360}
+    depth = np.full((360, 640), 2.0, np.float32)
+    depth[:10] = 15.0  # beyond ZED_MAX_M: left out
+    bgr = np.zeros((360, 640, 3), np.uint8)
+    bgr[..., 2] = 200  # red in BGR
+    xyz, rgb = LS.zed_points(T, ext, depth, bgr, intr)
+    assert np.allclose(xyz[:, 0], 2.3, atol=1e-5)  # z: 0.1 m up, minus the median row's (v 184, cy 180) 4 px * 2 m / fy
+    assert np.isclose(np.median(xyz[:, 2]), 0.1 - 4 * 2.0 / 300, atol=1e-5)
+    assert (rgb == [200, 0, 0]).all() and len(xyz) == (350 // 2) * (640 // 2)
+
+    s = Settings()
+    s.cameras = [{'serial': 4321, 'resolution': 'HD720', 'fps': 30, 'enabled': True}]
+    monkeypatch.setattr(LS, 'saved_T', lambda serial: T)
+    monkeypatch.setattr(LS, 'zed_intrinsics', lambda serial: intr)
+    seq = iter(range(2, 10**6, 2))
+    monkeypatch.setattr(LS.shm, 'latest_depth', lambda serial: (bgr, depth, 0, next(seq)))
+    flags = []
+    monkeypatch.setattr(C.shm, 'want_depth', lambda serial, on, params=None: flags.append(on))
+    w = MainWindow(s)
+    lv = w.findChildren(LS.LiveScreen)[0]
+    lv.tap.extrinsic = ext
+    monkeypatch.setattr(lv, 'refresh_view', lambda: None)  # with rigd not running it would clear the view
+    assert lv.zed3d.isEnabled() and not lv.zed3d.isChecked()
+    lv.zed3d.setChecked(True)
+    assert Settings().live_zed_cloud and lv.cams_ws.cells[4321].depth_on and flags[-1] is True
+    hes = np.zeros((5, 3), np.float32)
+    f = {'layers': [('hes', hes, None, None)], 'packed': None, 'uncalibrated': False, 'imu': None, 'imu_t': 0,
+         'hz': {'hes': 10.0, 'liv': 10.0, 'imu': 200.0}, 't_ns': 0, 'no_correction': False}
+    lv.on_frame(f)
+    names = [n for n, *_ in lv.view.layers]
+    assert names == ['hes', 'zed'] and len(lv.view.data) == 5 + len(xyz)
+    lv.zed3d.setChecked(False)
+    lv.on_frame(f)
+    assert [n for n, *_ in lv.view.layers] == ['hes']
+    w.close()

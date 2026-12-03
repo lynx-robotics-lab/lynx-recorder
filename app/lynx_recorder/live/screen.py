@@ -2,7 +2,12 @@
 data quality on the right. All numbers come from rigd's status or from frames the tap actually delivered.
 
 Viewers (design.md section 13, Live viewers): LIDAR + CAMERAS (the point viewport and a camera strip in a splitter, the
-IMU strip under them), CAMERAS (`cameras.py`) and IMU (`imu.py`)."""
+IMU strip under them), CAMERAS (`cameras.py`) and IMU (`imu.py`).
+
+ZED POINTS IN 3D (the strip's header) adds each calibrated camera's newest depth preview (`shm.latest_depth`, <= 640 px)
+to the lidar view as a 'zed' layer in the image's colours: camera -> Livox through its T_cam_lidar, then -> Hesai through
+the lidar extrinsic, as the tap fuses the Livox. Ticking it turns DEPTH on for those cameras; depth older than
+ZED_STALE_S (lynx-zed pauses it while recording) is left out."""
 import glob
 import time
 from datetime import datetime, timezone
@@ -15,14 +20,15 @@ from PySide6.QtWidgets import (QCheckBox, QFrame, QHBoxLayout, QLabel, QLineEdit
                                QStackedWidget, QVBoxLayout, QWidget)
 
 from .. import calibration
-from ..calib.camlidar_flow import saved_T
-from ..calib.engine import to_T
+from ..calib.camlidar_flow import K_of, saved_T, zed_intrinsics
+from ..calib.engine import apply, to_T
 from ..icons import icon
 from ..replay.imu_strip import ImuStrip
 from ..replay.player import HESAI
 from ..replay.screen import timecode
 from ..theme import T
-from ..viewport import VERTEX, PointViewport
+from ..viewport import VERTEX, PointViewport, pack
+from ..zed import depth as D, shm
 from ..widgets import ElidedLabel, H, L, V, div, panel, toggles
 from ..settings import zed_streams
 from .camera import CameraStrip
@@ -41,6 +47,18 @@ UNSYNCED_WARNING = 'Lidars are not synced yet; timestamps will be marked unsynce
 VIEWERS = ('LIDAR + CAMERAS', 'CAMERAS', 'IMU')
 STRIP = {'right': 360, 'bottom': 240}  # default strip size (px) beside / under the lidar view
 MAX_PROJECTED = 80_000
+ZED_MAX_M = 10.0  # ZED points shown up to this depth (stereo error grows with z^2)
+ZED_STEP = 2  # every 2nd pixel of the <= 640 px depth preview: ~50 k points a camera
+ZED_STALE_S = 1.0
+
+
+def zed_points(T_cam_lidar, ext, depth, bgr, intr):
+    """(xyz float32 in the lidar view's frame, rgb uint8) of a depth map: camera -> Livox (inv T_cam_lidar) -> Hesai
+    (the extrinsic, None = the Livox frame, as the tap leaves it uncalibrated); depth beyond ZED_MAX_M left out."""
+    xyz, rgb = D.cloud(depth, bgr, K_of(intr, (depth.shape[1], depth.shape[0])), ZED_STEP)
+    keep = xyz[:, 2] < ZED_MAX_M
+    M = (to_T(ext) if ext is not None else np.eye(4)) @ np.linalg.inv(T_cam_lidar)
+    return apply(M, xyz[keep]).astype(np.float32), rgb[keep]
 
 
 def lidar_in_livox(layers, ext):
@@ -183,7 +201,13 @@ class LiveScreen(QWidget):
         self.orient = split.get('orient') if split.get('orient') in STRIP else 'right'
         self.strip_btns = toggles(['RIGHT', 'BOTTOM'], list(STRIP).index(self.orient), lambda i: self.set_orient(list(STRIP)[i]))
         self.strip_box = QWidget()
-        sv = V(H(L('CAMERAS', 'meta'), None, self.strip_btns, margins=(8, 0, 0, 0)), self.strip, spacing=4, margins=(0, 0, 0, 0))
+        self.zed3d = QCheckBox('ZED POINTS IN 3D')
+        self.zed3d.setToolTip('Add the calibrated cameras\' depth points to the lidar view, in their colours (turns their DEPTH on)')
+        self.zed3d.setChecked(self.settings.live_zed_cloud)
+        self.zed3d.toggled.connect(self.set_zed3d)
+        self.zed_cache = {}  # serial -> (seq, monotonic time it last changed, xyz, rgb)
+        sv = V(H(L('CAMERAS', 'meta'), None, self.zed3d, self.strip_btns, margins=(8, 0, 0, 0)), self.strip, spacing=4,
+               margins=(0, 0, 0, 0))
         sv.setStretch(1, 1)  # the tiles get the height, not the header
         self.strip_box.setLayout(sv)
         self.split = QSplitter(Qt.Horizontal if self.orient == 'right' else Qt.Vertical)
@@ -264,6 +288,32 @@ class LiveScreen(QWidget):
     def save_split(self, *_):
         self.settings.live_split = {'orient': self.orient, 'sizes': self.split.sizes()}
 
+    def set_zed3d(self, on):
+        self.settings.live_zed_cloud = on
+        if on:
+            for s, T in self.strip.T.items():
+                cell = self.cams_ws.cells.get(s)
+                if T is not None and cell is not None and not cell.depth_on:
+                    cell.set_depth(True)
+
+    def zed_layers(self):
+        """('zed', xyz, None, rgb) per calibrated camera with fresh depth (cached per depth frame)."""
+        out, now = [], time.monotonic()
+        for s, T in self.strip.T.items():
+            r = shm.latest_depth(s) if T is not None else None
+            if r is None:
+                continue
+            bgr, depth, _, seq = r
+            c = self.zed_cache.get(s)
+            if c is None or c[0] != seq:
+                intr = zed_intrinsics(s)
+                if not intr:
+                    continue
+                c = self.zed_cache[s] = (seq, now, *zed_points(T, self.tap.extrinsic, depth, bgr, intr))
+            if now - c[1] <= ZED_STALE_S:
+                out.append(('zed', c[2], None, c[3]))
+        return out
+
     def project(self):
         """PROJECT LIDAR toggled: the newest points go on at the next frame; tiles toggled off stop now."""
         on = set(self.strip.projected())
@@ -281,6 +331,8 @@ class LiveScreen(QWidget):
         """Stream boxes and image views for the enabled cameras in the settings (rebuilt only when that set changes)."""
         cams = [c for c in self.settings.cameras if c['enabled']]
         self.strip.T = {c['serial']: saved_T(c['serial']) for c in cams}  # re-read on every show: a new calibration applies
+        self.zed_cache = {}
+        self.zed3d.setEnabled(any(T is not None for T in self.strip.T.values()))
         shown = tuple((c['serial'], c['resolution'], c['fps'], self.strip.T[c['serial']] is not None) for c in cams)
         if shown == self.zed_shown:
             return
@@ -550,7 +602,12 @@ class LiveScreen(QWidget):
         """A fused frame from the tap (at most 10 Hz)."""
         self.last = f
         if f['layers'] is not None:
-            self.view.set_layers(f['layers'], f['packed'], time.monotonic())
+            layers, packed = f['layers'], f['packed']
+            zl = self.zed_layers() if self.zed3d.isChecked() and self.zed3d.isEnabled() else []
+            if zl:
+                layers = layers + zl
+                packed = None if packed is None else np.concatenate([packed, pack(zl, self.view.colors)])
+            self.view.set_layers(layers, packed, time.monotonic())
             self.layers_uncal = f['uncalibrated']
         self.imu.set_data(f['imu'], f['imu_t'])
         self.quality.on_imu(f['imu'])

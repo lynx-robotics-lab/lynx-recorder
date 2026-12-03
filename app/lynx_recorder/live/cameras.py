@@ -330,7 +330,8 @@ def header_text(cam, st):
         return f"{(st or {}).get('state', 'not running').upper()}  ·  {mode}"
     temp = (st.get('temperature_c') or {}).get('imu')
     link = st.get('link_mbps')
-    parts = [f"{st.get('fps') or 0:.1f} FPS", f"{st.get('dropped') or 0} DROPPED"]
+    lat = (st.get('latency_ms') or {}).get('mean')  # image timestamp -> host, mean over lynx-zed's last second
+    parts = [f"{st.get('fps') or 0:.1f} FPS"] + ([f'{lat:.0f} MS LATENCY'] if lat is not None else []) + [f"{st.get('dropped') or 0} DROPPED"]
     parts += [f'{temp:.1f} °C'] if temp is not None else []
     parts += [('USB 3' if link >= 5000 else f'USB {link:g} MB/S') if link else 'LINK ?', mode]
     return '  ·  '.join(parts)
@@ -344,7 +345,7 @@ def depth_stats_text(st, live, gpu_mb):
         parts += [f'VALID {live[0] * 100:.0f} %', f'MEDIAN {live[1]:.2f} M' if live[1] else 'MEDIAN —']
     parts.append(f"{st.get('depth_fps') or 0:.1f} FPS")
     if st.get('depth_latency_ms') is not None:
-        parts.append(f"{st['depth_latency_ms']:.0f} MS")
+        parts.append(f"{st['depth_latency_ms']:.0f} MS LATENCY")
     if gpu_mb:
         parts.append(f'GPU {gpu_mb} MB')
     if st.get('depth_mode'):

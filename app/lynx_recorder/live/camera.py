@@ -21,7 +21,9 @@ def overlay(serial, st):
         return top, 'NOT RUNNING', False
     state = st.get('state')
     if state == 'running':
-        return top, f"{st.get('fps') or 0:.1f} FPS  ·  {st.get('dropped') or 0} DROPPED", True
+        lat = (st.get('latency_ms') or {}).get('mean')  # lynx-zed: host receive - image timestamp, mean over its last second
+        return top, f"{st.get('fps') or 0:.1f} FPS  ·  " + (f'{lat:.0f} MS LATENCY  ·  ' if lat is not None else '') + \
+            f"{st.get('dropped') or 0} DROPPED", True
     if state in ('opening', 'starting'):
         return top, 'OPENING CAMERA…', False
     err = st.get('error') or st.get('last_exit')
