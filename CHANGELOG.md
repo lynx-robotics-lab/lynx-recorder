@@ -8,6 +8,19 @@ then `packaging/publish-apt.sh X.Y.Z` to point the apt repository at it.
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-03
+
+SCENE (DEPTH) calibration fixes from the first run on the rig.
+
+### Fixed
+- **"No fit within 10 cm or 10°" with the rig on the floor.** The score left out the biggest plane in the ZED depth as
+  "the floor", but a ZED 2 cm above the floor hardly sees it, so that plane was the lander's front face. The floor is now
+  the lidar's lowest level plane, which is never a wall or the lander.
+- The heading is searched in 1° steps before refining (was 15° starts), and the fit is softly held to the measured
+  layout (5 cm, 1.5° of tilt; the heading is free), so a direction the scene does not pin down stays put instead of
+  drifting past the limit. ZED depth is used out to 6 m (was 4.5 m).
+- The error now says how far the best fit was from the layout and how many lidar points matched.
+
 ## [0.4.2] - 2026-12-03
 
 Camera–lidar calibration without a board, and lidar sync on Ubuntu 24.04.
@@ -157,7 +170,8 @@ First release: recorder and app for a Hesai Pandar40P plus Livox Mid-360 rig on 
 - **Packaging:** `.deb` packages for Ubuntu 22.04 and 24.04, built and tested in clean containers; `install.sh` and
   `uninstall.sh`; README with troubleshooting.
 
-[Unreleased]: https://github.com/lynx-robotics-lab/lynx-recorder/compare/v0.4.2...HEAD
+[Unreleased]: https://github.com/lynx-robotics-lab/lynx-recorder/compare/v0.4.3...HEAD
+[0.4.3]: https://github.com/lynx-robotics-lab/lynx-recorder/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/lynx-robotics-lab/lynx-recorder/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/lynx-robotics-lab/lynx-recorder/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/lynx-robotics-lab/lynx-recorder/compare/v0.3.0...v0.4.0
