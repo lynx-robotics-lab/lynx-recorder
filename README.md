@@ -142,6 +142,17 @@ packaging/build-deb.sh ubuntu:24.04        # dist/lynx-recorder_0.4.4~noble_amd6
 packaging/test-deb.sh ubuntu:22.04         # install, self-test, remove, purge and lintian in a clean container
 ```
 
+Try a Python change on a machine that has the deb installed, without building one (no sudo; the installed app is
+untouched):
+
+```bash
+packaging/dev-push.sh USER@HOST            # then on HOST: lynx-recorder-dev, or "Lynx Recorder (dev)" in the app menu
+packaging/dev-push.sh USER@HOST --rigd     # also this machine's release rigd
+```
+
+The dev copy shows `<version>+dev.<commit>` in the footer and logs to `~/.local/share/lynx-recorder-dev/app.log`;
+`lynx-recorder-dev --remove` deletes it. A change to rigpy, the packaged config or the dependencies still needs a deb.
+
 Screenshots: `app/.venv/bin/python -m lynx_recorder --shots docs/ui-spec/screens-final` (needs a display; it replays recorded data and never touches the lidars).
 
 ```
