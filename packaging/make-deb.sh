@@ -68,6 +68,7 @@ case "$CODENAME" in
     CONFFILES+=(/etc/polkit-1/localauthority/50-local.d/49-lynx-recorder.pkla)
     DEPS_POLKIT="policykit-1"; DEPS_GLIB="libglib2.0-0" ;;
   noble)
+    printf '\n# linuxptp 4.x sends PTP 2.1 by default; the Hesai and Livox take only 2.0 (3.x does not know this option)\nptp_minor_version\t0\n' >> "$STAGE/etc/linuxptp/lynx-ptp4l.conf"
     $I -D -m 0644 install/polkit/49-lynx-recorder.rules "$STAGE/usr/share/polkit-1/rules.d/49-lynx-recorder.rules"
     DEPS_POLKIT="polkitd, pkexec"; DEPS_GLIB="libglib2.0-0t64" ;;
   *) echo "unsupported codename $CODENAME" >&2; exit 1 ;;

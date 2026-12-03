@@ -63,6 +63,7 @@ $I -d -m 0755 /usr/libexec/lynx-recorder /etc/linuxptp
 $I -m 0755 "$REPO/install/helper/lynx-rig-helper" /usr/libexec/lynx-recorder/lynx-rig-helper
 $I -m 0644 "$REPO/install/polkit/com.lynxrobotics.recorder.policy" /usr/share/polkit-1/actions/
 $I -m 0644 "$REPO/install/linuxptp/lynx-ptp4l.conf" /etc/linuxptp/lynx-ptp4l.conf
+dpkg --compare-versions "$(dpkg-query -W -f='${Version}' linuxptp)" ge 4 && printf '\n# linuxptp 4.x sends PTP 2.1 by default; the Hesai and Livox take only 2.0 (3.x does not know this option)\nptp_minor_version\t0\n' >> /etc/linuxptp/lynx-ptp4l.conf
 $I -m 0644 "$REPO/install/systemd/lynx-ptp4l@.service" /etc/systemd/system/lynx-ptp4l@.service
 # polkit 0.105 (22.04) reads .pkla, polkit 1.x (24.04) reads .rules: install whichever the installed polkit uses.
 if [ -d /etc/polkit-1/localauthority/50-local.d ]; then
