@@ -94,7 +94,7 @@ class ScenePage(QWidget):
         self.views_l, self.res_l = L('', 'metaw', wrap=True), L('', 'metaw', wrap=True)
         col = V(
             V(L('Camera ↔ lidar from depth', 'h'),
-              L('Point the camera at a still scene with upright things 1–4 m away (the lander, boxes, a wall), not just floor. '
+              L('Point the camera at a still scene with upright things 1–3.5 m away (depth beyond is not used) (the lander, boxes, a wall), not just floor. '
                 'Turn DEPTH on for this camera on the Live tab (NEURAL PLUS, fill off). Keep the rig and scene still while '
                 'capturing; a second view with the lander moved makes the fit stronger. A ChArUco board in view is used as a check.',
                 'body', wrap=True),
