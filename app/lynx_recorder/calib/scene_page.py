@@ -18,10 +18,10 @@ from PySide6.QtWidgets import QCheckBox, QPushButton, QWidget, QHBoxLayout
 from ..live.screen import tint
 from ..theme import T as THEME
 from ..replay.player import submit
-from ..widgets import H, L, V, div, panel, toggles
+from ..widgets import H, L, V, div, panel, scrolled, steps, toggles
 from ..zed import shm
 from . import board, camlidar_flow as CF, engine, scene
-from .engine import apply, to_T
+from .engine import apply, plain_error, to_T
 
 SNAPS = 3  # depth snapshots per view, median-combined
 SNAP_TIMEOUT_S = 8.0
@@ -89,15 +89,16 @@ class ScenePage(QWidget):
         self.ov_c = QCheckBox('Lidar overlay on the image')
         self.ov_c.setChecked(st.overlay)
         self.ov_c.toggled.connect(lambda v: setattr(st, 'overlay', v))
-        self.status, self.depth_l = L('', 'meta', wrap=True), L('', 'meta', wrap=True)
+        self.status, self.depth_l = L('', 'note', wrap=True), L('', 'meta', wrap=True)
         self.r_pts, self.r_views = L('—', 'num'), L('—', 'num')
         self.views_l, self.res_l = L('', 'metaw', wrap=True), L('', 'metaw', wrap=True)
         col = V(
             V(L('Camera ↔ lidar from depth', 'h'),
-              L('Point the camera at a still scene with upright things 1–3.5 m away (depth beyond is not used) (the lander, boxes, a wall), not just floor. '
-                'Turn DEPTH on for this camera on the Live tab (NEURAL PLUS, fill off). Keep the rig and scene still while '
-                'capturing; a second view with the lander moved makes the fit stronger. A ChArUco board in view is used as a check.',
-                'body', wrap=True),
+              steps('Turn DEPTH on for this camera on the Live tab (NEURAL PLUS, fill off).',
+                    'Point it at upright things 1–3.5 m away: the lander, boxes, a wall. Floor alone is not enough, '
+                    'and depth beyond 3.5 m is not used.',
+                    'Keep the rig and scene still, then capture a view. A second view with the lander moved makes the fit stronger.',
+                    'Solve, check the overlay, then accept. A ChArUco board in view is used as a check.'),
               self.cam, self.depth_l, self.status, spacing=10),
             div(),
             H(V(self.r_pts, L(f'LIDAR PTS / {LIDAR_S:g} S', 'meta'), spacing=2), None, V(self.r_views, L('VIEWS', 'meta'), spacing=2)),
@@ -110,7 +111,7 @@ class ScenePage(QWidget):
         h.setSpacing(0)
         h.addLayout(V(self.image, spacing=0, margins=(18, 18, 18, 14)), 1)
         h.addWidget(div(True))
-        h.addWidget(panel(col, 380))
+        h.addWidget(panel(scrolled(col), 380, (20, 18, 6, 18)))
         self.capture_b.clicked.connect(self.capture)
         self.clear_b.clicked.connect(self.clear)
         self.solve_b.clicked.connect(self.solve)
@@ -188,7 +189,7 @@ class ScenePage(QWidget):
             ['fill is on (filled depth is made up): turn it off'] if ds.get('fill') else [])
         self.depth_l.setText(('DEPTH ON · ' + str(stat.get('depth_mode') or '?').replace('_', ' ')
                               + (': ' + '; '.join(warn) if warn else '')) if on else 'DEPTH OFF: turn it on for this camera on the Live tab')
-        tint(self.depth_l, 'warn' if warn or not on else 'acc_ink')
+        tint(self.depth_l, 'warn' if warn or not on else 'ok')
         self.r_pts.setText(f"{sum(len(f[1]) + (0 if f[2] is None else len(f[2])) for f in list(st.acc.frames)):,}")
         CF.full_res(st.serial, True)  # (re)asserted: cheap, and survives a lynx-zed restart clearing /dev/shm
         r = shm.latest(st.serial)
@@ -286,7 +287,7 @@ class ScenePage(QWidget):
                 self.say('Solved, but few starts agree: the scene may not pin the pose down. Add a view with the lander moved.'
                          if r['agree'] < 3 else
                          'Solved, far from the measured layout: accept only if the overlay sits on the edges and the board check is small.'
-                         if far else 'Solved. Check the overlay and the numbers, then accept.', 'warn' if far or r['agree'] < 3 else 'acc_ink')
+                         if far else 'Solved. Check the overlay and the numbers, then accept.', 'warn' if far or r['agree'] < 3 else 'ok')
             else:
                 self.say(f'Solve failed: {ev[1]}', 'warn')
         if st.job.finished:
@@ -302,13 +303,13 @@ class ScenePage(QWidget):
             return
         self.busy = False
         if isinstance(r, Exception):
-            self.say(f'{type(r).__name__}: {r}', 'warn')
+            self.say(plain_error(r), 'warn')
         elif serial == self.st.serial:
             self.st.views.append(r)
             self.st.result = None  # it was solved without this view
             save_view(serial, r)
             b = r['board']
-            self.say(f"View {len(self.st.views)} captured" + (' (board seen).' if b is not None else '.'), 'acc_ink')
+            self.say(f"View {len(self.st.views)} captured" + (' (board seen).' if b is not None else '.'), 'ok')
         self.refresh()
 
     def accept(self):
@@ -320,7 +321,7 @@ class ScenePage(QWidget):
             CF.save(st.serial, scene.entry(st.result, v['K'], size, cam.get('resolution'), len(st.result['per_view'])))
         except OSError as e:
             return self.say(f'Could not save: {e}', 'warn')
-        self.say(f'Saved to calibration.json (cameras → {st.serial}).', 'acc_ink')
+        self.say(f'Saved to calibration.json (cameras → {st.serial}).', 'ok')
         st.result = None
         self.refresh()
 

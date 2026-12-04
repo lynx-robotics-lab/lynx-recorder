@@ -32,9 +32,9 @@ from ..theme import T
 from ..fonts import MONO
 from ..viewport import VERTEX, PointViewport
 from ..zed import shm
-from ..widgets import H, L, V, div, panel, readout, toggles
+from ..widgets import H, L, V, div, panel, readout, scrolled, steps, toggles
 from . import board, camlidar_flow as CF, engine
-from .engine import N_HESAI, N_LIVOX, apply, fitness, from_T, to_T
+from .engine import N_HESAI, N_LIVOX, apply, fitness, from_T, plain_error, to_T
 
 DEG = 180 / np.pi
 LIVE, REPLAY = range(2)
@@ -198,7 +198,7 @@ class CalibScreen(QWidget):
         vh.addWidget(self.cand_view)
         self.timeline = Timeline()
         self.seg_label = L('', 'meta')
-        self.note = L('Top-down view of the band both lidars see. Percent = Livox points within 10 cm of a Hesai surface.', 'meta')
+        self.note = L('Top-down view of the band both lidars see. Percent = Livox points within 10 cm of a Hesai surface.', 'note', wrap=True)
         left = V(views, self.note, self.timeline, self.seg_label, spacing=0, margins=(0, 0, 0, 14))
         left.setStretch(0, 1)
         left.setAlignment(self.note, Qt.AlignLeft)
@@ -208,7 +208,7 @@ class CalibScreen(QWidget):
         self.source = toggles(['LIVE', 'REPLAY SEGMENT'], st.source, self.set_source)
         self.run_btn = QPushButton('  Run calibration')
         self.run_btn.setIconSize(QSize(16, 16))
-        self.status = L('', 'meta', wrap=True)
+        self.status = L('', 'note', wrap=True)
         self.big, self.big_cap = L('—', 'numL', color=T['fg4']), L('LIVOX POINTS WITHIN 10 CM', 'meta')
         self.r_rmse, self.r_agree, self.r_time = (L('—', 'num') for _ in range(3))
         self.xyz, self.rpy, self.change = L('—', 'metaw'), L('—', 'metaw'), L('—', 'metaw')
@@ -259,7 +259,7 @@ class CalibScreen(QWidget):
         h.setSpacing(0)
         h.addLayout(left, 1)
         h.addWidget(div(True))
-        h.addWidget(panel(col, 380))
+        h.addWidget(panel(scrolled(col), 380, (20, 18, 6, 18)))
         from .scene_page import ScenePage  # it imports CamImage from here
         self.cam_page, self.scene_page = CamLidarPage(win), ScenePage(win)
         self.pages = QStackedWidget()
@@ -407,7 +407,7 @@ class CalibScreen(QWidget):
                 st.job = None
                 st.run, st.cand, st.tuned = ev[1], {k: ev[1][k] for k in engine.KEYS}, False
                 st.tree = cKDTree(ev[1]['hesai'])
-                self.say('Done. Nothing changes until you accept.', 'acc_ink')
+                self.say('Done. Nothing changes until you accept.', 'ok')
             else:
                 st.job = None
                 self.say(ev[1], 'warn')
@@ -436,7 +436,7 @@ class CalibScreen(QWidget):
             self.player.set_calibration(self.player.cal_mode)
         st.run = st.cand = st.tree = None
         st.cur, st.tuned = saved, False
-        self.say('Saved. The live view and Replay (latest) now use it.', 'acc_ink')
+        self.say('Saved. The live view and Replay (latest) now use it.', 'ok')
         self.history()
         self.refresh()
 
@@ -449,7 +449,7 @@ class CalibScreen(QWidget):
     def draw(self, view, label, ext, run, fit, tone):
         if run is None:
             view.set_layers([], np.empty(0, VERTEX))
-            view.set_tag(label, '—', 'fg3')
+            view.set_tag(label, 'RUN A CALIBRATION TO SEE THE FIT' if label == 'CURRENT' else 'APPEARS AFTER A RUN', 'fg3')
             return
         liv = apply(to_T(ext), run['livox']) if ext else run['livox']
         view.set_layers([('hes', run['hesai'].astype(np.float32), None, None), ('liv', liv.astype(np.float32), None, None)])
@@ -527,7 +527,7 @@ class CalibScreen(QWidget):
             imported = m.get('source') in (None, 'imported')
             text = ('IMPORTED · hesai_livox' if imported else f'{fit * 100:.1f} %' if isinstance(fit, (int, float)) else (e.get('note') or '—').upper()[:24]) + ('   ACTIVE' if on else '')
             row = QWidget()
-            row.setLayout(H(L(when, 'metaw'), None, L(text, 'meta', color=T['acc_ink'] if on else T['fg3']), margins=(0, 0, 0, 0)))
+            row.setLayout(H(L(when, 'metaw'), None, L(text, 'meta', color=T['ok'] if on else T['fg3']), margins=(0, 0, 0, 0)))
             self.hist.addWidget(row)
         if not self.hist.count():
             self.hist.addWidget(L('NO CALIBRATION YET', 'meta'))
@@ -647,19 +647,21 @@ class CamLidarPage(QWidget):
         self.auto_c.toggled.connect(lambda v: setattr(st, 'auto', v))
         self.hes_c.toggled.connect(self.set_hesai)
         self.ov_c.toggled.connect(lambda v: setattr(st, 'overlay', v))
-        self.status = L('', 'meta', wrap=True)
+        self.status = L('', 'note', wrap=True)
         self.r_corners, self.r_fit, self.r_dist, self.r_still = (L('—', 'num') for _ in range(4))
         self.poses_l = L('', 'metaw')
         self.poses_l.setTextFormat(Qt.PlainText)
-        self.advice = L('', 'meta', wrap=True)
+        self.advice = L('', 'note', wrap=True)
         self.res_l = L('', 'metaw', wrap=True)
         self.res_l.setTextFormat(Qt.PlainText)
         left = V(self.image, self.cov, spacing=14, margins=(18, 18, 18, 14))
         left.setStretch(0, 1)
         col = V(
             V(L('Camera ↔ lidar', 'h'),
-              L('Hold the printed board still for a second at 1–3 m, tilted left/right and up/down, all over the image. '
-                'Trim the print to the pattern edge, flat on a backing of that size: the lidar finds it by its size.', 'body', wrap=True),
+              steps('Trim the print to the pattern edge and mount it flat on a backing of that size: the lidar finds it by its size.',
+                    'Hold the board still for a second at 1–3 m; auto-capture takes the pose.',
+                    'Cover the whole image, tilted left/right and up/down. The maps under the image fill in.',
+                    'Solve with 6 or more poses, check the overlay, then accept.'),
               H(self.cam, None, self.board_b), self.hes_c, self.status, spacing=10),
             div(),
             H(V(self.r_corners, L('CORNERS', 'meta'), spacing=2), None, V(self.r_fit, L('FIT PX', 'meta'), spacing=2), None,
@@ -674,7 +676,7 @@ class CamLidarPage(QWidget):
         h.setSpacing(0)
         h.addLayout(left, 1)
         h.addWidget(div(True))
-        h.addWidget(panel(col, 380))
+        h.addWidget(panel(scrolled(col), 380, (20, 18, 6, 18)))
         self.board_b.clicked.connect(self.edit_board)
         self.capture_b.clicked.connect(lambda: self.run('cap', self.capture))
         self.clear_b.clicked.connect(self.clear)
@@ -820,10 +822,10 @@ class CamLidarPage(QWidget):
         tag, r = msg
         self.busy = False
         if isinstance(r, Exception):
-            self.say(f'{type(r).__name__}: {r}' if tag != 'solve' else str(r), 'warn')
+            self.say(plain_error(r) if tag != 'solve' else str(r), 'warn')
             return self.refresh()
         if tag == 'solve':
-            self.say('Solved. Check the result, then accept.', 'acc_ink')
+            self.say('Solved. Check the result, then accept.', 'ok')
             return self.refresh()
         img, d, cap = r
         if d is not None:
@@ -833,7 +835,7 @@ class CamLidarPage(QWidget):
             if p is None:
                 self.say(f'Not captured: {why}', 'warn')
             else:
-                self.say(f"Captured pose {len(self.st.flow.poses)}: {p['n_points']} lidar points on the board.", 'acc_ink')
+                self.say(f"Captured pose {len(self.st.flow.poses)}: {p['n_points']} lidar points on the board.", 'ok')
         self.refresh()
 
     def show_detection(self, img, d):
@@ -845,7 +847,7 @@ class CamLidarPage(QWidget):
         self.r_dist.setText(f"{np.linalg.norm(CF.board_center(d['R'], d['t'], f.spec)):.2f}" if d['R'] is not None else '—')
         self.r_still.setText(f'{min(still, 9.9):.1f}' if d['ok'] else '—')
         for lab in (self.r_corners, self.r_fit, self.r_dist, self.r_still):
-            tint(lab, 'acc_ink' if d['ok'] else 'fg4')
+            tint(lab, 'ok' if d['ok'] else 'fg4')
         later = '  ·  LIDAR OVERLAY AFTER 3 TILTED POSES' if self.st.overlay and f.T is None else ''
         self.image.set_image(img, 'BOARD  ·  ' + ('OK' if d['ok'] else d['reason'].upper()) + later)
 
@@ -861,7 +863,7 @@ class CamLidarPage(QWidget):
             CF.save(st.serial, st.flow.entry(st.serial, cam.get('resolution')))
         except OSError as e:
             return self.say(f'Could not save: {e}', 'warn')
-        self.say(f'Saved to calibration.json (cameras → {st.serial}).', 'acc_ink')
+        self.say(f'Saved to calibration.json (cameras → {st.serial}).', 'ok')
         st.flow.result = None
         self.refresh()
 
@@ -892,7 +894,7 @@ class CamLidarPage(QWidget):
         cov = f.coverage() if f else None
         self.cov.set_coverage(cov)
         self.advice.setText(cov['advice'] if cov else 'Waiting for the camera…')
-        tint(self.advice, 'acc_ink' if cov and cov['can_solve'] else None)
+        tint(self.advice, 'ok' if cov and cov['can_solve'] else None)
         res = f.result if f else None
         self.capture_b.setEnabled(bool(f) and not self.busy)
         self.clear_b.setEnabled(bool(poses))

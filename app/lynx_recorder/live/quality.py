@@ -74,8 +74,8 @@ class Spark(QWidget):
             t, v = (np.array(a) for a in zip(*self.pts))
             hi = {'sync': 1.0, 'drops': max(1.0, v.max()), 'cn0': 55.0}.get(self.kind, max(1.0, v.max() * 1.25))  # rate, imu, sats
             last = v[-1]
-            col = {'rate': 'acc_ink', 'imu': 'acc_ink', 'drops': 'rec' if last > 0 else 'fg3', 'sync': 'acc_ink' if last > 0 else 'warn',
-                   'sats': 'acc_ink' if last >= GOOD_SATS else 'warn', 'cn0': 'acc_ink' if last >= GOOD_CN0 else 'warn'}[self.kind]
+            col = {'rate': 'acc_ink', 'imu': 'acc_ink', 'drops': 'rec' if last > 0 else 'fg3', 'sync': 'ok' if last > 0 else 'warn',
+                   'sats': 'ok' if last >= GOOD_SATS else 'warn', 'cn0': 'ok' if last >= GOOD_CN0 else 'warn'}[self.kind]
             p.setPen(QPen(QColor(T[col]), 1.3))
             polyline(p, 2 + np.clip(1 - (now - t) / WINDOW_S, 0, 1) * (W - 4), Hh - 3 - v / hi * (Hh - 7))
         p.end()

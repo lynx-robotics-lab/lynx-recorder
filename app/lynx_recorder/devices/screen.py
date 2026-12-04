@@ -392,7 +392,7 @@ class DevicesScreen(QWidget):
             grid.addWidget(t, 0, i)
         self.tiles['sbg'] = t = Tile('SBG Ellipse-D', 'DGNSS / INS  ·  BUILT-IN DRIVER', None)  # port and baud are found by rigd
         self.sbg_btn = t.findChild(QPushButton)  # nothing to configure (rigd finds the port and baud): one-time rate save instead
-        self.sbg_btn.setText('Apply & save to device')
+        self.sbg_btn.setText('Apply && save to device')
         self.sbg_btn.clicked.connect(self.apply_sbg)
         self.pin_btn = QPushButton('Pin this device')
         self.pin_btn.setObjectName('outline')
@@ -485,7 +485,7 @@ class DevicesScreen(QWidget):
         self.pin_btn.setVisible(sbg_pin_target(st) is not None and not self.pinned_serial)
         self.pin_btn.setEnabled(not self.pinning)
         self.sbg_btn.setEnabled(sb.job is None and v['mode'] != 'record')
-        self.sbg_btn.setText('Saving…' if sb.job else 'Apply & save to device')
+        self.sbg_btn.setText('Saving…' if sb.job else 'Apply && save to device')
         stale = v['pid'] is not None and v['pid'] == getattr(self.win, 'ips_pending_pid', None)
         self.pending.setText('NEW ADDRESSES APPLY WHEN RIGD RESTARTS' if stale else '')
 
@@ -557,7 +557,7 @@ class Tile(QFrame):
         cfg.setObjectName('outline')
         if on_configure:
             cfg.clicked.connect(on_configure)
-        self.notes = L('', 'meta', wrap=True, color=T['warn'])  # health warnings, one per line
+        self.notes = L('', 'note', wrap=True, color=T['warn'])  # health warnings, one per line
         self.notes.setTextFormat(Qt.PlainText)
         self.notes.hide()
         v = V(H(L(name, 'h'), None, self.status), L(sub, 'meta'), spacing=6, margins=(20, 18, 20, 18))

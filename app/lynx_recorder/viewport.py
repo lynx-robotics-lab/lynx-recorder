@@ -112,7 +112,7 @@ class PointViewport(QOpenGLWidget):
                  settings=None, decay=False, flat_only=False):
         super().__init__(parent)
         self.setFormat(gl_format())
-        self.setMinimumSize(360, 240)
+        self.setMinimumSize(300, 200)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.colors = {k: tuple(T[k]) for k in theme.POINT_KEYS}
         self.layers, self.data, self.dirty, self.n = [], np.empty(0, VERTEX), False, 0

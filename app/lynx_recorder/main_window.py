@@ -4,9 +4,9 @@ import shutil
 from pathlib import Path
 
 from PySide6.QtCore import QTimer, QUrl
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtGui import QDesktopServices, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QFileDialog, QHBoxLayout, QLabel, QMainWindow, QMenu,
-                               QMessageBox, QPushButton, QStackedWidget, QVBoxLayout, QWidget)
+                               QMessageBox, QPushButton, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget)
 
 from . import __version__, theme
 from .calib.screen import CalibScreen
@@ -65,6 +65,9 @@ class MainWindow(QMainWindow):
         self.ptp.open()
         self.build(settings.theme)
         self.rigd.changed.connect(self.refresh_footer)
+        QShortcut(QKeySequence('Ctrl+R'), self, self.record_key)  # on the window, so a theme rebuild keeps one of each
+        for i in range(len(TABS)):
+            QShortcut(QKeySequence(f'Ctrl+{i + 1}'), self, lambda i=i: self.go(i))
         # ponytail: disk_usage runs on the GUI thread; a hung network mount would stall it. Move to a
         # worker if recordings ever live on NFS/SMB. U4 may also feed this from rigd status.
         self.disk_timer = QTimer(self, interval=5000, timeout=self.refresh_disk)
@@ -90,7 +93,8 @@ class MainWindow(QMainWindow):
         modes = self.theme_switch = ThemeSwitch(mode, self.set_theme)
         gear = ibtn('settings', 'Settings', 18)
         gear.clicked.connect(lambda: self.settings_menu(gear))
-        self.status = L('NO SENSORS RUNNING', 'status')
+        self.status = L('NO SENSORS RUNNING', 'badge')
+        self.status.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)  # a pill in the middle of the header, not its full height
         self.disk = L('', 'meta')
         self.refresh_disk()
         hd.setLayout(H(mark, L('Lynx Recorder', 'word'), QWidget(), self.status, None, self.disk, QWidget(), modes, gear,
@@ -107,6 +111,7 @@ class MainWindow(QMainWindow):
         for i, (n, make) in enumerate(TABS):
             b = QPushButton(n)
             b.setObjectName('tab')
+            b.setToolTip(f'Ctrl+{i + 1}')
             b.setCheckable(True)
             self.group.addButton(b, i)
             th.addWidget(b)
@@ -143,10 +148,15 @@ class MainWindow(QMainWindow):
         b = self.rec_btn
         b.setEnabled(v['state'] == 'running' and v['mode'] in ('preview', 'record'))
         b.setText(' STOP RECORDING' if rec else ' RECORD')
-        b.setToolTip('Stop the recording' if rec else 'Start recording' if b.isEnabled() else 'Start the live preview first (Live tab)')
+        b.setToolTip('Stop the recording  (Ctrl+R)' if rec else 'Start recording  (Ctrl+R)' if b.isEnabled() else 'Start the live preview first (Live tab)')
         b.setProperty('rec', rec)
         b.setIcon(icon('circle-dot', T['rec'] if rec else T['fg3'] if b.isEnabled() else T['fg4'], 14, fill=T['rec'] if rec else None))
         b.setStyle(b.style())  # re-polish: the rec property changed
+
+    def record_key(self):
+        """Ctrl+R: Record / Stop recording, from any tab, when the footer's Record would work."""
+        if self.rec_btn.isEnabled():
+            self.stack.widget(0).toggle_record()
 
     def go(self, i):
         if i != 1 and getattr(self, 'replay_player', None):  # leaving Replay pauses it (a rebuild doesn't)

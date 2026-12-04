@@ -118,7 +118,7 @@ def estimate_offsets(series, ref):
 class Plot(QWidget):
     """Traces of (t seconds before the newest sample, values (N, k)) over a window, auto-scaled, current values on top."""
 
-    def __init__(self, title, unit, names, colors=AXIS_COLORS, h=96, span=1.0):
+    def __init__(self, title, unit, names, colors=AXIS_COLORS, h=80, span=1.0):
         super().__init__()
         self.title, self.unit, self.names, self.colors, self.span = title, unit, names, colors, span  # span: smallest y range shown
         self.t = self.y = None
@@ -261,12 +261,12 @@ class ImuWorkspace(QWidget):
         self.list = QListWidget()
         self.list.setFixedWidth(210)
         self.list.currentRowChanged.connect(self.pick)
-        self.big = OrientationMarker('', box=190)
+        self.big = OrientationMarker('', box=150)
         self.big.setFixedWidth(self.big.BOX + 130)
         self.feed = MarkerFeed(self.big)
         self.name, self.rate = L('', 'h'), L('', 'meta')
         self.rpy = [L('—', 'num') for _ in range(3)]
-        self.yaw_note = L('', 'meta', wrap=True)
+        self.yaw_note = L('', 'note', wrap=True)
         read = V(self.name, self.rate, spacing=4)
         read.addSpacing(10)
         self.yaw_cap = L('YAW', 'meta')
@@ -291,10 +291,10 @@ class ImuWorkspace(QWidget):
         self.est.setObjectName('outline')
         self.est.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         self.est.clicked.connect(self.estimate)
-        self.est_out = L('', 'meta', wrap=True)
+        self.est_out = L('', 'note', wrap=True)
         self.est_out.setTextInteractionFlags(Qt.TextSelectableByMouse)
         note = L(f'Correlates each IMU\'s |gyro| over the last {OFFSET_S} s with the reference (the Livox, else the SBG), after '
-                 'mapping device clocks to the host clock. Rotate the rig by hand in all directions first.', 'meta', wrap=True)
+                 'mapping device clocks to the host clock. Rotate the rig by hand in all directions first.', 'note', wrap=True)
         markers = QFrame()
         markers.setLayout(self.cmp_row)
         w = QWidget()

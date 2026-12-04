@@ -32,7 +32,7 @@ def sync_badge(meta):
     states = [((s.get('settings') or {}).get('final_status') or {}).get('sync') or {} for s in meta.get('sensors') or []]
     ok = [isinstance(st, dict) and st.get('state') in SYNCED for st in states]
     if ok and all(ok):
-        return 'PTP', 'acc_ink'
+        return 'PTP', 'ok'
     return ('PARTIAL SYNC' if any(ok) else 'NO SYNC'), 'warn'
 
 
@@ -144,7 +144,7 @@ class Library(QWidget):
             w = QWidget()
             w.setLayout(V(H(L(r['name'], 'h'), None, L(badge, 'meta', color=T[col])),
                           L(f"{r['date']}   ·   {r['duration']}   ·   {r['size']}", 'meta'),
-                          L('   ·   '.join(r['streams']) or 'NO STREAMS', 'meta', color=T['fg4']),
+                          L('   ·   '.join(r['streams']) or 'NO STREAMS', 'meta'),
                           spacing=4, margins=(16, 12, 14, 12)))
             it.setSizeHint(QSize(280, 80))
             self.list.addItem(it)

@@ -77,7 +77,7 @@ def test_library_lists_fixture(qapp, win, mini_session):
 def test_sync_badge():
     def meta(*states, ended='2026-11-25T10:00:00Z'):
         return {'ended_utc': ended, 'sensors': [{'settings': {'final_status': {'sync': {'state': s}}}} for s in states]}
-    assert library.sync_badge(meta('ptp_locked', 'ptp_synced')) == ('PTP', 'acc_ink')
+    assert library.sync_badge(meta('ptp_locked', 'ptp_synced')) == ('PTP', 'ok')
     assert library.sync_badge(meta('unsynced', 'ptp_synced'))[0] == 'PARTIAL SYNC'  # live1
     assert library.sync_badge(meta('unsynced'))[0] == 'NO SYNC'
     assert library.sync_badge(meta())[0] == 'NO SYNC'

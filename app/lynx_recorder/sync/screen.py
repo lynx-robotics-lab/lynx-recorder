@@ -19,7 +19,7 @@ from ..live.screen import hesai_sync, livox_sync, tint
 from ..replay.player import submit
 from ..system import helper
 from ..theme import T
-from ..widgets import H, V, div, L, panel, polyline, readout, toggles
+from ..widgets import H, V, div, L, panel, polyline, readout, scrolled, toggles
 
 TRACE_S = 300  # the offset trace shows the last 5 minutes
 SKEW_WINDOW_NS = 10_000_000_000
@@ -112,7 +112,8 @@ class SyncScreen(QWidget):
         self.pool.setMaxThreadCount(1)
         self.probed.connect(self.on_probed)
 
-        self.clock, self.sub = L('—', 'numXL'), L('', 'status')
+        # the state leads (in its status colour); the clock is the reference under it
+        self.clock, self.sub, self.sub_detail = L('—', 'numL', color=T['fg2']), L('', 'stateL', wrap=True), L('', 'meta')
         self.h_val, self.h_cap = L('—', 'numL', color=T['fg4']), L('HESAI OFFSET', 'meta')
         self.l_val, self.l_cap = L('—', 'numL', color=T['fg4']), L('LIVOX SYNC STATE', 'meta')
         self.s_val, self.s_cap = L('—', 'numL', color=T['fg4']), L('FRAME SKEW', 'meta')
@@ -125,9 +126,9 @@ class SyncScreen(QWidget):
                   OffsetTrace(self.hist.trace), spacing=10)
         self.trace = trace.itemAt(1).widget()
         master = V(L('Master clock', 'h'), toggles(['THIS PC', 'GPS + PPS  (LATER BUILD)'], 0, disabled=(1,)), spacing=8)
-        col = V(V(self.clock, self.sub, spacing=4), div(), H(master, None), reads, div(), V(L('System', 'h'), self.checks, spacing=10),
+        col = V(V(self.sub, self.sub_detail, self.clock, spacing=6), div(), H(master, None), reads, div(), V(L('System', 'h'), self.checks, spacing=10),
                 div(), trace, None, spacing=24)
-        h = H(panel(col, None, (36, 30, 36, 24)), spacing=0, margins=(0, 0, 0, 0))
+        h = H(panel(scrolled(col), None, (36, 30, 22, 24)), spacing=0, margins=(0, 0, 0, 0))
         self.setLayout(h)
 
         self.rigd.changed.connect(self.on_view)
@@ -155,7 +156,7 @@ class SyncScreen(QWidget):
         if hs:
             text, off, locked = hesai_sync(hs)
             self.h_val.setText('—' if off is None else f'{off:+.2f} µs')
-            tint(self.h_val, ('acc_ink' if locked else 'warn') if off is not None else 'fg4')
+            tint(self.h_val, ('ok' if locked else 'warn') if off is not None else 'fg4')
             self.h_cap.setText(f'HESAI OFFSET  ·  {text}')
         else:
             self.h_val.setText('—')
@@ -164,7 +165,7 @@ class SyncScreen(QWidget):
         if ls:
             text, synced = livox_sync(ls)
             self.l_val.setText(text)
-            tint(self.l_val, 'acc_ink' if synced else 'warn')
+            tint(self.l_val, 'ok' if synced else 'warn')
         else:
             self.l_val.setText('—')
             tint(self.l_val, 'fg4')
@@ -232,11 +233,18 @@ class SyncScreen(QWidget):
         return self.hist.res
 
     def show_role(self):
-        self.sub.setText(subtitle(self.ptp_info(self.hist.res)))
+        self.set_sub(subtitle(self.ptp_info(self.hist.res)))
+
+    def set_sub(self, text):
+        """The PTP state as the headline (ok / warn / rec), its details on the line under it."""
+        head, _, rest = text.partition('   ·   ')
+        self.sub.setText(head)
+        self.sub_detail.setText(rest)
+        tint(self.sub, 'ok' if head == 'PTP GRANDMASTER' else 'warn' if head.startswith(('CHECKING', 'ptp4l running')) else 'rec')
 
     def subtitle_text(self, r):
         if helper.denied or (helper.installed() and not helper.in_group()):
-            return helper.NO_AUTH.upper()
+            return helper.NO_AUTH
         return subtitle(self.ptp_info(r))
 
     def ptp_info(self, r):
@@ -247,7 +255,7 @@ class SyncScreen(QWidget):
 
     def show_result(self, r):
         self.hist.res = r
-        self.sub.setText(self.subtitle_text(r))
+        self.set_sub(self.subtitle_text(r))
         if r is None:
             return
         while self.checks.count():
@@ -262,7 +270,7 @@ class SyncScreen(QWidget):
     def row(self, c):
         w = QWidget()
         ic = QLabel()
-        ic.setPixmap(icon('check' if c.ok else 'x', T['acc_ink'] if c.ok else T['warn'], 14).pixmap(14, 14))
+        ic.setPixmap(icon('check' if c.ok else 'x', T['ok'] if c.ok else T['warn'], 14).pixmap(14, 14))
         top = H(ic, L(c.text, 'body'), spacing=8)
         top.addStretch(1)
         v = V(top, spacing=6, margins=(0, 0, 0, 0))

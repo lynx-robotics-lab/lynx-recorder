@@ -242,7 +242,7 @@ def test_sbg_apply_and_save_stops_and_restarts_preview(qapp, xdg, monkeypatch):
     fake = 'import json, sys, time; time.sleep(0.5); print("noise"); print(json.dumps({"ok": True, "detail": "saved: " + " ".join(sys.argv[1:])}))'
     monkeypatch.setattr(D, 'sbg_apply_command', lambda port, baud: ran.append((port, baud)) or (sys.executable, ['-c', fake, port, str(baud)]))
     rigd.changed.emit(state['v'])
-    assert scr.sbg_btn.text() == 'Apply & save to device' and scr.sbg_btn.isEnabled()
+    assert scr.sbg_btn.text() == 'Apply && save to device' and scr.sbg_btn.isEnabled()
     monkeypatch.setattr(scr, 'confirm_sbg', lambda: False)
     scr.apply_sbg()
     assert not calls and scr.sbg.job is None  # declined: nothing happens

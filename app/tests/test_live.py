@@ -299,7 +299,7 @@ def test_stuck_rigd_reads_not_responding(qapp, win, monkeypatch):
     os.kill(pid, signal.SIGSTOP)  # alive, but its status file stops being rewritten
     try:
         wait_until(qapp, lambda: win.rigd.view()['message'] == 'rigd not responding', 10)
-        assert 'NOT RESPONDING' in live(win).alert.text() and 'NOT RESPONDING' in win.status.text()
+        assert 'NOT RESPONDING' in live(win).alert.text().upper() and 'NOT RESPONDING' in win.status.text()
     finally:
         os.kill(pid, signal.SIGCONT)
     wait_until(qapp, lambda: win.rigd.view()['message'] == '')
@@ -326,7 +326,7 @@ def test_tap_error_reaches_the_alert(qapp, xdg, replay):
     try:
         w.tap.error = 'live view unavailable: x'
         w.rigd.changed.emit(w.rigd.view())
-        assert 'LIVE VIEW UNAVAILABLE' in live(w).alert.text()
+        assert 'LIVE VIEW UNAVAILABLE' in live(w).alert.text().upper()
     finally:
         w.close()
 

@@ -23,6 +23,13 @@ def L(text, obj=None, wrap=False, color=None):
     return lab
 
 
+def steps(*items):
+    """A numbered how-to: one short line per step, numbers in the muted ink (body text, wraps)."""
+    rows = ''.join(f"<p style='margin:0 0 6px 0'><span style='color:{T['fg3']}'>{i}&nbsp;&nbsp;</span>{t}</p>"
+                   for i, t in enumerate(items, 1))
+    return L(rows, 'body', wrap=True)
+
+
 class ElidedLabel(QLabel):
     """Single-line label that shows `full` cut in the middle to fit (the whole text in a tooltip when it was cut)."""
 
@@ -122,6 +129,23 @@ def fbtn(name, text, tip, color=None):
     b.setToolTip(tip)
     b.setCursor(Qt.PointingHandCursor)
     return b
+
+
+def scrolled(widget_or_layout, right=14):
+    """A borderless vertical scroll area around `widget_or_layout` (for side columns taller than a laptop screen)."""
+    from PySide6.QtWidgets import QScrollArea
+    inner = QWidget()
+    lay = QVBoxLayout(inner)
+    lay.setContentsMargins(0, 0, right, 0)
+    lay.setSpacing(0)
+    add(lay, widget_or_layout)
+    sa = QScrollArea()
+    sa.setWidget(inner)
+    sa.setWidgetResizable(True)
+    sa.setFrameShape(QFrame.NoFrame)
+    sa.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+    sa.setStyleSheet('QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; }')
+    return sa
 
 
 def panel(widget_or_layout, width=None, margins=(20, 18, 20, 18)):

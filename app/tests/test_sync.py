@@ -195,7 +195,7 @@ def test_screen_shows_ptp_when_running(qapp, xdg, monkeypatch):
     win.go(3)
     scr = win.findChildren(S.SyncScreen)[0]
     wait_until(lambda: scr.res is not None)
-    assert scr.sub.text() == 'PTP GRANDMASTER   ·   THIS PC   ·   UTC   ·   ptp4l ON enp5s0, SOFTWARE TIMESTAMPS'
+    assert scr.sub.text() == 'PTP GRANDMASTER' and scr.sub_detail.text() == 'THIS PC   ·   UTC   ·   ptp4l ON enp5s0, SOFTWARE TIMESTAMPS'
     assert 'started outside the app' in ' '.join(w.text() for w in scr.findChildren(S.QLabel))
     win.close()
 

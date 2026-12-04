@@ -74,7 +74,8 @@ def register(hesai, livox, current=None, progress=None):
     say(0.0, 'Preparing clouds')
     tgt, src = prep(band(hesai), VOXEL, o3d), prep(band(livox), VOXEL, o3d)
     if len(tgt.points) < 100 or len(src.points) < 100:
-        raise ValueError(f'too few points in the shared band (hesai {len(tgt.points)}, livox {len(src.points)})')
+        raise ValueError(f'too few points in the band both lidars see (Hesai {len(tgt.points)}, Livox {len(src.points)}). '
+                         'Face walls or objects within about 10 m, and check that both lidars are running.')
     inits = {'current': to_T(current)} if current else {}
     v = COARSE  # global registration on coarser clouds
     s2, t2 = prep(band(livox), v, o3d), prep(band(hesai), v, o3d)
@@ -102,7 +103,7 @@ def register(hesai, livox, current=None, progress=None):
         fit, rmse = fitness(ps, tree, T)
         out.append((fit, -rmse, name, T))
     if not out:
-        raise ValueError('no start converged')
+        raise ValueError('no start converged: the lidars barely overlap here. Try a spot with more walls and corners in view.')
     out.sort(key=lambda r: r[:2], reverse=True)
     best = out[0][3]
     near = 0
@@ -115,11 +116,20 @@ def register(hesai, livox, current=None, progress=None):
             'hesai': pt, 'livox': ps}
 
 
+def plain_error(e):
+    """A ValueError is the solver refusing with a reason meant for the user: just that, as a sentence. Anything else is a
+    bug, so it keeps its type for the report."""
+    if isinstance(e, ValueError):
+        t = str(e)
+        return t[:1].upper() + t[1:]
+    return f'{type(e).__name__}: {e}'
+
+
 def _worker(fn, args, q):
     try:
         q.put(('done', fn(*args, progress=lambda f, m: q.put(('progress', f, m)))))
     except Exception as e:
-        q.put(('error', f'{type(e).__name__}: {e}'))
+        q.put(('error', plain_error(e)))
 
 
 class Job:

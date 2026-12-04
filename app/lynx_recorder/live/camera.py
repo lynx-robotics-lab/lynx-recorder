@@ -142,7 +142,7 @@ class CameraView(QWidget):
             draw_marks(p, box, self.marks, self.mark_text)
         top, bottom, live = overlay(self.serial, self.st)
         p.setFont(QFont(MONO, 8))
-        for y, text, col in ((box.top() + 4, top, 'fg2'), (box.bottom() - 18, bottom, 'acc_ink' if live else 'warn' if self.st else 'fg3')):
+        for y, text, col in ((box.top() + 4, top, 'fg2'), (box.bottom() - 18, bottom, 'ok' if live else 'warn' if self.st else 'fg3')):
             r = p.fontMetrics().boundingRect(text)
             p.fillRect(QRectF(box.left() + 4, y, r.width() + 10, 14), QColor(0, 0, 0, 150))
             p.setPen(QColor(MODES['Black'][col]))  # on a dark box over the image: the dark mode's inks in either mode

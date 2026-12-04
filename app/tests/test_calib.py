@@ -72,7 +72,7 @@ def test_job_runs_in_another_process_and_reports_errors(hesai_frame):
     j = engine.Job(np.zeros((10, 3)), np.zeros((10, 3)))
     ev = []
     wait_until(lambda: ev.extend(j.poll()) or j.finished, 60)
-    assert ev[-1][0] == 'error' and 'too few points' in ev[-1][1]
+    assert ev[-1][0] == 'error' and 'Too few points in the band both lidars see' in ev[-1][1]
     noisy = hesai_frame + np.random.default_rng(2).normal(0, 0.01, hesai_frame.shape)
     j = engine.Job(noisy, noisy)  # identical clouds: the identity is a perfect answer
     ev = []
@@ -157,7 +157,7 @@ def test_accept_writes_calibration_and_history(qapp, xdg):
     assert not list((xdg / 'lynx-recorder').rglob('*.tmp'))
     assert win.tap.extrinsic['z'] == 0.13 and scr.st.run is None and not scr.accept_b.isEnabled()
     assert scr.hist.count() == 1
-    assert scr.st.msg[1] == 'acc_ink'
+    assert scr.st.msg[1] == 'ok'
     scr.st.run, scr.st.tree = fake_run(cand)
     scr.st.cand = dict(cand)
     scr.refresh()

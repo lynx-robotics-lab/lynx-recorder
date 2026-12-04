@@ -10,11 +10,12 @@ the lidar extrinsic, as the tap fuses the Livox. Ticking it turns DEPTH on for t
 ZED_STALE_S (lynx-zed pauses it while recording) is left out."""
 import glob
 import time
+from html import escape as esc
 from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import QEvent, QSize
+from PySide6.QtCore import QEvent, QSize, QUrl
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QCheckBox, QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton, QScrollArea, QSplitter,
                                QStackedWidget, QVBoxLayout, QWidget)
@@ -43,7 +44,7 @@ DROPOUT_S = 1.0  # no data for longer than this is a dropout (rigd's own event t
 STALE_STATUS_S = 3.0  # a status older than this is not "now": the gap is measured to the wall clock instead
 STREAM_ROWS = (('hesai', 'Hesai points'), ('livox_points', 'Livox points'), ('livox_imu', 'Livox IMU'), ('sbg', 'SBG Ellipse-D'))
 USB_SERIAL = '/sys/bus/usb-serial/devices'  # rigd looks for the SBG on these ttyUSB ports
-UNSYNCED_WARNING = 'Lidars are not synced yet; timestamps will be marked unsynced'
+UNSYNCED_WARNING = 'Lidars are not synced yet; this recording\'s timestamps will be marked unsynced.'
 VIEWERS = ('LIDAR + CAMERAS', 'CAMERAS', 'IMU')
 STRIP = {'right': 360, 'bottom': 240}  # default strip size (px) beside / under the lidar view
 MAX_PROJECTED = 80_000
@@ -180,6 +181,32 @@ def tint(lab, token):
     lab.setStyleSheet(f"color: {T[token]};" if token else '')
 
 
+def badge(lab, token):
+    """The header's readiness badge in a status colour (ok / warn / rec), neutral for None."""
+    c = T[token] if token else T['fg3']
+    lab.setStyleSheet(f"color: {c}; border: 1px solid {T[token] if token else T['edge']};")
+
+
+# rigd's messages, said for the person at the rig: (short, what to do). The full detail goes under it.
+TROUBLE = {'port busy': ('Sensor ports in use by another program', 'Close it (an old ROS driver?) and start the preview again.'),
+           'disk full': ('Recordings disk full', 'Free some space, or pick another recordings folder in Settings.'),
+           'sensor not found': ('Sensor not found', 'Check its power and cable, then the Sync tab.'),
+           'rigd not responding': ('Recorder not responding', 'Wait a few seconds; if it stays, stop and start the preview.'),
+           'rigd stopped unexpectedly': ('Recorder stopped unexpectedly', 'Start the preview again; the log says why it stopped.')}
+
+
+def trouble(msg):
+    """(short, next step) for rigd's `msg`."""
+    base = msg.split(':')[0]
+    if base in TROUBLE:
+        return TROUBLE[base]
+    if base.startswith(('rigd failed', 'cannot start rigd')):
+        return 'Recorder failed to start', 'The Sync tab checks the network and sensors; the log has the details.'
+    if base.startswith('rigd is slow to stop'):
+        return 'Recorder is slow to stop', 'It is still writing; wait before unplugging anything.'
+    return msg[:1].upper() + msg[1:], ''
+
+
 class LiveScreen(QWidget):
     def __init__(self, win):
         super().__init__()
@@ -238,14 +265,15 @@ class LiveScreen(QWidget):
         h.addWidget(div(True))
         self.quality = QualityPanel()
         col = QWidget()
-        col.setLayout(V(self.right(), div(), self.quality, spacing=18, margins=(0, 0, 10, 0)))
+        top, pinned = self.right()
+        col.setLayout(V(top, div(), self.quality, spacing=18, margins=(0, 0, 14, 0)))
         scroll = QScrollArea()  # with the quality panel the column is taller than most screens: it scrolls
         scroll.setWidget(col)
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         scroll.setStyleSheet('QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; }')
-        h.addWidget(panel(scroll, 360, (20, 18, 6, 18)))
+        h.addWidget(panel(V(scroll, div(), pinned, spacing=0, margins=(0, 0, 0, 0)), 360, (20, 18, 6, 18)))
 
         self.rigd.changed.connect(self.on_view)
         self.tap.frame.connect(self.on_frame)
@@ -367,7 +395,8 @@ class LiveScreen(QWidget):
         self.sensors_btn = QPushButton('Start preview')
         self.sensors_btn.setObjectName('outline')
         self.sensors_btn.clicked.connect(self.toggle_preview)
-        self.alert = L('', 'meta', wrap=True)
+        self.alert = L('', 'note', wrap=True)
+        self.alert.setOpenExternalLinks(True)
         self.alert.hide()
 
         self.h_tag = L('—', 'meta')
@@ -406,15 +435,15 @@ class LiveScreen(QWidget):
         self.zed_rows.setContentsMargins(0, 0, 0, 0)
         self.zed_rows.setSpacing(6)
         streams.addLayout(self.zed_rows)
-        self.sync_warn = L(UNSYNCED_WARNING, 'meta', wrap=True, color=T['warn'])
+        self.sync_warn = L(UNSYNCED_WARNING, 'note', wrap=True, color=T['warn'])
         self.rec = QPushButton('  Record')
         self.rec.setObjectName('rec')
         self.rec.setIconSize(QSize(18, 18))
         self.rec.clicked.connect(self.toggle_record)
         (a, self.elapsed, _), (b, self.size, self.eta) = ro('ELAPSED'), ro('NOT RECORDING')
-        recording = V(L('Recording', 'h'), self.path, self.name, streams, self.sync_warn, self.rec, H(a, None, b), spacing=10)
-
-        return V(self.sensors_btn, self.alert, hesai, div(), livox, div(), recording, spacing=18)
+        recording = V(L('Recording', 'h'), self.path, self.name, streams, spacing=10)
+        pinned = V(self.sync_warn, self.rec, H(a, None, b), spacing=10, margins=(0, 14, 14, 0))  # always on screen
+        return V(self.sensors_btn, self.alert, hesai, div(), livox, div(), recording, spacing=18), pinned
 
     # ---------------------------------------------------------------- actions
     def name_changed(self, text):
@@ -472,14 +501,14 @@ class LiveScreen(QWidget):
         for k, tag in (('hesai', self.h_tag), ('livox', self.l_tag)):
             lvl, text = self.hl[k]
             tag.setText(text if run else '—')
-            tint(tag, {'red': 'rec', 'ok': 'acc_ink', 'wait': 'warn'}.get(lvl) if run else None)
+            tint(tag, {'red': 'rec', 'ok': 'ok', 'wait': 'warn'}.get(lvl) if run else None)
         pps = self.grew['pps']
         hs, ls = raw.get('hesai'), raw.get('livox')
         self.h_pps.setText(f"{pps['hesai']:.0f}" if 'hesai' in pps else '—')
         if hs:
             text, off, locked = hesai_sync(hs)
             self.h_state.setText(text)
-            tint(self.h_state, 'acc_ink' if locked else 'warn')
+            tint(self.h_state, 'ok' if locked else 'warn')
             self.h_off.setText('—' if off is None else f'{off:+.2f}')
             self.h_off_cap.setText('µS PTP' if off is not None else 'PTP OFFSET')
             self.h_lost.setText(f"LOST {hs['lost']:,} ({'EXACT' if hs.get('loss_exact') else 'ESTIMATED'})")
@@ -490,7 +519,7 @@ class LiveScreen(QWidget):
         if ls:
             text, synced = livox_sync(ls)
             self.l_sync.setText(text)
-            self.l_sync.setStyleSheet(f"font-size: 18px; color: {T['acc_ink' if synced else 'warn']};")
+            self.l_sync.setStyleSheet(f"font-size: 18px; color: {T['ok' if synced else 'warn']};")
             self.l_lost.setText(f"LOST {ls['lost']:,} ({'EXACT' if ls.get('loss_exact') else 'ESTIMATED'})")
         else:
             self.l_sync.setText('—')
@@ -511,11 +540,17 @@ class LiveScreen(QWidget):
         sbg = sbg_detected(raw)
         self.stream_boxes['sbg'].setEnabled(not rec and not busy and sbg)
         self.sbg_note.setText('' if sbg else 'NO USB SERIAL PORT')
-        self.rec.setIcon(icon('circle-dot', T['rec'], 18, fill=T['rec']))
-        self.rec.setText('  Stop recording' if rec else '  Record')
-        self.rec.setEnabled(not busy)
         lidar = {'hesai', 'livox_points', 'livox_imu'} & set(self.settings.streams)
-        self.sync_warn.setVisible(not rec and bool(lidar) and not all_synced(raw))
+        unsynced = not rec and bool(lidar) and not all_synced(raw)
+        state_ = 'stop' if rec else 'unsynced' if unsynced else 'ready'  # the button says what a click records
+        dot = {'stop': T['rec'], 'unsynced': T['warn'], 'ready': '#ffffff'}[state_]
+        self.rec.setIcon(icon('circle-dot', dot, 18, fill=dot))
+        self.rec.setText({'stop': '  Stop recording', 'unsynced': '  Record (unsynced)', 'ready': '  Record'}[state_])
+        self.rec.setToolTip(('Stop the recording' if rec else 'Start recording') + '  (Ctrl+R)')
+        self.rec.setProperty('state', state_)
+        self.rec.setStyle(self.rec.style())  # re-polish: the state property changed
+        self.rec.setEnabled(not busy)
+        self.sync_warn.setVisible(unsynced)
         self.elapsed.setText(hms(elapsed(raw)) if rec and run else '00:00:00')
         if rec and run:
             self.size.setText(human_bytes(raw.get('bytes') or 0))
@@ -531,7 +566,14 @@ class LiveScreen(QWidget):
         self.sensors_btn.setText('Stop sensors' if mode == 'preview' else 'Start preview')
         msg = v['message'] or self.tap.error or ''
         self.alert.setVisible(bool(msg))
-        self.alert.setText(msg.upper())
+        if v['message']:
+            short, step = trouble(v['message'])
+            detail = v.get('detail') or ''
+            log = getattr(self.rigd, 'log', None)
+            self.alert.setText(f"<b>{esc(short)}.</b> {esc(step)}" + (f"<br><span style='color:{T['fg3']}'>{esc(detail[:300])}</span>" if detail else '')
+                               + (f"<br><a href='{QUrl.fromLocalFile(str(log)).toString()}' style='color:{T['fg']}'>Open the log</a>" if log else ''))
+        else:
+            self.alert.setText(esc(msg[:1].upper() + msg[1:]))
         tint(self.alert, 'rec')
 
         self.header(v)
@@ -542,22 +584,24 @@ class LiveScreen(QWidget):
         w, state, raw = self.win, v['state'], v['raw']
         red = [t for lvl, t in self.hl.values() if lvl == 'red']
         if state == 'failed' or (v['message'] and state == 'running'):
-            text, col = v['message'].upper(), 'rec'
+            text, col = trouble(v['message'])[0].upper(), 'rec'
         elif state == 'idle':
             text, col = 'NO SENSORS RUNNING', None
         elif state != 'running':
             text, col = 'STARTING SENSORS…' if state == 'starting' else 'STOPPING…', None
         elif v['mode'] == 'record':
-            text, col = f'● RECORDING · {hms(elapsed(raw))}' + ('  ·  DATA DROPOUT' if red else ''), 'rec' if red else None
+            text, col = (f'● RECORDING · {hms(elapsed(raw))}' + ('  ·  DATA DROPOUT' if red else '')
+                         + ('' if all_synced(raw) else '  ·  UNSYNCED'), 'rec')
         else:
             n = (sum(1 for lvl, _ in self.hl.values() if lvl != 'off') + bool((raw.get('sbg') or {}).get('connected'))
                  + sum(1 for z in (raw.get('zed') or {}).values() if z.get('state') == 'running'))
-            sync = 'PTP LOCKED' if all_synced(raw) else 'NOT SYNCED'
-            text = (f'{n} SENSORS LIVE  ·  {sync}  ·  READY TO RECORD') if not red else 'PREVIEW  ·  DATA DROPOUT'
-            col = 'rec' if red else None
+            synced = all_synced(raw)
+            text = ('PREVIEW  ·  DATA DROPOUT' if red else f'{n} SENSORS LIVE  ·  PTP LOCKED  ·  READY TO RECORD' if synced
+                    else f'{n} SENSORS LIVE  ·  NOT SYNCED')
+            col = 'rec' if red else 'ok' if synced else 'warn'
         if getattr(w, 'status', None):
             w.status.setText(text)
-            tint(w.status, col)
+            badge(w.status, col)
         if getattr(w, 'rates', None):
             hz = self.last['hz'] if self.last else {}
             lost = sum((raw.get(k) or {}).get('lost', 0) for k in ('hesai', 'livox'))
@@ -596,7 +640,7 @@ class LiveScreen(QWidget):
         sync = hesai_sync(hs)[0] if hs else ''
         view.set_readout(timecode(self.last['t_ns']) if self.last and self.last['t_ns'] else '—',
                          'LAST FRAME  ·  NO DATA' if reds else f'UTC · {sync}' if hs else 'NO HESAI',
-                         'acc_ink' if sync == 'PTP LOCKED' and not reds else 'fg3')
+                         'ok' if sync == 'PTP LOCKED' and not reds else 'fg3')
 
     def on_frame(self, f):
         """A fused frame from the tap (at most 10 Hz)."""

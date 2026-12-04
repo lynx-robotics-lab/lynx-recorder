@@ -742,7 +742,7 @@ class CamerasWorkspace(QWidget):
         if len(self.opt['split']) == 2:
             self.split.setSizes(self.opt['split'])
         self.split.splitterMoved.connect(lambda *_: self.save(split=self.split.sizes()))
-        self.empty = L('No cameras enabled. Add a ZED 2i on the Devices tab.', 'meta')
+        self.empty = L('No cameras enabled. Add a ZED 2i on the Devices tab.', 'note')
         self.empty.setAlignment(Qt.AlignCenter)
         v = V(bar, self.split, self.empty, spacing=10, margins=(18, 12, 18, 18))
         v.setStretch(1, 1)
