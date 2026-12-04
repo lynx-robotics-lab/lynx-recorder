@@ -8,6 +8,39 @@ then `packaging/publish-apt.sh X.Y.Z` to point the apt repository at it.
 
 ## [Unreleased]
 
+## [0.4.5] - 2026-12-05
+
+ZED points in the fused lidar view, and a UI pass for reading the rig's state at a glance on a laptop.
+
+### Added
+- **ZED POINTS IN 3D** (Live → LIDAR + CAMERAS, camera strip header): the calibrated cameras' depth points join the
+  fused lidar view in their image colours, through the accepted camera ↔ lidar calibration. Ticking it turns DEPTH on.
+- ZED latency on the camera tile (`63 MS LATENCY`), in the Cameras viewer header and in the depth line.
+- A readiness badge in the header: green when PTP is locked and the rig is ready to record, amber when not synced,
+  red while recording or when something failed.
+- Keyboard shortcuts: Ctrl+R records / stops from any tab, Ctrl+1…5 switch tabs.
+- `packaging/dev-push.sh USER@HOST [--rigd]` runs this checkout's code over an installed deb on a test machine
+  ("Lynx Recorder (dev)"), without a build.
+
+### Changed
+- Status has its own colours (green / amber / red); the violet accent now only marks selection.
+- The Record button says what a click records: filled red **Record**, amber **Record (unsynced)** when the lidars are
+  not synced, **Stop recording** while recording. It stays pinned at the bottom of the Live column.
+- The Sync tab leads with the PTP state, in its colour; the clock sits under it.
+- Recorder and calibration failures say what went wrong and what to do next (with an "Open the log" link), instead of
+  `RIGD FAILED (EXIT 1)` or `ValueError: …`.
+- Calibration instructions are numbered steps; hints and messages are sentence-case text instead of small capitals;
+  secondary text has more contrast in both themes.
+- The window fits a 1366×768 laptop: Replay moves its calibration choice to a second row when narrow, and the
+  Calibrate and Sync side columns scroll.
+- SCENE (DEPTH) uses ZED depth out to 3.5 m (was 6 m): NEURAL PLUS depth on a wall at 4.7 m was biased enough to pull
+  the fit 15 cm along the view axis.
+
+### Fixed
+- The camera pickers in Live → Cameras were blank white boxes in the Black theme.
+- The SBG button read "Apply _save to device".
+- Disabled stream boxes (SBG, ZED) looked ticked.
+
 ## [0.4.4] - 2026-12-03
 
 ### Changed
@@ -183,7 +216,8 @@ First release: recorder and app for a Hesai Pandar40P plus Livox Mid-360 rig on 
 - **Packaging:** `.deb` packages for Ubuntu 22.04 and 24.04, built and tested in clean containers; `install.sh` and
   `uninstall.sh`; README with troubleshooting.
 
-[Unreleased]: https://github.com/lynx-robotics-lab/lynx-recorder/compare/v0.4.4...HEAD
+[Unreleased]: https://github.com/lynx-robotics-lab/lynx-recorder/compare/v0.4.5...HEAD
+[0.4.5]: https://github.com/lynx-robotics-lab/lynx-recorder/compare/v0.4.4...v0.4.5
 [0.4.4]: https://github.com/lynx-robotics-lab/lynx-recorder/compare/v0.4.3...v0.4.4
 [0.4.3]: https://github.com/lynx-robotics-lab/lynx-recorder/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/lynx-robotics-lab/lynx-recorder/compare/v0.4.1...v0.4.2
