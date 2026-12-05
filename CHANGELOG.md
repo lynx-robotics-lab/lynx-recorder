@@ -8,6 +8,21 @@ then `packaging/publish-apt.sh X.Y.Z` to point the apt repository at it.
 
 ## [Unreleased]
 
+## [0.4.6] - 2026-12-05
+
+### Fixed
+- **The first seconds of every recording were marked unsynced.** Record starts a new recorder process, which held the
+  Hesai unsynced for 5 s even when the preview had it locked the whole time. The lock the preview saw is now carried
+  over and confirmed by the first PTP status (on the rig: locked 50 ms after the start, was 5.2 s). A first status that
+  disagrees still counts as unsynced at once.
+
+### Changed
+- **While recording, the lidar view and the camera images are off**, so the recording gets the CPU. Each view has its
+  own **Show** button, and **HIDE VIEW** turns it off again; the rates, sync and timer keep running. Everything comes
+  back on when the recording stops.
+- `packaging/dev-push.sh`: extra ssh options in `SSHOPT`, and the dev copy's ZED capture finds `rigpy` (a dev-copy
+  recording had lost its ZED data).
+
 ## [0.4.5] - 2026-12-05
 
 ZED points in the fused lidar view, and a UI pass for reading the rig's state at a glance on a laptop.
@@ -216,7 +231,8 @@ First release: recorder and app for a Hesai Pandar40P plus Livox Mid-360 rig on 
 - **Packaging:** `.deb` packages for Ubuntu 22.04 and 24.04, built and tested in clean containers; `install.sh` and
   `uninstall.sh`; README with troubleshooting.
 
-[Unreleased]: https://github.com/lynx-robotics-lab/lynx-recorder/compare/v0.4.5...HEAD
+[Unreleased]: https://github.com/lynx-robotics-lab/lynx-recorder/compare/v0.4.6...HEAD
+[0.4.6]: https://github.com/lynx-robotics-lab/lynx-recorder/compare/v0.4.5...v0.4.6
 [0.4.5]: https://github.com/lynx-robotics-lab/lynx-recorder/compare/v0.4.4...v0.4.5
 [0.4.4]: https://github.com/lynx-robotics-lab/lynx-recorder/compare/v0.4.3...v0.4.4
 [0.4.3]: https://github.com/lynx-robotics-lab/lynx-recorder/compare/v0.4.2...v0.4.3

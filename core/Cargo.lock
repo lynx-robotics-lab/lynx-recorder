@@ -706,7 +706,7 @@ checksum = "60a357793950651c4ed0f3f52338f53b2f809f32d83a07f72909fa13e4c6c1e3"
 
 [[package]]
 name = "rig-proto"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "chrono",
  "thiserror",
@@ -714,7 +714,7 @@ dependencies = [
 
 [[package]]
 name = "rig-rec"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "chrono",
  "memmap2",
@@ -726,7 +726,7 @@ dependencies = [
 
 [[package]]
 name = "rig-sensors"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "anyhow",
  "crc",
@@ -743,7 +743,7 @@ dependencies = [
 
 [[package]]
 name = "rig-tools"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "chrono",
  "rig-proto",
@@ -753,7 +753,7 @@ dependencies = [
 
 [[package]]
 name = "rigd"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "anyhow",
  "chrono",
@@ -772,7 +772,7 @@ dependencies = [
 
 [[package]]
 name = "rigpy"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "numpy",
  "pyo3",
