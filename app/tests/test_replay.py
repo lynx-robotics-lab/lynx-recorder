@@ -83,6 +83,13 @@ def test_sync_badge():
     assert library.sync_badge(meta())[0] == 'NO SYNC'
     assert library.sync_badge(meta('ptp_synced', ended=None))[0] == 'UNFINISHED'
     assert library.sync_badge({'stop_reason': 'import'})[0] == 'IMPORTED'
+    # an SBG that never sent a packet (not plugged in) does not make a synced lidar recording PARTIAL (6Th_floor_s1)
+    synced = meta('ptp_locked', 'ptp_synced')
+    synced['sensors'][0]['settings']['final_status']['packets'] = 2_600_000
+    sbg = {'settings': {'final_status': {'sync': {'state': 'unsynced'}, 'packets': 0}}}
+    assert library.sync_badge({**synced, 'sensors': synced['sensors'] + [sbg]}) == ('PTP', 'ok')
+    sbg['settings']['final_status']['packets'] = 5  # one that did record and ended unsynced still counts
+    assert library.sync_badge({**synced, 'sensors': synced['sensors'] + [sbg]})[0] == 'PARTIAL SYNC'
 
 
 def test_library_opens_in_worker(qapp, win, mini_session, monkeypatch):

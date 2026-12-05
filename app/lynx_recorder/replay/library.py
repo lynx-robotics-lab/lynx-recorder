@@ -29,7 +29,9 @@ def sync_badge(meta):
         return 'IMPORTED', 'fg3'
     if not meta.get('ended_utc'):
         return 'UNFINISHED', 'warn'
-    states = [((s.get('settings') or {}).get('final_status') or {}).get('sync') or {} for s in meta.get('sensors') or []]
+    # a sensor that recorded nothing (an SBG that was never plugged in) has no timestamps to be unsynced: it does not count
+    finals = [(s.get('settings') or {}).get('final_status') or {} for s in meta.get('sensors') or []]
+    states = [f.get('sync') or {} for f in finals if f.get('packets') != 0]
     ok = [isinstance(st, dict) and st.get('state') in SYNCED for st in states]
     if ok and all(ok):
         return 'PTP', 'ok'
