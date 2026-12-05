@@ -9,17 +9,18 @@ set -euo pipefail
 HOST="${1:?usage: $0 USER@HOST [--rigd]}"
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 D='.local/share/lynx-recorder-dev'
+SSHOPT="${SSHOPT:-}"  # extra ssh options, e.g. SSHOPT="-i ~/.ssh/key -o IdentitiesOnly=yes"
 TAG="$(git rev-parse --short HEAD)$(git diff --quiet HEAD -- app core || echo .dirty)"
 
-ssh "$HOST" "mkdir -p $D/bin"
-rsync -a --delete --exclude __pycache__ app/lynx_recorder/ "$HOST:$D/lynx_recorder/"
-ssh "$HOST" "sed -i 's/^__version__ = \"\\([^\"+]*\\).*\"/__version__ = \"\\1+dev.$TAG\"/' $D/lynx_recorder/__init__.py"
+ssh $SSHOPT "$HOST" "mkdir -p $D/bin"
+rsync -e "ssh $SSHOPT" -a --delete --exclude __pycache__ app/lynx_recorder/ "$HOST:$D/lynx_recorder/"
+ssh $SSHOPT "$HOST" "sed -i 's/^__version__ = \"\\([^\"+]*\\).*\"/__version__ = \"\\1+dev.$TAG\"/' $D/lynx_recorder/__init__.py"
 if [ "${2:-}" = --rigd ]; then
   (cd core && cargo build --release -q -p rigd)
-  rsync -a core/target/release/rigd "$HOST:$D/bin/"
+  rsync -e "ssh $SSHOPT" -a core/target/release/rigd "$HOST:$D/bin/"
 fi
 
-ssh "$HOST" "mkdir -p .local/bin .local/share/applications && cat > .local/bin/lynx-recorder-dev && chmod +x .local/bin/lynx-recorder-dev" <<'SH'
+ssh $SSHOPT "$HOST" "mkdir -p .local/bin .local/share/applications && cat > .local/bin/lynx-recorder-dev && chmod +x .local/bin/lynx-recorder-dev" <<'SH'
 #!/bin/sh
 # Lynx Recorder dev copy (packaging/dev-push.sh): the pushed Python package (and rigd, if pushed) over the installed deb.
 D="$HOME/.local/share/lynx-recorder-dev"
@@ -31,6 +32,6 @@ export PYTHONPATH="$D${PYTHONPATH:+:$PYTHONPATH}"
 echo "=== $(date -Is) $(grep __version__ "$D/lynx_recorder/__init__.py")" >> "$D/app.log"
 exec /usr/bin/lynx-recorder "$@" >> "$D/app.log" 2>&1
 SH
-ssh "$HOST" "sed -e 's/^Name=.*/Name=Lynx Recorder (dev)/' -e \"s|^Exec=.*|Exec=\$HOME/.local/bin/lynx-recorder-dev|\" \
+ssh $SSHOPT "$HOST" "sed -e 's/^Name=.*/Name=Lynx Recorder (dev)/' -e \"s|^Exec=.*|Exec=\$HOME/.local/bin/lynx-recorder-dev|\" \
   /usr/share/applications/lynx-recorder.desktop > .local/share/applications/lynx-recorder-dev.desktop"
 echo "pushed $TAG to $HOST: run lynx-recorder-dev there (restart it if it was running)"
