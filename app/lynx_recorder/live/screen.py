@@ -32,7 +32,7 @@ from ..viewport import VERTEX, PointViewport, pack
 from ..zed import depth as D, shm
 from ..widgets import ElidedLabel, H, L, V, div, panel, toggles
 from ..settings import zed_streams
-from .camera import CameraStrip
+from .camera import TILE_BTN, CameraStrip
 from ..devices.screen import store_zed
 from .cameras import CamerasWorkspace
 from .imu import ImuWorkspace
@@ -282,6 +282,12 @@ class LiveScreen(QWidget):
         self.show_lidar.setToolTip('The lidar view is off while recording; this turns it back on')
         self.show_lidar.clicked.connect(lambda: self.pause_lidar(False))
         self.show_lidar.hide()
+        self.hide_lidar = QPushButton('HIDE VIEW', self.view)
+        self.hide_lidar.setObjectName('mt')
+        self.hide_lidar.setToolTip('Turn the lidar view off again (the recording is not affected)')
+        self.hide_lidar.setStyleSheet(TILE_BTN)
+        self.hide_lidar.clicked.connect(lambda: self.pause_lidar(True))
+        self.hide_lidar.hide()
         self.view.installEventFilter(self)
 
         self.rigd.changed.connect(self.on_view)
@@ -312,19 +318,21 @@ class LiveScreen(QWidget):
         self.recording = rec
         self.pause_lidar(rec)
         for v in self.strip.tiles.values():
-            v.set_paused(rec)
+            v.set_recording(rec)
 
     def pause_lidar(self, on):
         self.lidar_paused = on
         if on:
             self.view.set_layers([], np.empty(0, VERTEX))
         self.show_lidar.setVisible(on)
+        self.hide_lidar.setVisible(self.recording and not on)
         self.place_show_lidar()
 
     def place_show_lidar(self):
-        b = self.show_lidar
-        b.adjustSize()
-        b.move((self.view.width() - b.width()) // 2, (self.view.height() - b.height()) // 2)
+        for b in (self.show_lidar, self.hide_lidar):
+            b.adjustSize()
+        self.show_lidar.move((self.view.width() - self.show_lidar.width()) // 2, (self.view.height() - self.show_lidar.height()) // 2)
+        self.hide_lidar.move(self.view.width() - self.hide_lidar.width() - 12, 12)
 
     # ---------------------------------------------------------------- viewers
     def set_viewer(self, i):
@@ -419,7 +427,7 @@ class LiveScreen(QWidget):
             self.zed_rows.addLayout(H(box, None, L('CONFIGURE IN DEVICES', 'meta')))
         self.strip.set_cameras([c['serial'] for c in cams])
         for v in self.strip.tiles.values():
-            v.set_paused(getattr(self, 'recording', False))
+            v.set_recording(getattr(self, 'recording', False))
         self.strip_box.setVisible(bool(cams))
         self.cams_ws.sync(cams)
         self.imu_ws.sync(cams)

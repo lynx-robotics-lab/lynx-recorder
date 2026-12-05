@@ -61,7 +61,9 @@ def draw_marks(p, box, marks, text):
     p.restore()
 
 
-PAUSED_TEXT = 'VIEW OFF WHILE RECORDING\nCLICK TO SHOW'
+PAUSED_TEXT = 'OFF WHILE RECORDING'
+TILE_BTN = ("QPushButton#mt { background: rgba(0, 0, 0, 150); padding: 2px 6px; margin: 0; color: #c2c2c2; }"
+            "QPushButton#mt:hover { color: #ffffff; }")
 
 
 class CameraView(QWidget):
@@ -74,7 +76,18 @@ class CameraView(QWidget):
         self.source = None  # another shared-memory image to show (the Cameras viewer's RIGHT / LEFT + RIGHT); None: left
         self.proj = None  # (lidar points (N,3) in the Livox frame, T_cam_lidar 4x4): drawn on the image, range-coloured
         self.marks, self.mark_text = [], None  # the measure tool's points (normalised) and readout
-        self.paused = False  # off while recording (no image read or drawn) until clicked
+        self.paused = self.recording = False  # while recording the image is off (nothing read or drawn) until Show
+        self.show_b, self.hide_b = QPushButton('Show camera', self), QPushButton('HIDE VIEW', self)
+        self.show_b.setObjectName('outline')
+        self.show_b.setToolTip('The camera image is off while recording; this turns it on')
+        self.hide_b.setObjectName('mt')
+        self.hide_b.setToolTip('Turn this camera image off again (the recording is not affected)')
+        self.hide_b.setStyleSheet(TILE_BTN)
+        self.show_b.clicked.connect(lambda: self.set_paused(False))
+        self.hide_b.clicked.connect(lambda: self.set_paused(True))
+        for b in (self.show_b, self.hide_b):
+            b.adjustSize()
+            b.hide()
         self.setMinimumSize(200, 130)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         self.timer = QTimer(self, interval=POLL_MS, timeout=self.poll)
@@ -96,18 +109,29 @@ class CameraView(QWidget):
     def mouseDoubleClickEvent(self, e):
         self.doubleClicked.emit()
 
+    def set_recording(self, on):
+        """A recording starting turns the image off (Show / Hide switch it while it runs); it ending turns it back on."""
+        self.recording = on
+        self.set_paused(on)
+
     def set_paused(self, on):
-        """Stop reading and drawing images (a recording is running); a click on the view turns it back on."""
         self.paused = on
         if on:
             self.img = self.seq = None
-        self.setCursor(Qt.PointingHandCursor if on else Qt.ArrowCursor)
+        self.show_b.setVisible(on)
+        self.hide_b.setVisible(self.recording and not on)
+        self._place()
         self.update()
 
+    def _place(self):
+        self.show_b.move((self.width() - self.show_b.width()) // 2, (self.height() - self.show_b.height()) // 2 + 14)
+        self.hide_b.move(self.width() - self.hide_b.width() - 4, self.height() - self.hide_b.height() - 4)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._place()
+
     def mousePressEvent(self, e):
-        if self.paused and e.button() == Qt.LeftButton:
-            self.set_paused(False)
-            return
         box = self.box()
         if e.button() == Qt.LeftButton and self.img is not None and box.contains(e.position()):
             self.clicked.emit((e.position().x() - box.x()) / box.width(), (e.position().y() - box.y()) / box.height())
@@ -158,7 +182,7 @@ class CameraView(QWidget):
         if self.paused:
             p.setFont(QFont(MONO, 9))
             p.setPen(QColor(MODES['Black']['fg2']))
-            p.drawText(box, Qt.AlignCenter, PAUSED_TEXT)
+            p.drawText(box.adjusted(0, 0, 0, -40), Qt.AlignCenter, PAUSED_TEXT)
         top, bottom, live = overlay(self.serial, self.st)
         p.setFont(QFont(MONO, 8))
         for y, text, col in ((box.top() + 4, top, 'fg2'), (box.bottom() - 18, bottom, 'ok' if live else 'warn' if self.st else 'fg3')):

@@ -93,14 +93,15 @@ def test_record_creates_session_then_returns_to_preview(qapp, win):
     wait_until(qapp, lambda: (win.rigd.view()['raw'].get('bytes') or 0) > 0)
     assert scr.rec.text().strip() == 'Stop recording' and 'my_run' in scr.path.text()
     assert win.status.text().startswith('● RECORDING')
-    # the lidar view is off while recording (no points drawn), until Show lidar view is clicked
-    assert scr.lidar_paused and scr.show_lidar.isVisibleTo(scr) and scr.view.n == 0
+    # the lidar view is off while recording (no points drawn); Show and Hide switch it either way while it runs
+    assert scr.lidar_paused and scr.show_lidar.isVisibleTo(scr) and not scr.hide_lidar.isVisibleTo(scr) and scr.view.n == 0
     scr.show_lidar.click()
-    assert not scr.lidar_paused and not scr.show_lidar.isVisibleTo(scr)
-    scr.pause_lidar(True)
+    assert not scr.lidar_paused and not scr.show_lidar.isVisibleTo(scr) and scr.hide_lidar.isVisibleTo(scr)
+    scr.hide_lidar.click()
+    assert scr.lidar_paused and scr.show_lidar.isVisibleTo(scr) and not scr.hide_lidar.isVisibleTo(scr)
     scr.rec.click()  # stop: finalises, then back to preview
     wait_until(qapp, lambda: ended and win.rigd.view()['mode'] == 'preview' and win.rigd.view()['state'] == 'running')
-    assert not scr.lidar_paused  # back on with the preview
+    assert not scr.lidar_paused and not scr.show_lidar.isVisibleTo(scr) and not scr.hide_lidar.isVisibleTo(scr)  # back on
     s = rigpy.Session(ended[0])
     assert 'hesai' in s.streams and s.frame_count('hesai') > 0 and ended[0].endswith('_my_run')
     rows = library.scan(win.settings.recordings_root)  # and it is in the Replay library
@@ -498,17 +499,20 @@ def test_record_after_a_locked_preview_carries_the_hesai_lock(qapp, xdg, monkeyp
         c.close()
 
 
-def test_camera_view_paused_while_recording_until_clicked(qapp):
-    from PySide6.QtCore import QPointF, Qt
-    from PySide6.QtGui import QMouseEvent
+def test_camera_view_off_while_recording_with_show_and_hide(qapp):
     from lynx_recorder.live.camera import CameraView
     v = CameraView(32957407)
     v.resize(320, 180)
-    v.set_paused(True)
-    assert v.paused and v.img is None
+    v.show()
+    assert not v.show_b.isVisible() and not v.hide_b.isVisible()  # no buttons outside a recording
+    v.set_recording(True)
+    assert v.paused and v.img is None and v.show_b.isVisible() and not v.hide_b.isVisible()
     v.poll()  # reads nothing while off
-    assert v.img is None
-    v.grab()  # paints the "off while recording" text without an image
-    e = QMouseEvent(QMouseEvent.MouseButtonPress, QPointF(160, 90), QPointF(160, 90), Qt.LeftButton, Qt.LeftButton, Qt.NoModifier)
-    v.mousePressEvent(e)
-    assert not v.paused
+    v.grab()  # paints "off while recording" without an image
+    v.show_b.click()
+    assert not v.paused and not v.show_b.isVisible() and v.hide_b.isVisible()
+    v.hide_b.click()
+    assert v.paused and v.show_b.isVisible() and not v.hide_b.isVisible()
+    v.set_recording(False)
+    assert not v.paused and not v.show_b.isVisible() and not v.hide_b.isVisible()
+    v.close()
