@@ -4,9 +4,15 @@ All notable changes to Lynx Recorder. Format: [Keep a Changelog](https://keepach
 [Semantic Versioning](https://semver.org/). The version lives in `app/lynx_recorder/__init__.py` and every crate and
 package file; `app/tests/test_version.py` keeps them equal. Release steps: add an entry here, bump the version, tag
 `vX.Y.Z`, build the debs (`packaging/build-deb.sh ubuntu:22.04` and `ubuntu:24.04`), publish a GitHub Release with them,
-then `packaging/publish-apt.sh X.Y.Z` to point the apt repository at it.
+then `packaging/publish-apt.sh X.Y.Z` to point the apt repository at it. Attach the rigpy wheel
+(`packaging/build-rigpy-wheel.sh`) to the release too: Lynx Forge installs it.
 
 ## [Unreleased]
+
+### Added
+- `rigpy.Session.read_sbg(t0_ns, t1_ns)` reads a recorded SBG stream: IMU, quaternion, the INS solution (EKF_NAV) and
+  the GNSS fix (GPS1_POS, with fix type and satellites).
+- `packaging/build-rigpy-wheel.sh` builds the rigpy wheel for Lynx Forge; releases attach it next to the debs.
 
 ## [0.4.7] - 2026-12-05
 

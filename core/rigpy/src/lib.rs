@@ -10,6 +10,7 @@ use rig_proto::{
 };
 use rig_proto::sbg::{self, Log};
 use rig_rec::{RecHeader, SessionReader, StreamReader, KIND_HESAI, KIND_LIVOX_IMU, KIND_LIVOX_POINTS, KIND_SBG, STREAMS};
+use rig_proto::sbg::FixType;
 use socket2::{Domain, SockAddr, Socket, Type};
 use std::collections::VecDeque;
 use std::io::ErrorKind;
@@ -182,6 +183,96 @@ impl Sbg {
     }
 }
 
+/// SBG EKF_NAV (the INS solution) and GPS1_POS (the raw GNSS fix) samples from a recorded session.
+#[derive(Default)]
+struct Ins {
+    nav_t: Vec<u64>,
+    nav_host: Vec<u64>,
+    nav_llh: Vec<f64>, // lat, lon (deg), alt (m above MSL)
+    nav_vel: Vec<f32>, // north, east, down m/s
+    nav_std: Vec<f32>, // lat, lon, alt 1-sigma m
+    nav_status: Vec<u32>,
+    gnss_t: Vec<u64>,
+    gnss_host: Vec<u64>,
+    gnss_llh: Vec<f64>,
+    gnss_std: Vec<f32>,
+    gnss_fix: Vec<u8>, // sbgECom fix type: 0 none, 2 single, 3 DGPS, 6 RTK float, 7 RTK fixed, ... (FixType::from_u8)
+    gnss_sv: Vec<u8>,  // satellites used, 255 = not reported
+}
+
+impl Ins {
+    fn push(&mut self, h: &RecHeader, frame: &[u8]) {
+        let Some(len) = frame.get(4..6).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize) else { return };
+        let Some(body) = frame.get(6..6 + len) else { return };
+        match sbg::decode(frame[3], frame[2], body) {
+            Some(Log::EkfNav(m)) => {
+                self.nav_t.push(h.sensor_ts_ns);
+                self.nav_host.push(h.host_rx_ns);
+                self.nav_llh.extend([m.lat, m.lon, m.alt]);
+                self.nav_vel.extend(m.vel);
+                self.nav_std.extend(m.pos_std);
+                self.nav_status.push(m.solution_status);
+            }
+            Some(Log::GnssPos(m)) => {
+                self.gnss_t.push(h.sensor_ts_ns);
+                self.gnss_host.push(h.host_rx_ns);
+                self.gnss_llh.extend([m.lat, m.lon, m.alt]);
+                self.gnss_std.extend(m.pos_std);
+                self.gnss_fix.push(fix_code(m.fix_type));
+                self.gnss_sv.push(m.num_sv_used.unwrap_or(255));
+            }
+            _ => {}
+        }
+    }
+
+    /// `{"stream": "sbg_nav", t_ns, host_ns, llh, vel_ned, pos_std, status}` and
+    /// `{"stream": "sbg_gnss", t_ns, host_ns, llh, pos_std, fix_type, num_sv}`, each only when it has samples.
+    fn append_dicts(self, py: Python<'_>, out: &Bound<'_, PyList>) -> PyResult<()> {
+        let (n, m) = (self.nav_t.len(), self.gnss_t.len());
+        if n > 0 {
+            let d = PyDict::new(py);
+            d.set_item("stream", "sbg_nav")?;
+            d.set_item("t_ns", self.nav_t.into_pyarray(py))?;
+            d.set_item("host_ns", self.nav_host.into_pyarray(py))?;
+            d.set_item("llh", self.nav_llh.into_pyarray(py).reshape([n, 3])?)?;
+            d.set_item("vel_ned", self.nav_vel.into_pyarray(py).reshape([n, 3])?)?;
+            d.set_item("pos_std", self.nav_std.into_pyarray(py).reshape([n, 3])?)?;
+            d.set_item("status", self.nav_status.into_pyarray(py))?;
+            out.append(d)?;
+        }
+        if m > 0 {
+            let d = PyDict::new(py);
+            d.set_item("stream", "sbg_gnss")?;
+            d.set_item("t_ns", self.gnss_t.into_pyarray(py))?;
+            d.set_item("host_ns", self.gnss_host.into_pyarray(py))?;
+            d.set_item("llh", self.gnss_llh.into_pyarray(py).reshape([m, 3])?)?;
+            d.set_item("pos_std", self.gnss_std.into_pyarray(py).reshape([m, 3])?)?;
+            d.set_item("fix_type", self.gnss_fix.into_pyarray(py))?;
+            d.set_item("num_sv", self.gnss_sv.into_pyarray(py))?;
+            out.append(d)?;
+        }
+        Ok(())
+    }
+}
+
+fn fix_code(f: FixType) -> u8 {
+    use FixType::*;
+    match f {
+        NoSolution => 0,
+        Unknown => 1,
+        Single => 2,
+        PsrDiff => 3,
+        Sbas => 4,
+        Omnistar => 5,
+        RtkFloat => 6,
+        RtkInt => 7,
+        PppFloat => 8,
+        PppInt => 9,
+        FixedLoc => 10,
+        Other(o) => o,
+    }
+}
+
 /// Decodes one point record into `cols`. The one rule shared by `read_frame` and `LiveAssembler`:
 /// unparseable Hesai and Livox records with sensor time 0 (skipped by the index) add nothing.
 fn decode_record(h: &RecHeader, pay: &[u8], corr: Option<&HesaiCorrection>, tmp: &mut Vec<Point>, cols: &mut Cols) {
@@ -245,6 +336,24 @@ impl Session {
             decode_record(&h, pay, self.corr.as_deref(), &mut tmp, &mut cols);
         }
         Ok(cols)
+    }
+
+    /// SBG samples with `t0 <= t_ns < t1`.
+    // ponytail: the sbg stream has no frame index, so this scans it from the start (about 300 records/s of
+    // recording, fine for one ingest pass); index it like livox_imu if Forge ever seeks into it often.
+    fn sbg(&self, t0: u64, t1: u64) -> (Sbg, Ins) {
+        let (mut a, mut b) = (Sbg::default(), Ins::default());
+        let Some(r) = self.rd.stream("sbg") else { return (a, b) };
+        let (mut off, end) = (rig_rec::MAGIC.len() as u64, r.data_end());
+        while off < end {
+            let Some((h, pay)) = r.read_at(off) else { break };
+            off += (HDR + pay.len()) as u64;
+            if h.kind == KIND_SBG && (t0..t1).contains(&h.sensor_ts_ns) {
+                a.push(&h, pay);
+                b.push(&h, pay);
+            }
+        }
+        (a, b)
     }
 
     /// IMU samples with `t0 <= t_ns < t1`, located via the index (entries every 20 records).
@@ -342,6 +451,17 @@ impl Session {
     /// Livox IMU samples with `t0_ns <= t_ns < t1_ns`: `t_ns` u64, `gyro` and `acc` f32 (N,3).
     fn read_imu<'py>(&self, py: Python<'py>, t0_ns: u64, t1_ns: u64) -> PyResult<Bound<'py, PyDict>> {
         py.detach(|| self.imu(t0_ns, t1_ns)).into_dict(py)
+    }
+
+    /// SBG samples with `t0_ns <= t_ns < t1_ns` (device time): a list of the dicts that have samples, out of
+    /// `sbg_imu` (t_ns, host_ns, gyro, acc, temp_c), `sbg_quat` (q w x y z body -> NED, std), `sbg_nav` (EKF_NAV: llh,
+    /// vel_ned, pos_std, status) and `sbg_gnss` (GPS1_POS: llh, pos_std, fix_type, num_sv). Empty without an sbg stream.
+    fn read_sbg<'py>(&self, py: Python<'py>, t0_ns: u64, t1_ns: u64) -> PyResult<Bound<'py, PyList>> {
+        let (a, b) = py.detach(|| self.sbg(t0_ns, t1_ns));
+        let out = PyList::empty(py);
+        a.append_dicts(py, &out)?;
+        b.append_dicts(py, &out)?;
+        Ok(out)
     }
 
     /// `events.jsonl` as a list of dicts; unparseable lines (a torn tail) are skipped.

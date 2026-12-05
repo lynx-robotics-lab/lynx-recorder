@@ -344,3 +344,38 @@ def test_tap_decodes_sbg_imu_and_quaternion(tmp_path):
     assert set(got) == {"sbg_imu", "sbg_quat"} and len(got["sbg_imu"]["t_ns"]) == 3
     assert f.r.poll() == []
     f.r.close()
+
+
+def test_read_sbg_from_a_recorded_session(mini_session, tmp_path):
+    """Session.read_sbg decodes the recorded sbg stream: IMU, quaternion, EKF_NAV (INS) and GPS1_POS (GNSS fix)."""
+    import json
+    import shutil
+    d = tmp_path / "with_sbg"
+    shutil.copytree(mini_session, d)
+    imu = struct.pack("<IH3i3ih", 5, 0, *(round(v * 1048576) for v in (0.5, -0.25, -9.75)),
+                      *(round(v * 67108864) for v in (0.125, -0.5, 1.0)), round(31.5 * 256))
+    quat = struct.pack("<I4f3fI", 5, 1, 0, 0, 0, 0.01, 0.02, 0.5, 0)
+    nav = struct.pack("<I3f3fddd f3fI", 5, 1.0, 2.0, -0.5, 0.1, 0.1, 0.2, 23.81, 90.41, 12.5, -48.0, 0.02, 0.03, 0.05, 7)
+    gnss = struct.pack("<IIIddd f3f BHHB I", 5, 7 << 6, 1000, 23.8100001, 90.4100002, 12.6, -48.0, 0.01, 0.01, 0.02,
+                       17, 0xFFFF, 0xFFFF, 21, 0)
+    recs = [sbg_record(10, 1_000 + 5_000 * i, 44, imu) for i in range(4)] + [
+        sbg_record(20, 2_000, 7, quat), sbg_record(21, 3_000, 8, nav), sbg_record(22, 4_000, 14, gnss),
+        sbg_record(23, 9_000_000, 8, nav)]  # outside the window asked below
+    blob = b"RIGPK001" + b"".join(recs)
+    (d / "sbg.rpk").write_bytes(blob)
+    (d / "sbg.idx").unlink(missing_ok=True)
+    meta = json.loads((d / "session.json").read_text())
+    meta["streams"]["sbg"] = {"file": "sbg.rpk", "kind": 4, "packets": len(recs), "bytes": len(blob)}
+    (d / "session.json").write_text(json.dumps(meta))
+    got = {x["stream"]: x for x in rigpy.Session(d).read_sbg(0, 1_000_000_000)}
+    assert set(got) == {"sbg_imu", "sbg_quat", "sbg_nav", "sbg_gnss"}
+    assert got["sbg_imu"]["t_ns"].tolist() == [1_000_000, 6_000_000, 11_000_000, 16_000_000]
+    assert np.allclose(got["sbg_imu"]["acc"], [[0.5, -0.25, -9.75]] * 4)
+    n = got["sbg_nav"]
+    assert n["t_ns"].tolist() == [3_000_000] and n["llh"].dtype == np.float64
+    assert np.allclose(n["llh"], [[23.81, 90.41, 12.5]]) and np.allclose(n["vel_ned"], [[1.0, 2.0, -0.5]])
+    assert np.allclose(n["pos_std"], [[0.02, 0.03, 0.05]]) and n["status"].tolist() == [7]
+    g = got["sbg_gnss"]
+    assert np.allclose(g["llh"], [[23.8100001, 90.4100002, 12.6]], atol=1e-9) and g["fix_type"].tolist() == [7]
+    assert g["num_sv"].tolist() == [17]
+    assert rigpy.Session(mini_session).read_sbg(0, 2**63) == []  # no sbg stream: nothing
