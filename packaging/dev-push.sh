@@ -27,7 +27,10 @@ D="$HOME/.local/share/lynx-recorder-dev"
 if [ "${1:-}" = --remove ]; then
   rm -rf "$D" "$HOME/.local/share/applications/lynx-recorder-dev.desktop" "$0"; echo "dev copy removed"; exit 0
 fi
-export PYTHONPATH="$D${PYTHONPATH:+:$PYTHONPATH}"
+# the dev package first, then the installed venv's (rigpy, ...): rigd hands this path to lynx-zed, which runs on the
+# system python and needs rigpy to record
+for sp in /opt/lynx-recorder/venv/lib/python3*/site-packages; do VENV_SP="${VENV_SP:+$VENV_SP:}$sp"; done
+export PYTHONPATH="$D${VENV_SP:+:$VENV_SP}${PYTHONPATH:+:$PYTHONPATH}"
 [ -x "$D/bin/rigd" ] && export LYNX_RIGD="$D/bin/rigd"
 echo "=== $(date -Is) $(grep __version__ "$D/lynx_recorder/__init__.py")" >> "$D/app.log"
 exec /usr/bin/lynx-recorder "$@" >> "$D/app.log" 2>&1
