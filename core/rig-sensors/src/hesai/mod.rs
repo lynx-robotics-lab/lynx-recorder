@@ -97,27 +97,37 @@ impl LossCounter {
 /// |offset| <= [`HESAI_PTP_TOLERANCE_NS`] has held for 5 s. A state with no offset part counts as
 /// good (the state decides, the offset is reported as unknown). Anything else, e.g. "Frozen", an
 /// offset over the tolerance, or an unreachable CGI, downgrades at once.
+///
+/// [`PtpLockTracker::carried`] starts from a lock the previous rigd (the preview a recording follows) had already
+/// held: the first good sample locks at once instead of after 5 s. Any bad or missing sample drops the carry.
 #[derive(Default)]
 pub struct PtpLockTracker {
     good_since: Option<u64>,
+    carried: bool,
 }
 
 impl PtpLockTracker {
+    pub fn carried(on: bool) -> Self {
+        Self { good_since: None, carried: on }
+    }
+
     /// `sample` is `ptp_status()`'s result, `None` if the CGI is unreachable; `t_ns` is any monotonic clock.
     pub fn update(&mut self, t_ns: u64, sample: Option<(&str, Option<i64>)>) -> SyncState {
         let Some((state, offset)) = sample else {
             self.good_since = None;
+            self.carried = false;
             return SyncState::Unknown;
         };
         let s = state.to_ascii_lowercase();
         let state_ok = s.starts_with("tracking") || s.starts_with("locked");
         if state_ok && offset.is_none_or(|o| o.abs() <= HESAI_PTP_TOLERANCE_NS) {
             let since = *self.good_since.get_or_insert(t_ns);
-            if t_ns.saturating_sub(since) >= LOCK_HOLD_NS {
+            if self.carried || t_ns.saturating_sub(since) >= LOCK_HOLD_NS {
                 return SyncState::PtpLocked { offset_ns: offset };
             }
         } else {
             self.good_since = None;
+            self.carried = false;
         }
         SyncState::Unsynced
     }
@@ -150,6 +160,7 @@ pub struct Hesai {
     cgi_base: String,
     sh: Arc<Shared>,
     threads: Vec<JoinHandle<()>>,
+    carry_lock: bool,
 }
 
 impl Hesai {
@@ -171,7 +182,13 @@ impl Hesai {
             firmware: Mutex::new(None),
             settings: Mutex::new(json!({})),
         };
-        Self { ip, data_port, ptc_port, cgi_base, sh: Arc::new(sh), threads: Vec::new() }
+        Self { ip, data_port, ptc_port, cgi_base, sh: Arc::new(sh), threads: Vec::new(), carry_lock: false }
+    }
+
+    /// The previous rigd saw the Hesai PTP-locked just before this one started (see [`PtpLockTracker::carried`]).
+    pub fn with_carried_lock(mut self, on: bool) -> Self {
+        self.carry_lock = on;
+        self
     }
 
     /// Snapshot lidar config, device info and correction CSV for the session header. CGI failures are
@@ -240,8 +257,8 @@ impl Sensor for Hesai {
         self.sh.stop.store(false, Relaxed);
         let sh = self.sh.clone();
         self.threads.push(std::thread::spawn(move || recv_loop(sock, tx, sh)));
-        let (sh, cgi) = (self.sh.clone(), HesaiCgi::new(self.cgi_base.clone()));
-        self.threads.push(std::thread::spawn(move || poll_loop(cgi, sh)));
+        let (sh, cgi, carry) = (self.sh.clone(), HesaiCgi::new(self.cgi_base.clone()), self.carry_lock);
+        self.threads.push(std::thread::spawn(move || poll_loop(cgi, sh, carry)));
         Ok(())
     }
 
@@ -347,8 +364,8 @@ fn touch(sh: &Shared) {
     sh.last_rx_mono.store(sh.epoch.elapsed().as_nanos() as u64 + 1, Relaxed);
 }
 
-fn poll_loop(cgi: HesaiCgi, sh: Arc<Shared>) {
-    let (t0, mut tracker) = (Instant::now(), PtpLockTracker::default());
+fn poll_loop(cgi: HesaiCgi, sh: Arc<Shared>, carry: bool) {
+    let (t0, mut tracker) = (Instant::now(), PtpLockTracker::carried(carry));
     while !sh.stop.load(Relaxed) {
         let sample = cgi.ptp_status().ok();
         let st = tracker.update(t0.elapsed().as_nanos() as u64, sample.as_ref().map(|(s, o)| (s.as_str(), *o)));

@@ -813,6 +813,9 @@ class CamerasWorkspace(QWidget):
         self.fps.setCurrentText(str(want if want in allowed else 30 if 30 in allowed else allowed[-1]))
 
     def set_recording(self, on):
+        if on != getattr(self, 'recording', False):  # a recording turns the images off; it ending turns them back on
+            for c in self.cells.values():
+                c.image.set_paused(on)
         self.recording = on
         self.refresh_bar()
 
@@ -834,6 +837,7 @@ class CamerasWorkspace(QWidget):
             self.cells, self.order = {}, serials
             for c in cams:
                 cell = self.cells[c['serial']] = CameraCell(c, self.settings, self.set_active)
+                cell.image.set_paused(self.recording)
                 cell.panel.setParent(self)
                 cell.panel.hide()
                 self.rows_v.addWidget(cell, 1)

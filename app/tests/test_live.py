@@ -93,8 +93,14 @@ def test_record_creates_session_then_returns_to_preview(qapp, win):
     wait_until(qapp, lambda: (win.rigd.view()['raw'].get('bytes') or 0) > 0)
     assert scr.rec.text().strip() == 'Stop recording' and 'my_run' in scr.path.text()
     assert win.status.text().startswith('● RECORDING')
+    # the lidar view is off while recording (no points drawn), until Show lidar view is clicked
+    assert scr.lidar_paused and scr.show_lidar.isVisibleTo(scr) and scr.view.n == 0
+    scr.show_lidar.click()
+    assert not scr.lidar_paused and not scr.show_lidar.isVisibleTo(scr)
+    scr.pause_lidar(True)
     scr.rec.click()  # stop: finalises, then back to preview
     wait_until(qapp, lambda: ended and win.rigd.view()['mode'] == 'preview' and win.rigd.view()['state'] == 'running')
+    assert not scr.lidar_paused  # back on with the preview
     s = rigpy.Session(ended[0])
     assert 'hesai' in s.streams and s.frame_count('hesai') > 0 and ended[0].endswith('_my_run')
     rows = library.scan(win.settings.recordings_root)  # and it is in the Replay library
@@ -476,3 +482,33 @@ def test_zed_camera_on_the_record_screen(qapp, win):
         '15.0 FPS  ·  63 MS LATENCY  ·  0 DROPPED'
     assert overlay(serial, None)[1:] == ('NOT RUNNING', False)
     assert overlay(serial, {'state': 'stale', 'error': None, 'last_exit': 'exited unexpectedly'})[1] == 'STALE: exited unexpectedly'
+
+
+def test_record_after_a_locked_preview_carries_the_hesai_lock(qapp, xdg, monkeypatch):
+    """Record restarts rigd; a Hesai the preview reported locked is handed over (--hesai-was-locked), else not."""
+    for state, want in (('ptp_locked', True), ('unsynced', False)):
+        c = RigdClient(Settings())
+        c.pid, c.mode = 4242, 'preview'
+        monkeypatch.setattr(c, '_signal_stop', lambda: None)
+        monkeypatch.setattr(c, 'view', lambda st=state: {'raw': {'hesai': {'sync': {'state': st}}}})
+        c.start('record', 'run')
+        assert c.pending == ('record', 'run') and ('--hesai-was-locked' in c.command('record', 'run')) == want
+        assert '--hesai-was-locked' not in c.command('preview')
+        c.pid = None
+        c.close()
+
+
+def test_camera_view_paused_while_recording_until_clicked(qapp):
+    from PySide6.QtCore import QPointF, Qt
+    from PySide6.QtGui import QMouseEvent
+    from lynx_recorder.live.camera import CameraView
+    v = CameraView(32957407)
+    v.resize(320, 180)
+    v.set_paused(True)
+    assert v.paused and v.img is None
+    v.poll()  # reads nothing while off
+    assert v.img is None
+    v.grab()  # paints the "off while recording" text without an image
+    e = QMouseEvent(QMouseEvent.MouseButtonPress, QPointF(160, 90), QPointF(160, 90), Qt.LeftButton, Qt.LeftButton, Qt.NoModifier)
+    v.mousePressEvent(e)
+    assert not v.paused

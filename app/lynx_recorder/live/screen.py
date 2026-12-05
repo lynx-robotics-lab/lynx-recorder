@@ -275,6 +275,15 @@ class LiveScreen(QWidget):
         scroll.setStyleSheet('QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; }')
         h.addWidget(panel(V(scroll, div(), pinned, spacing=0, margins=(0, 0, 0, 0)), 360, (20, 18, 6, 18)))
 
+        # while recording the lidar view and the camera images are off (the recording gets the CPU); each comes back on a click
+        self.recording, self.lidar_paused = False, False
+        self.show_lidar = QPushButton('Show lidar view', self.view)
+        self.show_lidar.setObjectName('outline')
+        self.show_lidar.setToolTip('The lidar view is off while recording; this turns it back on')
+        self.show_lidar.clicked.connect(lambda: self.pause_lidar(False))
+        self.show_lidar.hide()
+        self.view.installEventFilter(self)
+
         self.rigd.changed.connect(self.on_view)
         self.tap.frame.connect(self.on_frame)
         self.sync_cameras()
@@ -286,12 +295,36 @@ class LiveScreen(QWidget):
 
     def eventFilter(self, obj, e):
         """The saved divider goes on once the splitter is shown with its real size (on a hidden page Qt would rescale it)."""
+        if obj is self.view and e.type() == QEvent.Resize:
+            self.place_show_lidar()
         if obj is self.split and e.type() in (QEvent.Resize, QEvent.Show) and not self.split_sized and self.split.isVisible():
             self.split_sized = True
             sizes = self.settings.live_split.get('sizes')
             ok = isinstance(sizes, list) and len(sizes) == 2 and all(isinstance(x, int) and x > 0 for x in sizes)
             self.default_split(sizes[1] if ok else None)
         return False
+
+    # ---------------------------------------------------------------- views off while recording
+    def set_recording_views(self, rec):
+        """A recording starting turns the lidar view and every camera image off; it ending turns them back on."""
+        if rec == self.recording:
+            return
+        self.recording = rec
+        self.pause_lidar(rec)
+        for v in self.strip.tiles.values():
+            v.set_paused(rec)
+
+    def pause_lidar(self, on):
+        self.lidar_paused = on
+        if on:
+            self.view.set_layers([], np.empty(0, VERTEX))
+        self.show_lidar.setVisible(on)
+        self.place_show_lidar()
+
+    def place_show_lidar(self):
+        b = self.show_lidar
+        b.adjustSize()
+        b.move((self.view.width() - b.width()) // 2, (self.view.height() - b.height()) // 2)
 
     # ---------------------------------------------------------------- viewers
     def set_viewer(self, i):
@@ -385,6 +418,8 @@ class LiveScreen(QWidget):
             box.setEnabled(False)
             self.zed_rows.addLayout(H(box, None, L('CONFIGURE IN DEVICES', 'meta')))
         self.strip.set_cameras([c['serial'] for c in cams])
+        for v in self.strip.tiles.values():
+            v.set_paused(getattr(self, 'recording', False))
         self.strip_box.setVisible(bool(cams))
         self.cams_ws.sync(cams)
         self.imu_ws.sync(cams)
@@ -492,6 +527,7 @@ class LiveScreen(QWidget):
         state, mode = v['state'], v['mode']
         rec = mode == 'record'
         self.cams_ws.set_recording(rec)
+        self.set_recording_views(rec and state == 'running')
         busy = state in ('starting', 'stopping')
         run = state == 'running'
 
@@ -645,7 +681,7 @@ class LiveScreen(QWidget):
     def on_frame(self, f):
         """A fused frame from the tap (at most 10 Hz)."""
         self.last = f
-        if f['layers'] is not None:
+        if f['layers'] is not None and not self.lidar_paused:
             layers, packed = f['layers'], f['packed']
             zl = self.zed_layers() if self.zed3d.isChecked() and self.zed3d.isEnabled() else []
             if zl:
@@ -658,7 +694,7 @@ class LiveScreen(QWidget):
         self.imu_ws.on_frame(f)
         if f['layers'] is not None and self.cams_ws.wants_lidar():
             self.cams_ws.on_lidar(lidar_in_livox(f['layers'], self.tap.extrinsic))
-        on = self.strip.projected()
+        on = [s for s in self.strip.projected() if not self.strip.tiles[s].paused]
         if on and f['layers'] is not None:
             pts = lidar_in_livox(f['layers'], self.tap.extrinsic)
             if len(pts) > MAX_PROJECTED:

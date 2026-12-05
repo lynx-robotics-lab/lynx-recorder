@@ -100,6 +100,10 @@ pub struct Live {
     /// Do not set PTP clock, sync angle and UDP sequence on the Hesai.
     #[arg(long)]
     pub no_configure: bool,
+    /// The rigd this one follows (the preview before a recording) reported the Hesai PTP-locked: its lock counts as
+    /// held from the first PTP status that agrees, instead of after 5 s of good statuses.
+    #[arg(long)]
+    pub hesai_was_locked: bool,
     /// Send every packet, lossy and non-blocking, as a datagram to this Unix socket (bound by the reader).
     #[arg(long)]
     pub tap: Option<PathBuf>,
@@ -285,7 +289,7 @@ fn record(o: &Live, rec: Option<&Opts>, files: &RunFiles, stop: Arc<AtomicBool>)
             if !o.no_configure {
                 hesai_extra = configure_hesai(&HesaiCgi::new(base.clone()));
             }
-            sensors.push(Box::new(Hesai::new(o.hesai_ip, data_port(KIND_HESAI), HESAI_PTC_PORT, base)));
+            sensors.push(Box::new(Hesai::new(o.hesai_ip, data_port(KIND_HESAI), HESAI_PTC_PORT, base).with_carried_lock(o.hesai_was_locked)));
         }
         if o.livox_on() && !skipped.iter().any(|(id, _)| id == "livox") {
             match discover(o.host_ip, Some(o.livox_ip), Duration::from_secs(2)) {

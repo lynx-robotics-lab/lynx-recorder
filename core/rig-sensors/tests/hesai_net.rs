@@ -416,3 +416,22 @@ fn hesai_end_to_end_local() {
     assert!(m.settings["correction_csv"].as_str().unwrap().starts_with("Laser id,"));
     h.stop();
 }
+
+#[test]
+fn ptp_lock_carried_from_the_previous_rigd() {
+    let s = 1_000_000_000u64;
+    // a recording that follows a locked preview: the first agreeing status locks at once
+    let mut t = PtpLockTracker::carried(true);
+    assert_eq!(t.update(0, Some(("Tracking", Some(-1168)))), SyncState::PtpLocked { offset_ns: Some(-1168) });
+    // a bad sample drops the carry: from then on the usual 5 s hold
+    assert_eq!(t.update(s, Some(("Frozen", Some(100)))), SyncState::Unsynced);
+    assert_eq!(t.update(2 * s, Some(("Tracking", Some(100)))), SyncState::Unsynced);
+    assert_eq!(t.update(7 * s, Some(("Tracking", Some(100)))), SyncState::PtpLocked { offset_ns: Some(100) });
+    // a carry never overrides a first status that disagrees, or an unreachable CGI
+    let mut t = PtpLockTracker::carried(true);
+    assert_eq!(t.update(0, Some(("Tracking", Some(5_000_000)))), SyncState::Unsynced);
+    assert_eq!(t.update(s, Some(("Tracking", Some(100)))), SyncState::Unsynced);
+    let mut t = PtpLockTracker::carried(true);
+    assert_eq!(t.update(0, None), SyncState::Unknown);
+    assert_eq!(t.update(s, Some(("Tracking", Some(100)))), SyncState::Unsynced);
+}

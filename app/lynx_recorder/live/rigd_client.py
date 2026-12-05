@@ -82,6 +82,7 @@ class RigdClient(QObject):
         self.sock, self.status_file, self.pid_file, self.log = (rt / n for n in ('tap.sock', 'status.json', 'rigd.pid', 'rigd.log'))
         self.pid = self.proc = self.pending = self.stop_t = None
         self.mode, self.message, self.detail, self.last, self.unresponsive = None, '', '', None, False
+        self.carry_lock = False  # the Hesai lock the stopping preview reported, handed to the recording that follows
         self.hold = ''  # non-empty: why rigd may not start now (another program has a sensor port, e.g. the SBG save)
         self._adopt()
         self.timer = QTimer(self, interval=interval, timeout=self.poll)
@@ -133,6 +134,8 @@ class RigdClient(QObject):
             cmd += ['--root', s.recordings_root, '--name', safe_name(name or '')]
         cmd += ['--tap', str(self.sock), '--status-file', str(self.status_file), '--pid-file', str(self.pid_file),
                 '--hesai-ip', s.hesai_ip, '--livox-ip', s.livox_ip, '--host-ip', s.host_ip, *streams_args(s.streams, s.cameras)]
+        if mode == 'record' and self.carry_lock:  # the preview just saw it locked: the recording's first seconds are not unsynced
+            cmd.append('--hesai-was-locked')
         return cmd + shlex.split(os.environ.get('LYNX_RIGD_EXTRA_ARGS', '') if os.environ.get('LYNX_TESTING') == '1' else '')  # test hook (replay a pcap), honoured only under LYNX_TESTING=1
 
     def start(self, mode, name=None):
@@ -140,6 +143,9 @@ class RigdClient(QObject):
         if self.pid is not None:
             if self.mode == mode and mode in ('preview', 'record'):  # already there (a second Record must not restart it)
                 return
+            raw = self.view()['raw']
+            self.carry_lock = (mode == 'record' and self.mode == 'preview'
+                               and ((raw.get('hesai') or {}).get('sync') or {}).get('state') == 'ptp_locked')
             self.pending = (mode, name)
             self._signal_stop()
         else:
@@ -184,11 +190,13 @@ class RigdClient(QObject):
         for f, pid in ((self.pid_file, pid_of(self.pid_file)), (self.status_file, (read_json(self.status_file) or {}).get('pid'))):
             if not (isinstance(pid, int) and alive(pid)):
                 f.unlink(missing_ok=True)
+        cmd = self.command(mode, name)
+        self.carry_lock = False
         try:
             with open(self.log, 'ab') as log:
                 log.write(f"{SEP} {datetime.now(timezone.utc).isoformat(timespec='seconds')} ===\n".encode())
                 log.flush()
-                self.proc = subprocess.Popen(self.command(mode, name), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                              stderr=log, start_new_session=True)
         except OSError as e:
             self.message, self.proc = f'cannot start rigd: {e}', None

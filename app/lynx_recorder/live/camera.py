@@ -61,6 +61,9 @@ def draw_marks(p, box, marks, text):
     p.restore()
 
 
+PAUSED_TEXT = 'VIEW OFF WHILE RECORDING\nCLICK TO SHOW'
+
+
 class CameraView(QWidget):
     doubleClicked = Signal()
     clicked = Signal(float, float)  # a left click on the image, normalised (0..1) image position (the measure tool)
@@ -71,6 +74,7 @@ class CameraView(QWidget):
         self.source = None  # another shared-memory image to show (the Cameras viewer's RIGHT / LEFT + RIGHT); None: left
         self.proj = None  # (lidar points (N,3) in the Livox frame, T_cam_lidar 4x4): drawn on the image, range-coloured
         self.marks, self.mark_text = [], None  # the measure tool's points (normalised) and readout
+        self.paused = False  # off while recording (no image read or drawn) until clicked
         self.setMinimumSize(200, 130)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         self.timer = QTimer(self, interval=POLL_MS, timeout=self.poll)
@@ -92,7 +96,18 @@ class CameraView(QWidget):
     def mouseDoubleClickEvent(self, e):
         self.doubleClicked.emit()
 
+    def set_paused(self, on):
+        """Stop reading and drawing images (a recording is running); a click on the view turns it back on."""
+        self.paused = on
+        if on:
+            self.img = self.seq = None
+        self.setCursor(Qt.PointingHandCursor if on else Qt.ArrowCursor)
+        self.update()
+
     def mousePressEvent(self, e):
+        if self.paused and e.button() == Qt.LeftButton:
+            self.set_paused(False)
+            return
         box = self.box()
         if e.button() == Qt.LeftButton and self.img is not None and box.contains(e.position()):
             self.clicked.emit((e.position().x() - box.x()) / box.width(), (e.position().y() - box.y()) / box.height())
@@ -117,7 +132,7 @@ class CameraView(QWidget):
         self.update()
 
     def poll(self):
-        if not self.st or self.st.get('state') != 'running':
+        if self.paused or not self.st or self.st.get('state') != 'running':
             return
         r = shm.read(self.source) if self.source else shm.latest(self.serial)
         if r is None or r[2] == self.seq:
@@ -140,6 +155,10 @@ class CameraView(QWidget):
             p.setRenderHint(QPainter.SmoothPixmapTransform)
             p.drawImage(box, self.img)
             draw_marks(p, box, self.marks, self.mark_text)
+        if self.paused:
+            p.setFont(QFont(MONO, 9))
+            p.setPen(QColor(MODES['Black']['fg2']))
+            p.drawText(box, Qt.AlignCenter, PAUSED_TEXT)
         top, bottom, live = overlay(self.serial, self.st)
         p.setFont(QFont(MONO, 8))
         for y, text, col in ((box.top() + 4, top, 'fg2'), (box.bottom() - 18, bottom, 'ok' if live else 'warn' if self.st else 'fg3')):
