@@ -8,6 +8,15 @@ then `packaging/publish-apt.sh X.Y.Z` to point the apt repository at it.
 
 ## [Unreleased]
 
+## [0.4.7] - 2026-12-05
+
+### Fixed
+- **A recording in sync the whole time showed PARTIAL SYNC in Replay.** The unplugged SBG was part of the recording
+  (0 packets, ending "unsynced") and the badge counted it. A sensor that recorded nothing no longer counts, so
+  recordings made before this release read **PTP** again.
+- A selected SBG that is not plugged in (its Streams box greyed out) is left out of the recording, so what the boxes
+  show is what gets recorded. The preview still looks for it, and plugging it in brings its box back.
+
 ## [0.4.6] - 2026-12-05
 
 ### Fixed
@@ -231,7 +240,8 @@ First release: recorder and app for a Hesai Pandar40P plus Livox Mid-360 rig on 
 - **Packaging:** `.deb` packages for Ubuntu 22.04 and 24.04, built and tested in clean containers; `install.sh` and
   `uninstall.sh`; README with troubleshooting.
 
-[Unreleased]: https://github.com/lynx-robotics-lab/lynx-recorder/compare/v0.4.6...HEAD
+[Unreleased]: https://github.com/lynx-robotics-lab/lynx-recorder/compare/v0.4.7...HEAD
+[0.4.7]: https://github.com/lynx-robotics-lab/lynx-recorder/compare/v0.4.6...v0.4.7
 [0.4.6]: https://github.com/lynx-robotics-lab/lynx-recorder/compare/v0.4.5...v0.4.6
 [0.4.5]: https://github.com/lynx-robotics-lab/lynx-recorder/compare/v0.4.4...v0.4.5
 [0.4.4]: https://github.com/lynx-robotics-lab/lynx-recorder/compare/v0.4.3...v0.4.4
