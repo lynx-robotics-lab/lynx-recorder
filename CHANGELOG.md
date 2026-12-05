@@ -9,6 +9,10 @@ then `packaging/publish-apt.sh X.Y.Z` to point the apt repository at it. Attach 
 
 ## [Unreleased]
 
+## [0.4.8] - 2026-12-05
+
+For Lynx Forge, the new processing app: it reads recordings through rigpy.
+
 ### Added
 - `rigpy.Session.read_sbg(t0_ns, t1_ns)` reads a recorded SBG stream: IMU, quaternion, the INS solution (EKF_NAV) and
   the GNSS fix (GPS1_POS, with fix type and satellites).
@@ -246,7 +250,8 @@ First release: recorder and app for a Hesai Pandar40P plus Livox Mid-360 rig on 
 - **Packaging:** `.deb` packages for Ubuntu 22.04 and 24.04, built and tested in clean containers; `install.sh` and
   `uninstall.sh`; README with troubleshooting.
 
-[Unreleased]: https://github.com/lynx-robotics-lab/lynx-recorder/compare/v0.4.7...HEAD
+[Unreleased]: https://github.com/lynx-robotics-lab/lynx-recorder/compare/v0.4.8...HEAD
+[0.4.8]: https://github.com/lynx-robotics-lab/lynx-recorder/compare/v0.4.7...v0.4.8
 [0.4.7]: https://github.com/lynx-robotics-lab/lynx-recorder/compare/v0.4.6...v0.4.7
 [0.4.6]: https://github.com/lynx-robotics-lab/lynx-recorder/compare/v0.4.5...v0.4.6
 [0.4.5]: https://github.com/lynx-robotics-lab/lynx-recorder/compare/v0.4.4...v0.4.5
