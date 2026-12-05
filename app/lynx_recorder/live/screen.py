@@ -8,7 +8,6 @@ ZED POINTS IN 3D (the strip's header) adds each calibrated camera's newest depth
 to the lidar view as a 'zed' layer in the image's colours: camera -> Livox through its T_cam_lidar, then -> Hesai through
 the lidar extrinsic, as the tap fuses the Livox. Ticking it turns DEPTH on for those cameras; depth older than
 ZED_STALE_S (lynx-zed pauses it while recording) is left out."""
-import glob
 import time
 from html import escape as esc
 from datetime import datetime, timezone
@@ -37,13 +36,12 @@ from ..devices.screen import store_zed
 from .cameras import CamerasWorkspace
 from .imu import ImuWorkspace
 from .quality import QualityPanel
-from .rigd_client import safe_name
+from .rigd_client import safe_name, sbg_detected
 from .tap import IMU_WINDOW_NS
 
 DROPOUT_S = 1.0  # no data for longer than this is a dropout (rigd's own event threshold is 250 ms)
 STALE_STATUS_S = 3.0  # a status older than this is not "now": the gap is measured to the wall clock instead
 STREAM_ROWS = (('hesai', 'Hesai points'), ('livox_points', 'Livox points'), ('livox_imu', 'Livox IMU'), ('sbg', 'SBG Ellipse-D'))
-USB_SERIAL = '/sys/bus/usb-serial/devices'  # rigd looks for the SBG on these ttyUSB ports
 UNSYNCED_WARNING = 'Lidars are not synced yet; this recording\'s timestamps will be marked unsynced.'
 VIEWERS = ('LIDAR + CAMERAS', 'CAMERAS', 'IMU')
 STRIP = {'right': 360, 'bottom': 240}  # default strip size (px) beside / under the lidar view
@@ -137,11 +135,6 @@ def all_synced(raw):
     """Every running lidar is locked / synced (false with none running)."""
     h, l = raw.get('hesai'), raw.get('livox')
     return bool(h or l) and (not h or hesai_sync(h)[2]) and (not l or livox_sync(l)[1])
-
-
-def sbg_detected(raw):
-    """A USB serial port the SBG could be on is plugged in, or rigd already reads the SBG."""
-    return bool((raw.get('sbg') or {}).get('connected') or glob.glob(USB_SERIAL + '/ttyUSB*'))
 
 
 def hms(seconds):

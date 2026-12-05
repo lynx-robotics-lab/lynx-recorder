@@ -5,6 +5,7 @@ rigd outlives the UI: a recording keeps going when the app is killed, and the ne
 is not ours). Switching modes (preview -> record, record -> preview) is a SIGINT, a wait for the exit and a new start,
 all driven by the poll timer so the GUI never blocks.
 """
+import glob
 import json
 import os
 import re
@@ -60,6 +61,14 @@ def run_cameras(selected, cameras):
     return [c for c in cameras if c['enabled'] and {f"zed_{c['serial']}_imu", f"zed_{c['serial']}_frame"} & set(selected)]
 
 
+USB_SERIAL = '/sys/bus/usb-serial/devices'  # rigd looks for the SBG on these ttyUSB ports
+
+
+def sbg_detected(raw):
+    """A USB serial port the SBG could be on is plugged in, or rigd already reads the SBG."""
+    return bool((raw.get('sbg') or {}).get('connected') or glob.glob(USB_SERIAL + '/ttyUSB*'))
+
+
 def streams_args(selected, cameras=()):
     """rigd's `--streams` (unknown names and streams of cameras not running dropped, rigd's own order) and one `--zed` per
     camera to run (with the interpreter and package dir lynx-zed needs)."""
@@ -83,6 +92,7 @@ class RigdClient(QObject):
         self.pid = self.proc = self.pending = self.stop_t = None
         self.mode, self.message, self.detail, self.last, self.unresponsive = None, '', '', None, False
         self.carry_lock = False  # the Hesai lock the stopping preview reported, handed to the recording that follows
+        self.skip = set()  # streams selected but left out of the next recording (an SBG that is not plugged in)
         self.hold = ''  # non-empty: why rigd may not start now (another program has a sensor port, e.g. the SBG save)
         self._adopt()
         self.timer = QTimer(self, interval=interval, timeout=self.poll)
@@ -133,7 +143,8 @@ class RigdClient(QObject):
         if mode == 'record':
             cmd += ['--root', s.recordings_root, '--name', safe_name(name or '')]
         cmd += ['--tap', str(self.sock), '--status-file', str(self.status_file), '--pid-file', str(self.pid_file),
-                '--hesai-ip', s.hesai_ip, '--livox-ip', s.livox_ip, '--host-ip', s.host_ip, *streams_args(s.streams, s.cameras)]
+                '--hesai-ip', s.hesai_ip, '--livox-ip', s.livox_ip, '--host-ip', s.host_ip,
+                *streams_args([n for n in s.streams if not (mode == 'record' and n in self.skip)], s.cameras)]
         if mode == 'record' and self.carry_lock:  # the preview just saw it locked: the recording's first seconds are not unsynced
             cmd.append('--hesai-was-locked')
         return cmd + shlex.split(os.environ.get('LYNX_RIGD_EXTRA_ARGS', '') if os.environ.get('LYNX_TESTING') == '1' else '')  # test hook (replay a pcap), honoured only under LYNX_TESTING=1
@@ -146,6 +157,8 @@ class RigdClient(QObject):
             raw = self.view()['raw']
             self.carry_lock = (mode == 'record' and self.mode == 'preview'
                                and ((raw.get('hesai') or {}).get('sync') or {}).get('state') == 'ptp_locked')
+            # what the Streams boxes show is what is recorded: an SBG with no port to be on (its box greyed out) is left out
+            self.skip = {'sbg'} if mode == 'record' and self.mode == 'preview' and not sbg_detected(raw) else set()
             self.pending = (mode, name)
             self._signal_stop()
         else:
@@ -191,7 +204,7 @@ class RigdClient(QObject):
             if not (isinstance(pid, int) and alive(pid)):
                 f.unlink(missing_ok=True)
         cmd = self.command(mode, name)
-        self.carry_lock = False
+        self.carry_lock, self.skip = False, set()
         try:
             with open(self.log, 'ab') as log:
                 log.write(f"{SEP} {datetime.now(timezone.utc).isoformat(timespec='seconds')} ===\n".encode())

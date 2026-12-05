@@ -516,3 +516,24 @@ def test_camera_view_off_while_recording_with_show_and_hide(qapp):
     v.set_recording(False)
     assert not v.paused and not v.show_b.isVisible() and not v.hide_b.isVisible()
     v.close()
+
+
+def test_record_leaves_out_an_sbg_that_is_not_plugged_in(qapp, xdg, monkeypatch):
+    """What the Streams boxes show is what is recorded: a selected SBG with no port to be on is not opened (no empty
+    sbg stream and no unsynced sensor in the session); one that is plugged in is."""
+    from lynx_recorder.live import rigd_client as R
+    s = Settings()
+    s.streams = ['hesai', 'livox_points', 'livox_imu', 'sbg']
+    for raw, ports, want in (({}, [], False), ({}, ['ttyUSB0'], True), ({'sbg': {'connected': True}}, [], True)):
+        monkeypatch.setattr(R.glob, 'glob', lambda pat, ports=ports: ports)
+        c = RigdClient(s)
+        c.pid, c.mode = 4242, 'preview'
+        monkeypatch.setattr(c, '_signal_stop', lambda: None)
+        monkeypatch.setattr(c, 'view', lambda raw=raw: {'raw': raw})
+        c.start('record', 'run')
+        streams = c.command('record', 'run')
+        streams = streams[streams.index('--streams') + 1].split(',')
+        assert ('sbg' in streams) == want and 'hesai' in streams, (raw, ports, streams)
+        assert 'sbg' in c.command('preview')[c.command('preview').index('--streams') + 1]  # the preview still looks for it
+        c.pid = None
+        c.close()
